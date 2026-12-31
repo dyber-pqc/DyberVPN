@@ -9,7 +9,7 @@ max_clients = 100
 session_timeout = 300
 heartbeat_timeout = 120
 allow_all_traffic = true
-authorized_clients = ["A+0Gr7dwF3rQZF2C9hy3X9+JhWTGVbylq9RWX4TUakU="]
+key_max_age_hours = 720
 
 [[broker.authorized_client]]
 public_key = "vPk8cHH6gHVqxBTr77wAwlOK/JCnQJVwbHNGcX7ttV8="

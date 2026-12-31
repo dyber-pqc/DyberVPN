@@ -59,6 +59,16 @@ pub struct BrokerPeer {
     /// Tunnel source IPs bound to this peer in the reverse-routing map
     /// (Clients only, capped per peer — security audit BRK-4).
     pub bound_ips: Vec<IpAddr>,
+
+    /// Revocation epoch at which `key_blocked` was last evaluated. The data
+    /// path re-evaluates the key only when the broker's epoch moves on, so
+    /// the per-packet revocation check is one atomic load (security audit
+    /// BRK-8).
+    pub(crate) revocation_epoch: u64,
+
+    /// Cached: the key was revoked, suspended or past `key_max_age_hours` at
+    /// `revocation_epoch`.
+    pub(crate) key_blocked: bool,
 }
 
 impl BrokerPeer {
@@ -78,6 +88,9 @@ impl BrokerPeer {
             stitched_packets: 0,
             control_conn_id: None,
             bound_ips: Vec::new(),
+            // Never a live epoch: the first packet evaluates the key.
+            revocation_epoch: 0,
+            key_blocked: false,
         }
     }
 

@@ -1,1 +1,2 @@
-{"type":"RegisterAck","success":false,"error":"connector not authorized"}
+{"type":"Challenge","protocol_version":2,"nonce":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}
+{"type":"RegisterAck","success":false,"error":"connector not authorized"}

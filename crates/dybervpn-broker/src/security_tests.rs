@@ -1,5 +1,7 @@
 //! Regression tests for the broker security fixes (audit findings BRK-1 …
-//! BRK-19). The data plane is driven synchronously through
+//! BRK-19, and the v0.4 changes for BRK-2 and BRK-8: the registration
+//! challenge, per-packet revocation and key-age expiry). The data plane is
+//! driven synchronously through
 //! [`Broker::process_datagram`] with real client/connector `Tunn`s on the
 //! other side; the control plane is exercised over real TCP sockets.
 
@@ -15,7 +17,9 @@ use boringtun::noise::{
 };
 use dybervpn_protocol::{MlDsaPublicKey, OperatingMode};
 use dybervpn_tunnel::audit::{AuditConfig, AuditLogger};
-use dybervpn_tunnel::connector::ControlMessage;
+use dybervpn_tunnel::connector::{
+    registration_signing_message, ControlMessage, RegistrationFields, CONTROL_PROTOCOL_VERSION,
+};
 use dybervpn_tunnel::policy::{PolicyConfig, PolicyEngine, RoleConfig, RuleConfig};
 use dybervpn_tunnel::revocation::{RevocationEngine, RevocationReason, SecurityConfig};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -204,7 +208,8 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-fn register_msg(pk: [u8; 32], routes: &[&str], name: &str) -> ControlMessage {
+/// An unsigned Register answering `nonce`.
+fn register_msg(pk: [u8; 32], routes: &[&str], name: &str, nonce: &[u8; 32]) -> ControlMessage {
     ControlMessage::Register {
         public_key: dybervpn_protocol::b64::encode(pk),
         pq_public_key: None,
@@ -212,6 +217,39 @@ fn register_msg(pk: [u8; 32], routes: &[&str], name: &str) -> ControlMessage {
         advertised_routes: routes.iter().map(|s| s.to_string()).collect(),
         service_name: name.into(),
         timestamp: now_secs(),
+        nonce: Some(dybervpn_protocol::b64::encode(nonce)),
+    }
+}
+
+/// A Register carrying `answer` as its nonce, ML-DSA-signed by `signer` over
+/// `signed_nonce` (normally the same nonce).
+fn signed_register(
+    pk: [u8; 32],
+    routes: &[&str],
+    name: &str,
+    signer: &MlDsaKeyPair,
+    signed_nonce: &[u8; 32],
+    answer: &[u8; 32],
+) -> ControlMessage {
+    let routes: Vec<String> = routes.iter().map(|s| s.to_string()).collect();
+    let timestamp = now_secs();
+    let message = registration_signing_message(&RegistrationFields {
+        nonce: signed_nonce,
+        public_key: &pk,
+        pq_public_key: None,
+        advertised_routes: &routes,
+        service_name: name,
+        timestamp,
+    });
+    let sig = signer.sign(&message).unwrap();
+    ControlMessage::Register {
+        public_key: dybervpn_protocol::b64::encode(pk),
+        pq_public_key: None,
+        mldsa_signature: Some(dybervpn_protocol::b64::encode(sig.as_bytes())),
+        advertised_routes: routes,
+        service_name: name.into(),
+        timestamp,
+        nonce: Some(dybervpn_protocol::b64::encode(answer)),
     }
 }
 
@@ -270,14 +308,42 @@ impl Ctl {
         }
     }
 
-    async fn register(&mut self, pk: [u8; 32], routes: &[&str], name: &str) -> (bool, String) {
-        self.send(&register_msg(pk, routes, name)).await;
+    /// Control protocol v2: send Hello and return the Challenge nonce.
+    async fn hello(&mut self) -> [u8; 32] {
+        self.send(&ControlMessage::Hello {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+        })
+        .await;
+        match self.recv().await {
+            Some(ControlMessage::Challenge {
+                protocol_version,
+                nonce,
+            }) => {
+                assert_eq!(protocol_version, CONTROL_PROTOCOL_VERSION);
+                dybervpn_protocol::b64::decode(&nonce)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            }
+            other => panic!("expected Challenge, got {:?}", other),
+        }
+    }
+
+    /// The next RegisterAck as (success, error).
+    async fn ack(&mut self) -> (bool, String) {
         match self.recv().await {
             Some(ControlMessage::RegisterAck { success, error }) => {
                 (success, error.unwrap_or_default())
             }
             other => panic!("expected RegisterAck, got {:?}", other),
         }
+    }
+
+    /// Hello, then an unsigned Register answering the challenge.
+    async fn register(&mut self, pk: [u8; 32], routes: &[&str], name: &str) -> (bool, String) {
+        let nonce = self.hello().await;
+        self.send(&register_msg(pk, routes, name, &nonce)).await;
+        self.ack().await
     }
 }
 
@@ -378,14 +444,23 @@ async fn brk10_pq_only_client_handshake() {
 
     let mut cfg = base_config(&bs, OperatingMode::PqOnly);
     cfg.mldsa_private_key = Some(broker_mldsa.secret_key.as_bytes().to_vec());
-    cfg.authorized_client_entries = vec![
-        AuthorizedClient {
-            public_key: ck,
-            mldsa_public_key: Some(client_mldsa.public_key.as_bytes().to_vec()),
-            allowed_ips: Vec::new(),
-        },
-        client_entry(op.to_bytes()),
-    ];
+    cfg.authorized_client_entries = vec![AuthorizedClient {
+        public_key: ck,
+        mldsa_public_key: Some(client_mldsa.public_key.as_bytes().to_vec()),
+        allowed_ips: Vec::new(),
+    }];
+
+    // A listed client without an ML-DSA key is a config error in pq-only
+    // mode (v0.4) ...
+    let mut bad = cfg.clone();
+    bad.authorized_client_entries
+        .push(client_entry(op.to_bytes()));
+    let err = Broker::new(bad).await.err().expect("rejected").to_string();
+    assert!(err.contains(&hex::encode(&op.to_bytes()[..4])), "{}", err);
+    assert!(err.contains("mode = \"hybrid\""), "{}", err);
+
+    // ... and with allow_any_client an unlisted one has no key to check.
+    cfg.allow_any_client = true;
     let broker = Broker::new(cfg).await.unwrap();
 
     let mut client = peer_tunn(
@@ -1153,6 +1228,440 @@ async fn brk19_audit_events_emitted() {
     assert!(log.contains("\"handshake_completed\""), "{}", log);
     assert!(log.contains("\"handshake_rejected\""), "{}", log);
     assert!(log.contains("\"packet_denied\""), "{}", log);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── BRK-2 (v0.4): registration challenge ─────────────────────────────────
+
+/// A pq-only broker whose connector `k` authenticates with `mldsa`.
+async fn pq_connector_broker(
+    k: [u8; 32],
+    mldsa: &MlDsaKeyPair,
+) -> (Broker, Arc<BrokerState>, SocketAddr) {
+    let (bs, _) = keypair();
+    let mut cfg = base_config(&bs, OperatingMode::PqOnly);
+    cfg.mldsa_private_key = Some(
+        MlDsaKeyPair::generate()
+            .unwrap()
+            .secret_key
+            .as_bytes()
+            .to_vec(),
+    );
+    cfg.allow_any_client = true;
+    cfg.authorized_connectors = vec![AuthorizedConnector {
+        public_key: k,
+        mldsa_public_key: Some(mldsa.public_key.as_bytes().to_vec()),
+        allowed_routes: vec![(v4(10, 1, 0, 0), 16)],
+    }];
+    let broker = Broker::new(cfg).await.unwrap();
+    let state = Arc::clone(broker.state());
+    let ctl_addr = spawn_control(Arc::clone(&state)).await;
+    (broker, state, ctl_addr)
+}
+
+/// A Register captured from one connection is refused on any other
+/// connection, and a second time on its own.
+#[tokio::test]
+async fn brk2_captured_register_cannot_be_replayed() {
+    let (_ks, kp) = keypair();
+    let k = kp.to_bytes();
+    let mldsa = MlDsaKeyPair::generate().unwrap();
+    let (broker, state, ctl_addr) = pq_connector_broker(k, &mldsa).await;
+
+    // The genuine connector registers; the attacker captures the line.
+    let mut genuine = Ctl::connect(ctl_addr).await;
+    let nonce = genuine.hello().await;
+    let captured = signed_register(k, &["10.1.0.0/16"], "db", &mldsa, &nonce, &nonce);
+    genuine.send(&captured).await;
+    assert_eq!(genuine.ack().await, (true, String::new()));
+
+    // Replaying it on the same connection: its challenge is used up.
+    genuine.send(&captured).await;
+    let (ok, err) = genuine.ack().await;
+    assert!(!ok);
+    assert!(err.contains("no registration challenge"), "{}", err);
+    assert_eq!(broker.peer_role(&k), Some(PeerRole::Connector));
+
+    // The genuine connector goes away.
+    drop(genuine);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(broker.peer_role(&k), None);
+
+    // Replayed on a new connection after its own Hello: wrong nonce.
+    let mut attacker = Ctl::connect(ctl_addr).await;
+    let _fresh = attacker.hello().await;
+    attacker.send(&captured).await;
+    let (ok, err) = attacker.ack().await;
+    assert!(!ok);
+    assert!(err.contains("does not match"), "{}", err);
+    assert!(attacker.closed_within(Duration::from_secs(2)).await);
+
+    // Replayed on a new connection without asking for a challenge.
+    let mut attacker = Ctl::connect(ctl_addr).await;
+    attacker.send(&captured).await;
+    let (ok, err) = attacker.ack().await;
+    assert!(!ok);
+    assert!(err.contains("no registration challenge"), "{}", err);
+    assert!(attacker.closed_within(Duration::from_secs(2)).await);
+
+    assert_eq!(broker.peer_role(&k), None);
+    assert_eq!(state.registry.route_count(), 0);
+}
+
+/// A Register signed over another connection's nonce is refused, whichever
+/// nonce it claims to answer; the normal flow still works.
+#[tokio::test]
+async fn brk2_register_signed_over_another_connections_nonce_rejected() {
+    let (_ks, kp) = keypair();
+    let k = kp.to_bytes();
+    let mldsa = MlDsaKeyPair::generate().unwrap();
+    let (broker, _state, ctl_addr) = pq_connector_broker(k, &mldsa).await;
+
+    let mut a = Ctl::connect(ctl_addr).await;
+    let nonce_a = a.hello().await;
+    let mut b = Ctl::connect(ctl_addr).await;
+    let nonce_b = b.hello().await;
+    assert_ne!(nonce_a, nonce_b, "every connection gets its own nonce");
+
+    // On B, claiming B's nonce but signed over A's: the signature fails.
+    b.send(&signed_register(
+        k,
+        &["10.1.0.0/16"],
+        "db",
+        &mldsa,
+        &nonce_a,
+        &nonce_b,
+    ))
+    .await;
+    let (ok, err) = b.ack().await;
+    assert!(!ok);
+    assert!(err.contains("ML-DSA verification failed"), "{}", err);
+
+    // On a third connection, answering A's nonce with a matching signature:
+    // the nonce is not this connection's.
+    let mut c = Ctl::connect(ctl_addr).await;
+    let _nonce_c = c.hello().await;
+    c.send(&signed_register(
+        k,
+        &["10.1.0.0/16"],
+        "db",
+        &mldsa,
+        &nonce_a,
+        &nonce_a,
+    ))
+    .await;
+    let (ok, err) = c.ack().await;
+    assert!(!ok);
+    assert!(err.contains("does not match"), "{}", err);
+    assert_eq!(broker.peer_role(&k), None);
+
+    // A itself registers normally with its own nonce.
+    a.send(&signed_register(
+        k,
+        &["10.1.0.0/16"],
+        "db",
+        &mldsa,
+        &nonce_a,
+        &nonce_a,
+    ))
+    .await;
+    assert_eq!(a.ack().await, (true, String::new()));
+    assert_eq!(broker.peer_role(&k), Some(PeerRole::Connector));
+
+    // A later Hello on the registered connection gives a fresh nonce, which
+    // the owner can use to update its registration.
+    let renewed = a.hello().await;
+    assert_ne!(renewed, nonce_a);
+    a.send(&signed_register(
+        k,
+        &["10.1.5.0/24"],
+        "db",
+        &mldsa,
+        &renewed,
+        &renewed,
+    ))
+    .await;
+    assert_eq!(a.ack().await, (true, String::new()));
+}
+
+/// A 0.3 connector (version 1: Register first, no nonce) and a Hello for an
+/// unknown version get a RegisterAck naming the version mismatch, at once.
+#[tokio::test]
+async fn brk2_version_mismatch_is_reported_not_hung() {
+    let (_ks, kp) = keypair();
+    let k = kp.to_bytes();
+    let mldsa = MlDsaKeyPair::generate().unwrap();
+    let (_broker, _state, ctl_addr) = pq_connector_broker(k, &mldsa).await;
+
+    // Exactly what a 0.3 connector sends first (its v1 signature does not
+    // matter: the missing nonce is reported first).
+    let v1 = format!(
+        "{{\"type\":\"Register\",\"public_key\":\"{}\",\"mldsa_signature\":\"AAAA\",\
+         \"advertised_routes\":[\"10.1.0.0/16\"],\"service_name\":\"db\",\"timestamp\":{}}}\n",
+        dybervpn_protocol::b64::encode(k),
+        now_secs()
+    );
+    let started = std::time::Instant::now();
+    let mut old = Ctl::connect(ctl_addr).await;
+    old.send_raw(v1.as_bytes()).await.unwrap();
+    let (ok, err) = old.ack().await;
+    assert!(!ok);
+    assert!(err.contains("version mismatch"), "{}", err);
+    assert!(err.contains("upgrade the connector"), "{}", err);
+    assert!(old.closed_within(Duration::from_secs(2)).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "answered at once"
+    );
+
+    // A Hello for a version this broker does not speak.
+    let mut future = Ctl::connect(ctl_addr).await;
+    future
+        .send(&ControlMessage::Hello {
+            protocol_version: CONTROL_PROTOCOL_VERSION + 1,
+        })
+        .await;
+    let (ok, err) = future.ack().await;
+    assert!(!ok);
+    assert!(err.contains("version mismatch"), "{}", err);
+    assert!(future.closed_within(Duration::from_secs(2)).await);
+}
+
+/// The real connector client (`ConnectorAgent`) answers the challenge and
+/// registers with an ML-DSA-authenticated pq-only broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brk2_connector_agent_registers_with_challenge() {
+    let (ks, kp) = keypair();
+    let k = kp.to_bytes();
+    let mldsa = MlDsaKeyPair::generate().unwrap();
+    let (broker, state, ctl_addr) = pq_connector_broker(k, &mldsa).await;
+    drop(ks);
+
+    let config = dybervpn_tunnel::ConnectorConfig {
+        broker_control: ctl_addr,
+        advertised_routes: vec![(v4(10, 1, 2, 0), 24)],
+        service_name: "intranet".into(),
+        ..dybervpn_tunnel::ConnectorConfig::default()
+    };
+    let agent = tokio::task::spawn_blocking(move || {
+        let mut agent = dybervpn_tunnel::connector::ConnectorAgent::new(&config).unwrap();
+        agent.register(&k, Some(&mldsa)).map(|()| agent)
+    })
+    .await
+    .unwrap()
+    .expect("registration");
+    assert!(agent.is_registered());
+    assert_eq!(broker.peer_role(&k), Some(PeerRole::Connector));
+    assert_eq!(state.registry.lookup(v4(10, 1, 2, 3)), Some(k));
+    drop(agent);
+}
+
+// ─── BRK-8 (v0.4): per-packet revocation and key age ──────────────────────
+
+/// A CRL in a fresh directory, and an "admin" engine to write it.
+fn crl_fixture(tag: &str) -> (std::path::PathBuf, SecurityConfig) {
+    let dir = std::env::temp_dir().join(format!(
+        "dybervpn-broker-{}-{}-{}",
+        tag,
+        std::process::id(),
+        now_secs()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = SecurityConfig {
+        crl_path: Some(dir.join("crl.json").to_string_lossy().to_string()),
+        ..SecurityConfig::default()
+    };
+    (dir, cfg)
+}
+
+/// Data from (and to) a key is dropped from the first packet after the CRL
+/// that revokes it is loaded — without waiting for the maintenance pass —
+/// and the peer is evicted.
+#[tokio::test]
+async fn brk8_revoked_key_data_dropped_immediately() {
+    let (bs, bp) = keypair();
+    let (c1s, c1p) = keypair();
+    let (c2s, c2p) = keypair();
+    let (ks, kp) = keypair();
+    let (c1, c2, k) = (c1p.to_bytes(), c2p.to_bytes(), kp.to_bytes());
+
+    let mut cfg = base_config(&bs, OperatingMode::Classic);
+    cfg.authorized_clients = vec![c1, c2];
+    cfg.authorized_connectors = vec![connector_entry(k, &[(v4(10, 1, 0, 0), 16)])];
+    let mut broker = Broker::new(cfg).await.unwrap();
+    let (dir, rev_cfg) = crl_fixture("brk8-data");
+    broker.set_revocation(RevocationEngine::new(rev_cfg.clone()));
+    let state = Arc::clone(broker.state());
+    let ctl_addr = spawn_control(Arc::clone(&state)).await;
+
+    let mut ctl = Ctl::connect(ctl_addr).await;
+    assert!(ctl.register(k, &["10.1.0.0/16"], "svc").await.0);
+    let mut conn = peer_tunn(OperatingMode::Classic, ks, bp, None);
+    let kep = ep(20, 1);
+    assert!(connect(&broker, &mut conn, kep, false));
+    let mut client1 = peer_tunn(OperatingMode::Classic, c1s, bp, None);
+    let mut client2 = peer_tunn(OperatingMode::Classic, c2s, bp, None);
+    let (e1, e2) = (ep(20, 2), ep(20, 3));
+    assert!(connect(&broker, &mut client1, e1, false));
+    assert!(connect(&broker, &mut client2, e2, false));
+
+    // Traffic flows before the revocation.
+    let pkt = ipv4_udp(v4(10, 200, 0, 2), v4(10, 1, 0, 5), 80);
+    let out = send_ip(&broker, &mut client1, e1, &pkt);
+    assert_eq!(deliver(&mut conn, &out, kep).1, vec![pkt.clone()]);
+
+    // The operator revokes client 1; the CRL watcher picks the file up (once)
+    // but no maintenance pass runs.
+    assert!(!state.poll_crl(), "unchanged CRL");
+    let mut admin = RevocationEngine::new(rev_cfg.clone());
+    admin
+        .revoke_key(&c1, Some("c1"), RevocationReason::KeyCompromised, None)
+        .unwrap();
+    assert!(state.poll_crl(), "changed CRL loaded");
+    assert!(!state.poll_crl(), "a change is loaded once");
+
+    // The very next packet from client 1 is dropped and its peer evicted.
+    assert!(send_ip(&broker, &mut client1, e1, &pkt).is_empty());
+    assert_eq!(broker.peer_role(&c1), None, "evicted on its next packet");
+    assert!(!state.endpoint_map.contains_key(&e1));
+    // Client 2 is unaffected.
+    let pkt2 = ipv4_udp(v4(10, 200, 0, 3), v4(10, 1, 0, 6), 80);
+    let out = send_ip(&broker, &mut client2, e2, &pkt2);
+    assert_eq!(deliver(&mut conn, &out, kep).1, vec![pkt2.clone()]);
+
+    // Revoking the connector stops traffic *to* it at once as well
+    // (a new engine installed with set_revocation also counts).
+    admin
+        .revoke_key(&k, Some("svc"), RevocationReason::Administrative, None)
+        .unwrap();
+    broker.set_revocation(RevocationEngine::new(rev_cfg));
+    assert!(send_ip(&broker, &mut client2, e2, &pkt2).is_empty());
+    assert_eq!(broker.peer_role(&k), None, "destination evicted");
+    assert_eq!(state.registry.route_count(), 0);
+    // Its control connection is told on its next heartbeat.
+    ctl.send(&ControlMessage::Heartbeat {
+        timestamp: now_secs(),
+    })
+    .await;
+    assert!(matches!(
+        ctl.recv().await,
+        Some(ControlMessage::Disconnect { .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write a key first-seen file (key → hours since first admission).
+fn write_first_seen(path: &std::path::Path, entries: &[([u8; 32], u64)]) {
+    let body: Vec<String> = entries
+        .iter()
+        .map(|(key, hours_ago)| {
+            format!(
+                "\"{}\": {}",
+                hex::encode(key),
+                now_secs() - hours_ago * 3600
+            )
+        })
+        .collect();
+    std::fs::write(path, format!("{{{}}}", body.join(", "))).unwrap();
+}
+
+/// `key_max_age_hours` is applied like the daemon's: a key first admitted
+/// longer ago than the limit is refused at handshake and registration, a
+/// live session on it stops at once (and at the next maintenance pass even
+/// without traffic), and 0 disables the limit.
+#[tokio::test]
+async fn brk8_key_age_expiry() {
+    let (bs, bp) = keypair();
+    let (old_s, old_p) = keypair();
+    let (new_s, new_p) = keypair();
+    let (ks, kp) = keypair();
+    let (_xs, xp) = keypair();
+    let (old, new, k, x) = (
+        old_p.to_bytes(),
+        new_p.to_bytes(),
+        kp.to_bytes(),
+        xp.to_bytes(),
+    );
+
+    let mut cfg = base_config(&bs, OperatingMode::Classic);
+    cfg.authorized_clients = vec![old, new];
+    cfg.authorized_connectors = vec![
+        connector_entry(k, &[(v4(10, 1, 0, 0), 16)]),
+        connector_entry(x, &[(v4(10, 2, 0, 0), 16)]),
+    ];
+    cfg.key_max_age_hours = 1;
+    let (dir, _) = crl_fixture("brk8-age");
+    cfg.crl_file = Some(dir.join("crl.json"));
+    let seen = dir.join("crl.seen.json");
+    let engine = |cfg: &BrokerConfig| RevocationEngine::try_new(cfg.revocation_config()).unwrap();
+
+    // `old` and connector `x` were first admitted hours ago.
+    write_first_seen(&seen, &[(old, 3), (x, 2)]);
+    let mut broker = Broker::new(cfg.clone()).await.unwrap();
+    let rev = engine(&cfg);
+    assert_eq!(rev.seen_path(), Some(seen.as_path()));
+    broker.set_revocation(rev);
+    let state = Arc::clone(broker.state());
+    let ctl_addr = spawn_control(Arc::clone(&state)).await;
+
+    // The expired client cannot handshake, the expired connector cannot
+    // register.
+    let mut old_client = peer_tunn(OperatingMode::Classic, old_s.clone(), bp, None);
+    assert!(!connect(&broker, &mut old_client, ep(21, 1), false));
+    assert_eq!(broker.peer_role(&old), None);
+    let mut expired_ctl = Ctl::connect(ctl_addr).await;
+    let (ok, err) = expired_ctl.register(x, &["10.2.0.0/16"], "old").await;
+    assert!(!ok);
+    assert!(err.contains("key expired"), "{}", err);
+
+    // A fresh connector and client are admitted; their first admission is
+    // persisted.
+    let mut ctl = Ctl::connect(ctl_addr).await;
+    assert!(ctl.register(k, &["10.1.0.0/16"], "svc").await.0);
+    let mut conn = peer_tunn(OperatingMode::Classic, ks, bp, None);
+    let kep = ep(21, 9);
+    assert!(connect(&broker, &mut conn, kep, false));
+    let mut client = peer_tunn(OperatingMode::Classic, new_s, bp, None);
+    let cep = ep(21, 2);
+    assert!(connect(&broker, &mut client, cep, false));
+    let on_disk = std::fs::read_to_string(&seen).unwrap();
+    assert!(on_disk.contains(&hex::encode(new)), "{}", on_disk);
+    assert!(on_disk.contains(&hex::encode(k)), "{}", on_disk);
+    let pkt = ipv4_udp(v4(10, 200, 0, 9), v4(10, 1, 0, 5), 80);
+    let out = send_ip(&broker, &mut client, cep, &pkt);
+    assert_eq!(deliver(&mut conn, &out, kep).1, vec![pkt.clone()]);
+
+    // The client's key ages past the limit while connected (simulated with a
+    // first-seen record from two hours ago): its next packet is dropped and
+    // the session ends.
+    write_first_seen(&seen, &[(new, 2), (k, 0)]);
+    broker.set_revocation(engine(&cfg));
+    assert!(send_ip(&broker, &mut client, cep, &pkt).is_empty());
+    assert_eq!(broker.peer_role(&new), None);
+
+    // Without any traffic, the maintenance pass ends an expired session.
+    write_first_seen(&seen, &[(new, 0), (k, 0)]);
+    broker.set_revocation(engine(&cfg));
+    assert!(connect(&broker, &mut client, cep, true));
+    assert_eq!(broker.peer_role(&new), Some(PeerRole::Client));
+    write_first_seen(&seen, &[(new, 2), (k, 0)]);
+    broker.set_revocation(engine(&cfg));
+    broker.run_maintenance();
+    assert_eq!(broker.peer_role(&new), None);
+    assert_eq!(broker.peer_role(&k), Some(PeerRole::Connector));
+
+    // key_max_age_hours = 0 disables the limit.
+    let unlimited = BrokerConfig {
+        key_max_age_hours: 0,
+        ..cfg
+    };
+    broker.set_revocation(engine(&unlimited));
+    let mut old_client = peer_tunn(OperatingMode::Classic, old_s, bp, None);
+    assert!(connect(&broker, &mut old_client, ep(21, 3), true));
+    assert_eq!(broker.peer_role(&old), Some(PeerRole::Client));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

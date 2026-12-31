@@ -3482,16 +3482,25 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
         .filter(|p| !p.is_empty());
     let broker_config = BrokerConfig::from_section(&section)
         .map_err(|e| anyhow::anyhow!("Invalid broker config {}: {}", config_path.display(), e))?;
-    broker_config.validate().map_err(|e| {
-        anyhow::anyhow!(
-            "Broker config {} rejected: {}\n\nSet `policy_file = \"/etc/dybervpn/broker-policy.json\"` \
-             and list clients in `authorized_clients` / `[[broker.authorized_client]]`; \
-             `allow_all_traffic = true` and `allow_any_client = true` deliberately disable \
-             those checks.",
-            config_path.display(),
-            e
-        )
-    })?;
+    // `BrokerConfig::validate`, in two parts so each error gets its own hint.
+    broker_config
+        .validate_client_access()
+        .and_then(|()| broker_config.validate_policy_presence())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Broker config {} rejected: {}\n\nSet `policy_file = \"/etc/dybervpn/broker-policy.json\"` \
+                 and list clients in `authorized_clients` / `[[broker.authorized_client]]`; \
+                 `allow_all_traffic = true` and `allow_any_client = true` deliberately disable \
+                 those checks.",
+                config_path.display(),
+                e
+            )
+        })?;
+    // The keys the operating mode needs (pq-only unless `mode` says
+    // otherwise); the error names what is missing and the way out.
+    broker_config
+        .validate_mode_keys()
+        .map_err(|e| anyhow::anyhow!("Broker config {} rejected: {}", config_path.display(), e))?;
     if broker_config.authorized_connectors.is_empty() {
         tracing::warn!(
             "No [[authorized_connector]] entries configured — the Broker will reject ALL \
@@ -3512,16 +3521,24 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
         PolicyEngine::disabled()
     };
 
-    let revocation = if let Some(ref path) = broker_config.crl_file {
-        use dybervpn_tunnel::revocation::SecurityConfig as RevSecConfig;
-        RevocationEngine::try_new(RevSecConfig {
-            crl_path: Some(path.to_string_lossy().to_string()),
-            ..RevSecConfig::default()
-        })
-        .map_err(|e| anyhow::anyhow!("Cannot use the revocation list {}: {}", path.display(), e))?
-    } else {
-        RevocationEngine::disabled()
-    };
+    // The CRL (if any) and `key_max_age_hours`, with first-seen times kept
+    // in `<crl_file>.seen.json`, or next to the config file without a CRL,
+    // as the daemon does (security audit BRK-8).
+    let mut revocation = RevocationEngine::try_new(broker_config.revocation_config())
+        .map_err(|e| anyhow::anyhow!("Cannot use the revocation list: {}", e))?;
+    if revocation.seen_path().is_none() {
+        revocation.set_seen_path(dybervpn_tunnel::daemon::default_key_seen_path(config_path));
+    }
+    if broker_config.key_max_age_hours > 0 {
+        tracing::info!(
+            "Key age limit: {} hours (first-seen times in {})",
+            broker_config.key_max_age_hours,
+            revocation
+                .seen_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+    }
 
     let audit = if let Some(ref dir) = broker_config.audit_dir {
         use dybervpn_tunnel::audit::AuditConfig;

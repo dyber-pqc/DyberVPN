@@ -4,14 +4,33 @@
 //! to a Broker and advertises local network routes. The Broker relays traffic
 //! from authenticated Clients to the Connector's advertised networks.
 //!
-//! The control plane uses newline-delimited JSON (NDJSON) over TCP.
-//! The data plane reuses the standard WireGuard UDP tunnel (the Broker
-//! is just another peer from the daemon's perspective).
+//! The data plane reuses the standard WireGuard UDP tunnel (the Broker is just
+//! another peer from the daemon's perspective). The control plane is
+//! newline-delimited JSON (NDJSON) over TCP, one [`ControlMessage`] per line;
+//! incoming lines are capped at [`MAX_CONTROL_LINE_BYTES`].
 //!
-//! Incoming control lines are capped at [`MAX_CONTROL_LINE_BYTES`]. When the
-//! connector has an ML-DSA key pair, its registration carries an ML-DSA-65
-//! signature over `SHA-256(x25519_public_key || timestamp_be)`, which is what
-//! the Broker verifies against the connector's pre-registered ML-DSA key.
+//! # Control protocol version 2 (DyberVPN 0.4)
+//!
+//! 1. Connector → Broker: `Hello { protocol_version: 2 }`, the first line.
+//! 2. Broker → Connector: `Challenge { protocol_version: 2, nonce }`, where
+//!    `nonce` is 32 fresh random bytes (base64). The Broker accepts the nonce
+//!    once, only on this connection, and only for a few seconds.
+//! 3. Connector → Broker: `Register { .., nonce, mldsa_signature }`. With an
+//!    ML-DSA key pair the signature is ML-DSA-65 over
+//!    [`registration_signing_message`]: the domain tag
+//!    [`REGISTRATION_SIGNATURE_DOMAIN`], the nonce and every registration
+//!    field. The Broker verifies it against the connector's pre-registered
+//!    ML-DSA public key.
+//! 4. Broker → Connector: `RegisterAck`; then `Heartbeat` / `HeartbeatAck`
+//!    and `Disconnect`.
+//!
+//! Version 1 (DyberVPN 0.3 and older) had no `Hello` or `Challenge`, and the
+//! signature covered only `SHA-256(public_key || timestamp)`, so a captured
+//! `Register` could be replayed for five minutes (security audit BRK-2). The
+//! versions do not interoperate, and each side names the mismatch instead of
+//! hanging: a version 2 Broker answers a version 1 `Register` with a
+//! `RegisterAck` error, and a version 2 connector reports a Broker that
+//! closes the connection on `Hello`, or never sends a `Challenge`.
 
 use crate::config::ConnectorConfig;
 use boringtun::noise::MlDsaKeyPair;
@@ -23,11 +42,38 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Longest control-plane line accepted from the Broker (security audit TUN-15).
 pub const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 
+/// The control protocol version this release speaks (see the module docs).
+pub const CONTROL_PROTOCOL_VERSION: u32 = 2;
+
+/// Length of a registration challenge nonce, in bytes.
+pub const CHALLENGE_NONCE_LEN: usize = 32;
+
+/// Domain-separation tag at the start of every registration signing message,
+/// so the connector's ML-DSA key never signs a message that could be mistaken
+/// for one from another protocol or purpose.
+pub const REGISTRATION_SIGNATURE_DOMAIN: &str = "dybervpn/v2/connector-register";
+
+/// How long the connector waits for the Broker's `Challenge`, and then for
+/// its `RegisterAck`.
+const REGISTRATION_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Control plane messages exchanged between Connector and Broker
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 #[allow(missing_docs)]
 pub enum ControlMessage {
+    /// Connector → Broker, first message of a connection: the control
+    /// protocol version the connector speaks. The Broker answers with a
+    /// `Challenge`, or with a failed `RegisterAck` naming the mismatch.
+    Hello { protocol_version: u32 },
+
+    /// Broker → Connector: a fresh random nonce (base64, 32 bytes) that the
+    /// next `Register` on this connection must answer and be signed over.
+    Challenge {
+        protocol_version: u32,
+        nonce: String,
+    },
+
     /// Connector → Broker: register with advertised routes
     Register {
         public_key: String,
@@ -38,6 +84,10 @@ pub enum ControlMessage {
         advertised_routes: Vec<String>,
         service_name: String,
         timestamp: u64,
+        /// The `Challenge` nonce this registration answers (base64). Absent
+        /// in a control protocol version 1 `Register`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
     },
 
     /// Broker → Connector: registration acknowledgment
@@ -55,6 +105,77 @@ pub enum ControlMessage {
 
     /// Either side: graceful disconnect
     Disconnect { reason: String },
+}
+
+/// The fields of a `Register` that its ML-DSA signature covers, as they
+/// appear on the wire (the public key decoded, everything else verbatim).
+#[derive(Debug, Clone, Copy)]
+pub struct RegistrationFields<'a> {
+    /// The `Challenge` nonce issued on this connection
+    pub nonce: &'a [u8; CHALLENGE_NONCE_LEN],
+    /// The connector's X25519 public key
+    pub public_key: &'a [u8; 32],
+    /// The `pq_public_key` field, exactly as sent (base64), if present
+    pub pq_public_key: Option<&'a str>,
+    /// The `advertised_routes` field, exactly as sent
+    pub advertised_routes: &'a [String],
+    /// The `service_name` field, exactly as sent
+    pub service_name: &'a str,
+    /// The `timestamp` field
+    pub timestamp: u64,
+}
+
+/// The message a connector signs to register (control protocol version 2),
+/// and exactly what the Broker verifies:
+///
+/// ```text
+/// "dybervpn/v2/connector-register" 0x00
+/// nonce (32 bytes) || public_key (32 bytes) || timestamp (u64 BE)
+/// len(service_name) (u64 BE) || service_name
+/// 0x00, or 0x01 || len(pq_public_key) (u64 BE) || pq_public_key
+/// route count (u64 BE) || for each route: len (u64 BE) || route
+/// ```
+///
+/// Every variable-length field is length-prefixed, so two different
+/// registrations never produce the same message.
+pub fn registration_signing_message(fields: &RegistrationFields<'_>) -> Vec<u8> {
+    fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    let routes_len: usize = fields.advertised_routes.iter().map(|r| 8 + r.len()).sum();
+    let mut out = Vec::with_capacity(
+        REGISTRATION_SIGNATURE_DOMAIN.len()
+            + 1
+            + CHALLENGE_NONCE_LEN
+            + 32
+            + 8
+            + 8
+            + fields.service_name.len()
+            + 9
+            + fields.pq_public_key.map_or(0, str::len)
+            + 8
+            + routes_len,
+    );
+    out.extend_from_slice(REGISTRATION_SIGNATURE_DOMAIN.as_bytes());
+    out.push(0);
+    out.extend_from_slice(fields.nonce);
+    out.extend_from_slice(fields.public_key);
+    out.extend_from_slice(&fields.timestamp.to_be_bytes());
+    put_bytes(&mut out, fields.service_name.as_bytes());
+    match fields.pq_public_key {
+        Some(pq) => {
+            out.push(1);
+            put_bytes(&mut out, pq.as_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(fields.advertised_routes.len() as u64).to_be_bytes());
+    for route in fields.advertised_routes {
+        put_bytes(&mut out, route.as_bytes());
+    }
+    out
 }
 
 /// Connector agent — manages the TCP control plane to the Broker
@@ -122,42 +243,63 @@ impl ConnectorAgent {
             .as_secs()
     }
 
-    /// Register this Connector with the Broker
+    /// Register this Connector with the Broker (control protocol version 2).
     ///
-    /// Sends a Register message with our public key and advertised routes.
-    /// With an ML-DSA key pair the message also carries a proof of
-    /// possession: an ML-DSA-65 signature over
-    /// [`registration_auth_message`]`(public_key, timestamp)`, using the same
-    /// timestamp that is sent in the message.
+    /// Sends `Hello`, waits for the Broker's `Challenge`, then sends a
+    /// `Register` with our public key and advertised routes that answers the
+    /// challenge nonce. With an ML-DSA key pair the message also carries a
+    /// proof of possession: an ML-DSA-65 signature over
+    /// [`registration_signing_message`] for exactly the fields sent.
+    ///
+    /// A Broker that speaks another control protocol version (DyberVPN 0.3
+    /// and older speak version 1) makes this fail with an error that says so.
     pub fn register(
         &mut self,
         public_key: &[u8; 32],
         mldsa_keypair: Option<&MlDsaKeyPair>,
     ) -> io::Result<()> {
-        let timestamp = Self::now_unix();
-        let mldsa_signature = match mldsa_keypair {
-            Some(keypair) => Some(sign_registration(keypair, public_key, timestamp)?),
-            None => None,
-        };
+        self.send(&ControlMessage::Hello {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+        })?;
+        let nonce = self.await_challenge(Instant::now() + REGISTRATION_STEP_TIMEOUT)?;
 
+        let timestamp = Self::now_unix();
         let routes: Vec<String> = self
             .config
             .advertised_routes
             .iter()
             .map(|(ip, prefix)| format!("{}/{}", ip, prefix))
             .collect();
+        let pq_public_key = self
+            .config
+            .broker_pq_public_key
+            .as_ref()
+            .map(dybervpn_protocol::b64::encode);
+        let service_name = self.config.service_name.clone();
+
+        let mldsa_signature = match mldsa_keypair {
+            Some(keypair) => Some(sign_registration(
+                keypair,
+                &RegistrationFields {
+                    nonce: &nonce,
+                    public_key,
+                    pq_public_key: pq_public_key.as_deref(),
+                    advertised_routes: &routes,
+                    service_name: &service_name,
+                    timestamp,
+                },
+            )?),
+            None => None,
+        };
 
         let msg = ControlMessage::Register {
             public_key: dybervpn_protocol::b64::encode(public_key),
-            pq_public_key: self
-                .config
-                .broker_pq_public_key
-                .as_ref()
-                .map(dybervpn_protocol::b64::encode),
+            pq_public_key,
             mldsa_signature: mldsa_signature.map(|s| dybervpn_protocol::b64::encode(&s)),
             advertised_routes: routes,
-            service_name: self.config.service_name.clone(),
+            service_name,
             timestamp,
+            nonce: Some(dybervpn_protocol::b64::encode(nonce)),
         };
 
         tracing::info!(
@@ -169,7 +311,7 @@ impl ConnectorAgent {
         self.send(&msg)?;
 
         // Wait for RegisterAck (with timeout)
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + REGISTRATION_STEP_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(reply) = self.try_recv()? {
                 match reply {
@@ -197,6 +339,70 @@ impl ConnectorAgent {
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "Broker did not respond to registration",
+        ))
+    }
+
+    /// Wait for the Broker's answer to `Hello` and return the challenge nonce.
+    fn await_challenge(&mut self, deadline: Instant) -> io::Result<[u8; CHALLENGE_NONCE_LEN]> {
+        while Instant::now() < deadline {
+            let msg = match self.try_recv() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(e) => return Err(challenge_read_error(e)),
+            };
+            match msg {
+                ControlMessage::Challenge {
+                    protocol_version,
+                    nonce,
+                } => {
+                    if protocol_version != CONTROL_PROTOCOL_VERSION {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "control protocol version mismatch: the Broker speaks version {}, \
+                                 this connector speaks version {} (DyberVPN {}); run matching \
+                                 DyberVPN releases",
+                                protocol_version,
+                                CONTROL_PROTOCOL_VERSION,
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ));
+                    }
+                    return decode_nonce(&nonce);
+                }
+                ControlMessage::RegisterAck { error, .. } => {
+                    let err_msg = error.unwrap_or_else(|| "unknown".into());
+                    tracing::error!("Broker refused the connection: {}", err_msg);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("registration rejected: {}", err_msg),
+                    ));
+                }
+                ControlMessage::Disconnect { reason } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("broker disconnect: {}", reason),
+                    ));
+                }
+                other => {
+                    tracing::warn!(
+                        "Unexpected message while waiting for the registration challenge: {:?}",
+                        other
+                    );
+                }
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "control protocol version mismatch: the Broker sent no registration challenge \
+                 within {} s; this connector speaks control protocol version {} (DyberVPN {}), \
+                 which a Broker from DyberVPN 0.3 or older does not support — upgrade the Broker",
+                REGISTRATION_STEP_TIMEOUT.as_secs(),
+                CONTROL_PROTOCOL_VERSION,
+                env!("CARGO_PKG_VERSION")
+            ),
         ))
     }
 
@@ -264,6 +470,54 @@ impl Drop for ConnectorAgent {
     fn drop(&mut self) {
         let _ = self.disconnect("connector shutting down");
     }
+}
+
+/// Explain a failure to read the Broker's answer to `Hello`. A Broker from
+/// DyberVPN 0.3 or older cannot parse `Hello` and closes the connection; an
+/// unknown reply also means the two sides speak different protocols.
+fn challenge_read_error(e: io::Error) -> io::Error {
+    let closed = matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+    );
+    let what = if closed {
+        "the Broker closed the control connection without sending a registration challenge"
+    } else if e.kind() == io::ErrorKind::InvalidData {
+        "the Broker answered Hello with a message this connector does not understand"
+    } else {
+        return e;
+    };
+    io::Error::new(
+        e.kind(),
+        format!(
+            "control protocol version mismatch: {} ({}); this connector speaks control protocol \
+             version {} (DyberVPN {}), which a Broker from DyberVPN 0.3 or older does not \
+             support — upgrade the Broker",
+            what,
+            e,
+            CONTROL_PROTOCOL_VERSION,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+}
+
+/// Decode a base64 challenge nonce of exactly [`CHALLENGE_NONCE_LEN`] bytes.
+fn decode_nonce(nonce: &str) -> io::Result<[u8; CHALLENGE_NONCE_LEN]> {
+    dybervpn_protocol::b64::decode(nonce)
+        .ok()
+        .and_then(|bytes| <[u8; CHALLENGE_NONCE_LEN]>::try_from(bytes.as_slice()).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the Broker's registration challenge is not {} bytes of base64",
+                    CHALLENGE_NONCE_LEN
+                ),
+            )
+        })
 }
 
 /// Read control lines until one holds a message, a read times out, or the
@@ -337,155 +591,110 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-/// The message a connector signs to register: `SHA-256(public_key ||
-/// timestamp as big-endian u64)`, exactly what the Broker verifies.
-pub fn registration_auth_message(public_key: &[u8; 32], timestamp: u64) -> [u8; 32] {
-    let mut data = [0u8; 40];
-    data[..32].copy_from_slice(public_key);
-    data[32..].copy_from_slice(&timestamp.to_be_bytes());
-    sha256(&data)
-}
-
-/// Sign the registration message with the connector's ML-DSA key pair.
+/// Sign the registration fields with the connector's ML-DSA key pair.
 fn sign_registration(
     keypair: &MlDsaKeyPair,
-    public_key: &[u8; 32],
-    timestamp: u64,
+    fields: &RegistrationFields<'_>,
 ) -> io::Result<Vec<u8>> {
-    let message = registration_auth_message(public_key, timestamp);
+    let message = registration_signing_message(fields);
     keypair
         .sign(&message)
         .map(|sig| sig.as_bytes().to_vec())
         .map_err(|e| io::Error::other(format!("ML-DSA registration signature failed: {}", e)))
 }
 
-/// SHA-256 (FIPS 180-4).
-///
-/// The tunnel crate has no hash dependency, and only this public, non-secret
-/// registration message needs it; it is checked against the FIPS 180-4
-/// example vectors in the tests below.
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    // Padding: 0x80, zeros to 56 mod 64, then the bit length (big-endian).
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut message = data.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_be_bytes());
-
-    for start in (0..message.len()).step_by(64) {
-        let block = &message[start..start + 64];
-        let mut w = [0u32; 64];
-        for (t, word) in w.iter_mut().take(16).enumerate() {
-            let i = 4 * t;
-            *word = u32::from_be_bytes([block[i], block[i + 1], block[i + 2], block[i + 3]]);
-        }
-        for t in 16..64 {
-            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[t - 7])
-                .wrapping_add(s1);
-        }
-
-        let mut v = h;
-        for (k, wt) in K.iter().zip(w.iter()) {
-            let [a, b, c, d, e, f, g, hh] = v;
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*k)
-                .wrapping_add(*wt);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            v = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
-        }
-        for (hi, vi) in h.iter_mut().zip(v.iter()) {
-            *hi = hi.wrapping_add(*vi);
-        }
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Cursor, Read};
+    use std::net::TcpListener;
+
+    fn fields<'a>(
+        nonce: &'a [u8; 32],
+        key: &'a [u8; 32],
+        routes: &'a [String],
+        name: &'a str,
+    ) -> RegistrationFields<'a> {
+        RegistrationFields {
+            nonce,
+            public_key: key,
+            pq_public_key: None,
+            advertised_routes: routes,
+            service_name: name,
+            timestamp: 1_700_000_000,
+        }
+    }
 
     #[test]
-    fn sha256_matches_fips_180_4_examples() {
-        assert_eq!(
-            hex::encode(sha256(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    fn registration_message_is_domain_tagged_and_unambiguous() {
+        let nonce = [1u8; 32];
+        let key = [7u8; 32];
+        let routes = vec!["10.1.0.0/16".to_string(), "10.2.0.0/16".to_string()];
+        let base = registration_signing_message(&fields(&nonce, &key, &routes, "db"));
+        assert!(base.starts_with(b"dybervpn/v2/connector-register\0"));
+
+        // Every field changes the message.
+        let other_nonce = [2u8; 32];
+        let other_key = [8u8; 32];
+        let fewer = vec!["10.1.0.0/16".to_string()];
+        let variants = [
+            registration_signing_message(&fields(&other_nonce, &key, &routes, "db")),
+            registration_signing_message(&fields(&nonce, &other_key, &routes, "db")),
+            registration_signing_message(&fields(&nonce, &key, &fewer, "db")),
+            registration_signing_message(&fields(&nonce, &key, &routes, "dc")),
+            registration_signing_message(&RegistrationFields {
+                timestamp: 1_700_000_001,
+                ..fields(&nonce, &key, &routes, "db")
+            }),
+            registration_signing_message(&RegistrationFields {
+                pq_public_key: Some("AAAA"),
+                ..fields(&nonce, &key, &routes, "db")
+            }),
+        ];
+        for v in &variants {
+            assert_ne!(v, &base);
+        }
+
+        // Length prefixes: moving bytes between fields changes the message.
+        let a = vec!["10.1.0.0/1".to_string(), "6".to_string()];
+        let b = vec!["10.1.0.0/16".to_string()];
+        assert_ne!(
+            registration_signing_message(&fields(&nonce, &key, &a, "x")),
+            registration_signing_message(&fields(&nonce, &key, &b, "x"))
         );
-        assert_eq!(
-            hex::encode(sha256(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            hex::encode(sha256(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        // Multi-block message (1,000,000 x 'a' from FIPS 180-4 is slow; use
-        // the 896-bit two-block example instead).
-        assert_eq!(
-            hex::encode(sha256(
-                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
-            )),
-            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        assert_ne!(
+            registration_signing_message(&fields(&nonce, &key, &[], "ab")),
+            registration_signing_message(&RegistrationFields {
+                pq_public_key: Some("b"),
+                ..fields(&nonce, &key, &[], "a")
+            })
         );
     }
 
     #[test]
-    fn registration_signature_verifies_over_broker_message() {
+    fn registration_signature_verifies_over_the_signing_message() {
         let keypair = MlDsaKeyPair::generate().expect("ML-DSA keygen");
-        let public_key = [7u8; 32];
-        let timestamp = 1_700_000_000u64;
+        let nonce = [3u8; 32];
+        let key = [7u8; 32];
+        let routes = vec!["10.1.0.0/16".to_string()];
+        let f = fields(&nonce, &key, &routes, "db");
 
-        let sig = sign_registration(&keypair, &public_key, timestamp).unwrap();
-
-        // The Broker verifies SHA-256(public_key || timestamp_be).
-        let mut data = public_key.to_vec();
-        data.extend_from_slice(&timestamp.to_be_bytes());
-        let message = sha256(&data);
-        assert_eq!(message, registration_auth_message(&public_key, timestamp));
-
+        let sig = sign_registration(&keypair, &f).unwrap();
         let signature = dybervpn_protocol::MlDsaSignature::from_bytes(&sig).unwrap();
         let backend = dybervpn_protocol::select_backend();
         assert!(backend
-            .mldsa_verify(&keypair.public_key, &message, &signature)
+            .mldsa_verify(
+                &keypair.public_key,
+                &registration_signing_message(&f),
+                &signature
+            )
             .unwrap());
-        // A different timestamp must not verify.
-        let other = registration_auth_message(&public_key, timestamp + 1);
+        // The same registration over another connection's nonce does not.
+        let other_nonce = [4u8; 32];
+        let other = registration_signing_message(&RegistrationFields {
+            nonce: &other_nonce,
+            ..f
+        });
         assert!(!backend
             .mldsa_verify(&keypair.public_key, &other, &signature)
             .unwrap_or(false));
@@ -513,6 +722,33 @@ mod tests {
                 .kind(),
             io::ErrorKind::ConnectionReset
         );
+    }
+
+    /// The wire names of the version 2 messages.
+    #[test]
+    fn hello_and_challenge_wire_format() {
+        let hello = serde_json::to_string(&ControlMessage::Hello {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+        })
+        .unwrap();
+        assert_eq!(hello, r#"{"type":"Hello","protocol_version":2}"#);
+        let challenge: ControlMessage =
+            serde_json::from_str(r#"{"type":"Challenge","protocol_version":2,"nonce":"AAAA"}"#)
+                .unwrap();
+        assert!(matches!(
+            challenge,
+            ControlMessage::Challenge {
+                protocol_version: 2,
+                ..
+            }
+        ));
+        // A version 1 Register still parses (so the Broker can name the
+        // mismatch); it has no nonce.
+        let v1: ControlMessage = serde_json::from_str(
+            r#"{"type":"Register","public_key":"AAAA","advertised_routes":[],"service_name":"x","timestamp":1}"#,
+        )
+        .unwrap();
+        assert!(matches!(v1, ControlMessage::Register { nonce: None, .. }));
     }
 
     #[test]
@@ -579,5 +815,168 @@ mod tests {
             got,
             Some(ControlMessage::Heartbeat { timestamp: 9 })
         ));
+    }
+
+    // ─── The registration exchange against scripted brokers ──────────────
+
+    /// A connector config pointing at a scripted broker on loopback, and the
+    /// broker side of the accepted connection.
+    fn scripted_broker() -> (ConnectorAgent, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = ConnectorConfig {
+            broker_control: listener.local_addr().unwrap(),
+            advertised_routes: vec![("10.1.0.0".parse().unwrap(), 16)],
+            service_name: "db".into(),
+            ..ConnectorConfig::default()
+        };
+        let agent = ConnectorAgent::new(&config).unwrap();
+        (agent, listener)
+    }
+
+    fn read_message(reader: &mut BufReader<TcpStream>) -> ControlMessage {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    fn write_message(stream: &mut TcpStream, msg: &ControlMessage) {
+        let mut json = serde_json::to_vec(msg).unwrap();
+        json.push(b'\n');
+        stream.write_all(&json).unwrap();
+    }
+
+    /// The normal version 2 exchange: Hello, Challenge, a Register signed
+    /// over that nonce, RegisterAck.
+    #[test]
+    fn register_answers_the_broker_challenge() {
+        let keypair = MlDsaKeyPair::generate().unwrap();
+        let public = keypair.public_key.clone();
+        let (mut agent, listener) = scripted_broker();
+        let broker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            assert!(matches!(
+                read_message(&mut reader),
+                ControlMessage::Hello {
+                    protocol_version: CONTROL_PROTOCOL_VERSION
+                }
+            ));
+            let nonce = [0x5Au8; 32];
+            write_message(
+                &mut stream,
+                &ControlMessage::Challenge {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    nonce: dybervpn_protocol::b64::encode(nonce),
+                },
+            );
+            let ControlMessage::Register {
+                public_key,
+                pq_public_key,
+                mldsa_signature,
+                advertised_routes,
+                service_name,
+                timestamp,
+                nonce: echoed,
+            } = read_message(&mut reader)
+            else {
+                panic!("expected Register");
+            };
+            assert_eq!(echoed, Some(dybervpn_protocol::b64::encode(nonce)));
+            let key: [u8; 32] = dybervpn_protocol::b64::decode(&public_key)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let message = registration_signing_message(&RegistrationFields {
+                nonce: &nonce,
+                public_key: &key,
+                pq_public_key: pq_public_key.as_deref(),
+                advertised_routes: &advertised_routes,
+                service_name: &service_name,
+                timestamp,
+            });
+            let sig = dybervpn_protocol::b64::decode(&mldsa_signature.unwrap()).unwrap();
+            let sig = dybervpn_protocol::MlDsaSignature::from_bytes(&sig).unwrap();
+            assert!(dybervpn_protocol::select_backend()
+                .mldsa_verify(&public, &message, &sig)
+                .unwrap());
+            write_message(
+                &mut stream,
+                &ControlMessage::RegisterAck {
+                    success: true,
+                    error: None,
+                },
+            );
+            stream
+        });
+
+        agent.register(&[9u8; 32], Some(&keypair)).unwrap();
+        assert!(agent.is_registered());
+        drop(broker.join().unwrap());
+    }
+
+    /// A DyberVPN 0.3 Broker cannot parse Hello and drops the connection: the
+    /// connector names the version mismatch at once instead of hanging.
+    #[test]
+    fn register_with_a_v1_broker_names_the_version_mismatch() {
+        let (mut agent, listener) = scripted_broker();
+        let broker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            // What a 0.3 Broker does with a line it cannot parse.
+            drop(stream);
+            line
+        });
+
+        let started = Instant::now();
+        let err = agent.register(&[9u8; 32], None).unwrap_err();
+        assert!(broker.join().unwrap().contains("\"Hello\""));
+        let text = err.to_string();
+        assert!(text.contains("version mismatch"), "{}", text);
+        assert!(text.contains("upgrade the Broker"), "{}", text);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!agent.is_registered());
+    }
+
+    /// A Broker that speaks another version, or refuses ours, is reported.
+    #[test]
+    fn challenge_version_and_refusals_are_reported() {
+        for (reply, expect) in [
+            (
+                ControlMessage::Challenge {
+                    protocol_version: 3,
+                    nonce: dybervpn_protocol::b64::encode([0u8; 32]),
+                },
+                "version mismatch",
+            ),
+            (
+                ControlMessage::Challenge {
+                    protocol_version: CONTROL_PROTOCOL_VERSION,
+                    nonce: dybervpn_protocol::b64::encode([0u8; 16]),
+                },
+                "32 bytes",
+            ),
+            (
+                ControlMessage::RegisterAck {
+                    success: false,
+                    error: Some("control protocol version mismatch: test".into()),
+                },
+                "version mismatch: test",
+            ),
+        ] {
+            let (mut agent, listener) = scripted_broker();
+            let broker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let _hello = read_message(&mut reader);
+                write_message(&mut stream, &reply);
+                stream
+            });
+            let err = agent.register(&[9u8; 32], None).unwrap_err();
+            assert!(err.to_string().contains(expect), "{}", err);
+            drop(broker.join().unwrap());
+        }
     }
 }
