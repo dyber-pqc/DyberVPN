@@ -21,7 +21,7 @@ export function AboutPage() {
           ["Authentication", "ML-DSA-65 (FIPS 204)"],
           ["Data Cipher", "ChaCha20-Poly1305"],
           ["Artifact Signing", "ML-DSA-65 (.sig.mldsa)"],
-          ["Compliance", "CNSA 2.0 aligned"],
+          ["Standards", "FIPS 203 / 204 algorithms"],
           ["HW Acceleration", "QUAC 100 (optional)"],
         ].map(([k, v]) => (
           <div key={k} className={styles.gridRow}>

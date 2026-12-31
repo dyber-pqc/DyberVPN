@@ -306,7 +306,7 @@ export function SettingsPage({ settings, updateSetting, updateSettings, auditLog
               </SettingRow>
               <SettingRow icon="key" label="Default Mode" desc="Default cryptographic mode when enrolling this device with a fleet server.">
                 <Select value={settings.preferredMode} onChange={v => updateSetting("preferredMode", v)} options={[
-                  { value: "hybrid", label: "Hybrid (recommended)" }, { value: "pqonly", label: "PQ-Only (CNSA 2.0)" }, { value: "classic", label: "Classic (WireGuard)" },
+                  { value: "hybrid", label: "Hybrid (recommended)" }, { value: "pqonly", label: "PQ-Only (ML-DSA auth)" }, { value: "classic", label: "Classic (WireGuard)" },
                 ]} />
               </SettingRow>
               <SettingRow icon="refresh" label="Key Rotation Interval" notEnforced desc="How often session keys are renegotiated. Lower = more secure, slightly more overhead." last>
@@ -319,7 +319,7 @@ export function SettingsPage({ settings, updateSetting, updateSettings, auditLog
                 { label: "Key Exchange", algo: settings.preferredMode === "classic" ? "X25519 (Curve25519)" : "ML-KEM-768 + X25519", fips: settings.preferredMode !== "classic" ? "FIPS 203" : "\u2014", level: settings.preferredMode !== "classic" ? "NIST Level 3" : "128-bit classical", color: "#a78bfa" },
                 { label: "Authentication", algo: settings.preferredMode === "pqonly" ? "ML-DSA-65" : "X25519 static (Noise IK)", fips: settings.preferredMode === "pqonly" ? "FIPS 204" : "\u2014", level: settings.preferredMode === "pqonly" ? "NIST Level 3" : "128-bit classical", color: "#34d399" },
                 { label: "Symmetric Cipher", algo: "ChaCha20-Poly1305", fips: "\u2014", level: "256-bit (quantum-safe)", color: "#38bdf8" },
-                { label: "Key Derivation", algo: "HKDF-SHA256", fips: "FIPS 198-1", level: "256-bit", color: "#f59e0b" },
+                { label: "Key Derivation", algo: "HKDF (HMAC-BLAKE2s)", fips: "\u2014", level: "Noise / WireGuard KDF", color: "#f59e0b" },
               ].map(a => (
                 <div key={a.label} className={styles.algoCard}>
                   <div className={styles.algoLabel}>{a.label.toUpperCase()}</div>
@@ -335,14 +335,14 @@ export function SettingsPage({ settings, updateSetting, updateSettings, auditLog
         {settingsTab === "compliance" && (
           <div className={styles.sectionAnim}>
             <h3 className={styles.sectionTitle}>Compliance</h3>
-            <p className={styles.sectionDesc}>CNSA 2.0 alignment, FIPS status, and audit trail</p>
-            <div className={styles.sectionLabel}>CNSA 2.0 ALIGNMENT</div>
+            <p className={styles.sectionDesc}>CNSA 2.0 gap analysis, FIPS status, and audit trail</p>
+            <div className={styles.sectionLabel}>CNSA 2.0 GAP ANALYSIS (NOT YET MET)</div>
             <div className={styles.card}>
               {[
-                { req: "Key Exchange: ML-KEM (FIPS 203)", status: settings.preferredMode !== "classic" ? "pass" : "warn", detail: settings.preferredMode !== "classic" ? "ML-KEM-768 active (Level 3). Upgrade to ML-KEM-1024 for Level 5." : "Classical X25519 only \u2014 not quantum resistant" },
-                { req: "Digital Signature: ML-DSA (FIPS 204)", status: settings.preferredMode === "pqonly" ? "pass" : "warn", detail: settings.preferredMode === "pqonly" ? "ML-DSA-65 active for authentication" : "Classical X25519 static-key auth \u2014 switch to PQ-Only for ML-DSA" },
-                { req: "Symmetric Encryption: AES-256 or equivalent", status: "pass", detail: "ChaCha20-Poly1305 (256-bit) \u2014 quantum resistant symmetric cipher" },
-                { req: "Hashing: SHA-384 or SHA-512", status: "info", detail: "HKDF-SHA256 in use. SHA-384/512 upgrade planned for CNSA 2.0 strict." },
+                { req: "Key Exchange: ML-KEM (FIPS 203)", status: "warn", detail: settings.preferredMode !== "classic" ? "ML-KEM-768 (NIST Level 3) in use. CNSA 2.0 requires ML-KEM-1024." : "Classical X25519 only \u2014 not quantum resistant" },
+                { req: "Digital Signature: ML-DSA (FIPS 204)", status: "warn", detail: settings.preferredMode === "pqonly" ? "ML-DSA-65 (NIST Level 3) in use. CNSA 2.0 requires ML-DSA-87." : "Classical X25519 static-key auth \u2014 switch to PQ-Only for ML-DSA" },
+                { req: "Symmetric Encryption: AES-256", status: "warn", detail: "ChaCha20-Poly1305 (256-bit key) in use. CNSA 2.0 requires AES-256." },
+                { req: "Hashing: SHA-384 or SHA-512", status: "warn", detail: "Handshake hashing and key derivation use BLAKE2s (WireGuard Noise). CNSA 2.0 requires SHA-384 or SHA-512." },
                 { req: "No hybrid/transitional cryptography", status: settings.preferredMode === "pqonly" ? "pass" : "info", detail: settings.preferredMode === "pqonly" ? "PQ-Only mode: no classical fallback" : "Hybrid mode uses classical + PQ (CNSA 2.0 considers hybrid transitional)" },
               ].map((c, i, arr) => (
                 <div key={i} className={`${styles.cnsaItem} ${i === arr.length - 1 ? styles.cnsaItemLast : ""}`}>

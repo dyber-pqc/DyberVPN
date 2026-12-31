@@ -231,14 +231,14 @@ Crypto Backend: software (ml-kem + dalek)
 
 Algorithms:
   Key Exchange: ML-KEM-768 + X25519 (hybrid)
-  Authentication: Ed25519 (Phase 1), ML-DSA-65 (pq-only)
+  Authentication: X25519 static key (classic, hybrid), ML-DSA-65 (pq-only)
   AEAD: ChaCha20-Poly1305
-  Hash: BLAKE2s, SHA-256
+  Hash / KDF: BLAKE2s (Noise handshake), SHA-256
 
 Compliance:
   NIST FIPS 203 (ML-KEM)
   NIST FIPS 204 (ML-DSA) - pq-only mode
-  CNSA 2.0 Aligned
+  Not FIPS 140-3 validated; not CNSA 2.0 compliant (see docs/security-model.md)
 
 License: Apache-2.0 (new code), BSD-3-Clause (BoringTun-derived)
 ```

@@ -2,7 +2,7 @@
 // Copyright 2026 Dyber, Inc.
 //
 // Post-Quantum VPN for Infrastructure You Control
-// Open Source - Self-Hosted - CNSA 2.0 Aligned
+// Open Source - Self-Hosted - NIST FIPS 203 / 204 algorithms
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { usePage } from "./router/RouterContext";

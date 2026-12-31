@@ -10,7 +10,8 @@
 //! - **PQ Authentication**: ML-DSA-65 (NIST FIPS 204) signatures for pq-only mode.
 //! - **Pluggable Backends**: Abstract `CryptoBackend` trait allows swapping
 //!   between software and hardware (QUAC 100) implementations.
-//! - **CNSA 2.0 Aligned**: Algorithm choices aligned with NSA CNSA 2.0 requirements.
+//! - **Not CNSA 2.0**: the suite is NIST Level 3 (ML-KEM-768, ML-DSA-65); CNSA 2.0
+//!   requires ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384/512.
 //!
 //! # Operating Modes
 //!

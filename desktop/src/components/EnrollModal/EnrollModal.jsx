@@ -108,7 +108,7 @@ export function EnrollModal({ onConfirm, onCancel, defaultMode = "hybrid" }) {
         <div className={styles.selectWrap}>
           <Select value={mode} onChange={setMode} options={[
             { value: "hybrid", label: "Hybrid (recommended)" },
-            { value: "pqonly", label: "PQ-Only (CNSA 2.0)" },
+            { value: "pqonly", label: "PQ-Only (ML-DSA auth)" },
             { value: "classic", label: "Classic (WireGuard)" },
           ]} />
         </div>

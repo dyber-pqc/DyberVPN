@@ -103,16 +103,18 @@ The hybrid approach combines both algorithms:
 - **Handshake Timeout**: 5 seconds
 - **Keepalive**: Configurable (default: disabled)
 
-## CNSA 2.0 Compliance
+## CNSA 2.0 Gap Analysis
 
-DyberVPN aligns with NSA's Commercial National Security Algorithm Suite 2.0:
+DyberVPN does **not** meet NSA's Commercial National Security Algorithm Suite 2.0 today. It uses NIST Level 3 post-quantum algorithms and the WireGuard symmetric suite:
 
-| CNSA 2.0 Requirement | DyberVPN Implementation |
-|---------------------|------------------------|
-| Key Establishment | ML-KEM-768 (Level 3) |
-| Digital Signature | ML-DSA-65 (Phase 2) |
-| Symmetric Key | AES-256 equivalent (ChaCha20) |
-| Hash | SHA-384+ (SHA-256, BLAKE2s) |
+| CNSA 2.0 requirement | DyberVPN today | Met? |
+|---|---|---|
+| Key establishment: ML-KEM-1024 | ML-KEM-768 (Level 3), hybrid with X25519 | No |
+| Signatures: ML-DSA-87 | ML-DSA-65 (Level 3), pq-only mode only | No |
+| Symmetric: AES-256 | ChaCha20-Poly1305 (256-bit key) | No |
+| Hashing: SHA-384 or SHA-512 | BLAKE2s (Noise handshake KDF), SHA-256 | No |
+
+Meeting CNSA 2.0 would need a new protocol suite (ML-KEM-1024, ML-DSA-87, AES-256-GCM, SHA-384 KDF), which is a wire-format change.
 
 ## Security Recommendations
 

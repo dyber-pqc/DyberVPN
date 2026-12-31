@@ -60,6 +60,21 @@ DyberVPN supports **full post-quantum authentication** with ML-DSA-65 signatures
 - **Graceful Shutdown**: All tunnels torn down cleanly on exit
 - **Demo Mode**: Full UI runs in any browser without the Tauri backend for development
 
+#### Screenshots
+
+These show the desktop UI in demo mode, with sample tunnels and traffic and no real connection. They were taken at the app's default 960×660 window size.
+
+| | |
+|---|---|
+| ![Hybrid tunnel connected](docs/screenshots/tunnels-hybrid-connected.png) | ![PQ-only tunnel connected](docs/screenshots/tunnels-pqonly-connected.png) |
+| **Tunnels**: hybrid tunnel (ML-KEM-768 + X25519) | **Tunnels**: PQ-only tunnel with ML-DSA-65 authentication |
+| ![Key manager](docs/screenshots/keys.png) | ![Cryptography settings](docs/screenshots/settings-cryptography.png) |
+| **Keys**: generate hybrid, PQ-only or classic key pairs | **Settings → Cryptography**: the algorithm suite in use |
+| ![Compliance settings](docs/screenshots/settings-compliance.png) | ![Fleet settings](docs/screenshots/settings-fleet.png) |
+| **Settings → Compliance**: CNSA 2.0 gap analysis, FIPS status, audit log | **Settings → Fleet**: enrollment and device posture |
+| ![About](docs/screenshots/about.png) | |
+| **About** | |
+
 ## Quick Start
 
 ### Installation
@@ -387,7 +402,7 @@ Key test areas:
 - **PQ Authentication**: ML-DSA-65 signatures provide quantum-resistant peer authentication
 - **Defense in Depth**: Classical algorithms provide fallback if PQ algorithms have undiscovered weaknesses
 - **Forward Secrecy**: Ephemeral keys generated per handshake
-- **CNSA 2.0 Aligned**: Algorithm choices meet NSA Commercial National Security Algorithm Suite 2.0 requirements
+- **Not CNSA 2.0 (yet)**: CNSA 2.0 requires ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384/512; DyberVPN uses ML-KEM-768, ML-DSA-65, ChaCha20-Poly1305 and BLAKE2s. See the gap analysis in [docs/security-model.md](docs/security-model.md#cnsa-20-gap-analysis)
 - **Zero Trust**: No implicit trust — every packet is policy-evaluated at the Broker before forwarding
 - **No Inbound Firewall Rules**: Both Connectors and Clients initiate outbound connections to the Broker
 - **Session Stitching Isolation**: Traffic between Client and Connector is decrypted, inspected, and re-encrypted at the Broker — each side has an independent WireGuard session
@@ -539,7 +554,8 @@ Full documentation: [docs/enterprise-security.md](docs/enterprise-security.md)
 
 - **NIST FIPS 203**: ML-KEM (Module-Lattice-Based Key-Encapsulation Mechanism)
 - **NIST FIPS 204**: ML-DSA (Module-Lattice-Based Digital Signature Algorithm)
-- **CNSA 2.0**: NSA Commercial National Security Algorithm Suite 2.0
+- **Not FIPS 140-3 validated**: the algorithms follow FIPS 203 / 204, but the crypto module has no CMVP certificate
+- **CNSA 2.0**: not met yet; see the [gap analysis](docs/security-model.md#cnsa-20-gap-analysis)
 - **SOC 2**: Structured audit logging (CC6.1, CC6.2, CC6.3, CC7.2)
 - **FedRAMP**: Access control + audit trail (AC-2, AC-3, AU-2, AU-3)
 - **HIPAA**: Access controls + audit controls (§164.312)

@@ -1895,14 +1895,14 @@ fn cmd_version() -> Result<()> {
     println!();
     println!("Algorithms:");
     println!("  Key Exchange: ML-KEM-768 + X25519 (hybrid)");
-    println!("  Authentication: Ed25519 (Phase 1), ML-DSA-65 (pq-only)");
+    println!("  Authentication: X25519 static key (classic, hybrid), ML-DSA-65 (pq-only)");
     println!("  AEAD: ChaCha20-Poly1305");
-    println!("  Hash: BLAKE2s, SHA-256");
+    println!("  Hash / KDF: BLAKE2s (Noise handshake), SHA-256");
     println!();
     println!("Compliance:");
     println!("  NIST FIPS 203 (ML-KEM)");
     println!("  NIST FIPS 204 (ML-DSA) - pq-only mode");
-    println!("  CNSA 2.0 Aligned");
+    println!("  Not FIPS 140-3 validated; not CNSA 2.0 compliant (see docs/security-model.md)");
     println!();
     println!("License: Apache-2.0 (new code), BSD-3-Clause (BoringTun-derived)");
 
