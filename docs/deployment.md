@@ -469,7 +469,7 @@ iptables -A FORWARD -i dvpn0 -j ACCEPT
 iptables -A FORWARD -o dvpn0 -j ACCEPT
 
 # NAT (if routing to internet)
-iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -o eth0 -j MASQUERADE
 ```
 
 ### ufw
@@ -487,6 +487,64 @@ firewall-cmd --permanent --add-port=51820/udp
 firewall-cmd --permanent --add-interface=dvpn0 --zone=trusted
 firewall-cmd --reload
 ```
+
+### Full-tunnel clients (NAT)
+
+Clients with `allowed_ips = "0.0.0.0/0"` send all their traffic to the
+server (the client side sets up its routes itself, see
+[Routes and full tunnel](network-protection.md#routes-and-full-tunnel)).
+The server must forward it and hide the tunnel addresses behind its own
+address. DyberVPN turns on `net.ipv4.ip_forward` when `forwarding = true`
+(see [Routing and IP forwarding](configuration.md#routing-and-ip-forwarding))
+but never adds NAT rules. The examples assume the tunnel subnet
+`10.200.200.0/24`, tunnel interface `dvpn0` and uplink `eth0`.
+
+```toml
+# /etc/dybervpn/server.toml
+[interface]
+forwarding = true
+```
+
+```bash
+# Forwarding at boot (a hardened systemd unit cannot write the sysctl)
+echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-dybervpn.conf
+sysctl --system
+```
+
+**nftables** (`/etc/nftables.conf`, loaded by `nftables.service`):
+
+```
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr 10.200.200.0/24 oifname "eth0" masquerade
+    }
+}
+```
+
+If the host has a `forward` chain with `policy drop`, also allow the tunnel
+traffic through it:
+
+```
+iifname "dvpn0" oifname "eth0" accept
+iifname "eth0" oifname "dvpn0" ct state established,related accept
+```
+
+**iptables** (saved with `iptables-save > /etc/iptables/rules.v4` and the
+`iptables-persistent` package, or your distribution's equivalent):
+
+```bash
+iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -o eth0 -j MASQUERADE
+iptables -A FORWARD -i dvpn0 -o eth0 -j ACCEPT
+iptables -A FORWARD -i eth0 -o dvpn0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+**firewalld:** `firewall-cmd --permanent --zone=public --add-masquerade`
+(the zone of the uplink), then `firewall-cmd --reload`.
+
+Without an `[access_control]` policy, full-tunnel clients can reach
+everything the server can reach, including its LAN. `tests/e2e/full-tunnel.sh`
+runs this setup end to end in containers.
 
 ## Monitoring
 
