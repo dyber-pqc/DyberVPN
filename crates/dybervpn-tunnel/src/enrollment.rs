@@ -1717,6 +1717,23 @@ impl Inner {
                 ));
             }
         }
+        // A key published in the project's git history (CICD-5) would also
+        // make the server config unloadable on the next reload or restart.
+        let pq = request
+            .pq_public_key
+            .as_deref()
+            .and_then(|k| dybervpn_protocol::b64::decode(k).ok());
+        let md = request
+            .mldsa_public_key
+            .as_deref()
+            .and_then(|k| dybervpn_protocol::b64::decode(k).ok());
+        crate::leaked_keys::check_peer_keys(
+            "enrolling client",
+            &client_key,
+            pq.as_deref(),
+            md.as_deref(),
+        )
+        .map_err(|e| bad(&e))?;
 
         tracing::info!("Enrollment request: name='{}' from {}", request.name, addr);
 
@@ -3046,6 +3063,26 @@ mod tests {
         assert_eq!(status, 429);
         let (status, _) = http_request(srv.addr, "GET", "/health", None, None);
         assert_eq!(status, 429);
+    }
+
+    /// CICD-5: a key published in the git history is refused and nothing
+    /// is written.
+    #[test]
+    fn enrollment_refuses_published_key() {
+        let leaked = include_str!("../testdata/cicd5-leaked-keys.txt")
+            .lines()
+            .find_map(|l| l.strip_prefix("x25519-public "))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .unwrap()
+            .to_string();
+        let token = "test-token-leaked";
+        let srv = TestServer::start(token, "classic", "", |_| {});
+        let before = srv.config_text();
+        let body = enroll_body("reused", &leaked, None, None);
+        let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
+        assert_eq!(status, 400, "{}", resp);
+        assert!(resp.contains("git history"), "{}", resp);
+        assert_eq!(srv.config_text(), before);
     }
 
     // ─── TLS (BRK-3 / DESK-2) ───────────────────────────────────────────

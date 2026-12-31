@@ -245,6 +245,13 @@ pq_private_key = "..."
 
 ## Validation
 
+`dybervpn up` (and `dybervpn check`, config reloads, `dybervpn broker` and
+the enrollment API) refuse keys that were published in the project's git
+history (security audit CICD-5): example configs and key files from early
+development contained real keys. The error names the key and the commit; the
+only fix is new keys (`dybervpn genkey -m pqonly`) and handing the new public
+keys to every peer.
+
 Validate configuration before starting:
 
 ```bash

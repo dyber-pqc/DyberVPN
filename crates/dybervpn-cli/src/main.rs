@@ -1972,6 +1972,11 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
     config
         .validate()
         .context("Configuration validation failed")?;
+    // The checks `dybervpn up` adds, such as refusing keys that were
+    // published in the project's git history (CICD-5).
+    convert_config(&config)?
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {}", e))?;
 
     println!("✓ Configuration is valid");
     println!();
@@ -3623,6 +3628,38 @@ fn cmd_connect(config_path: &PathBuf, mode_override: Option<&str>) -> Result<()>
 }
 
 /// Run as a ZTNA Broker
+/// Refuse broker, connector and client keys that were published in the
+/// project's git history (security audit CICD-5).
+fn check_broker_leaked_keys(config: &dybervpn_broker::config::BrokerConfig) -> Result<(), String> {
+    use dybervpn_tunnel::leaked_keys::{check_peer_keys, check_private_keys};
+
+    check_private_keys(
+        &config.private_key,
+        config.pq_private_key.as_deref(),
+        config.mldsa_private_key.as_deref(),
+    )?;
+    for (i, c) in config.authorized_connectors.iter().enumerate() {
+        check_peer_keys(
+            &format!("authorized connector {}", i),
+            &c.public_key,
+            None,
+            c.mldsa_public_key.as_deref(),
+        )?;
+    }
+    for (i, key) in config.authorized_clients.iter().enumerate() {
+        check_peer_keys(&format!("authorized client {}", i), key, None, None)?;
+    }
+    for (i, c) in config.authorized_client_entries.iter().enumerate() {
+        check_peer_keys(
+            &format!("[[broker.authorized_client]] {}", i),
+            &c.public_key,
+            None,
+            c.mldsa_public_key.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
 fn cmd_broker(config_path: &PathBuf) -> Result<()> {
     use dybervpn_broker::broker::Broker;
     use dybervpn_broker::config::{BrokerConfig, BrokerConfigFile};
@@ -3652,6 +3689,8 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
         .filter(|p| !p.is_empty());
     let broker_config = BrokerConfig::from_section(&section)
         .map_err(|e| anyhow::anyhow!("Invalid broker config {}: {}", config_path.display(), e))?;
+    check_broker_leaked_keys(&broker_config)
+        .map_err(|e| anyhow::anyhow!("Broker config {} rejected: {}", config_path.display(), e))?;
     broker_config.validate().map_err(|e| {
         anyhow::anyhow!(
             "Broker config {} rejected: {}\n\nSet `policy_file = \"/etc/dybervpn/broker-policy.json\"` \
@@ -3897,6 +3936,47 @@ mod tests {
         assert!(err.contains("crl_path"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broker_refuses_published_keys() {
+        use dybervpn_broker::config::{AuthorizedClient, BrokerConfig};
+
+        let fixture = include_str!("../../dybervpn-tunnel/testdata/cicd5-leaked-keys.txt");
+        let key = |kind: &str| -> Vec<u8> {
+            fixture
+                .lines()
+                .find_map(|l| l.strip_prefix(kind))
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .map(|b64| dybervpn_protocol::b64::decode(b64).unwrap())
+                .unwrap()
+        };
+        let fresh = || dybervpn_protocol::select_backend().x25519_keygen().unwrap();
+
+        let mut config = BrokerConfig {
+            private_key: fresh().1,
+            ..BrokerConfig::default()
+        };
+        super::check_broker_leaked_keys(&config).unwrap();
+
+        config.authorized_clients = vec![fresh().0, key("x25519-public ").try_into().unwrap()];
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("authorized client 1"), "{}", err);
+        assert!(err.contains("git history"), "{}", err);
+
+        config.authorized_clients.clear();
+        config.authorized_client_entries = vec![AuthorizedClient {
+            public_key: fresh().0,
+            mldsa_public_key: Some(key("mldsa65-public ")),
+            allowed_ips: Vec::new(),
+        }];
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("mldsa_public_key"), "{}", err);
+
+        config.authorized_client_entries.clear();
+        config.private_key = key("x25519-private ").try_into().unwrap();
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("interface private_key"), "{}", err);
     }
 
     #[test]

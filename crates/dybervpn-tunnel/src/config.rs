@@ -309,6 +309,21 @@ impl TunnelConfig {
             }
         }
 
+        // Keys published in the project's git history (CICD-5).
+        crate::leaked_keys::check_private_keys(
+            &self.private_key,
+            self.pq_private_key.as_deref(),
+            self.mldsa_private_key.as_deref(),
+        )?;
+        if let Some(ref connector) = self.connector {
+            crate::leaked_keys::check_peer_keys(
+                "connector broker",
+                &connector.broker_public_key,
+                connector.broker_pq_public_key.as_deref(),
+                connector.broker_mldsa_public_key.as_deref(),
+            )?;
+        }
+
         self.validate_peers()
     }
 
@@ -369,6 +384,18 @@ impl TunnelConfig {
                     ));
                 }
             }
+
+            // Keys published in the project's git history (CICD-5).
+            let role = match peer.name {
+                Some(ref name) => format!("peer {} ({})", i, name),
+                None => format!("peer {}", i),
+            };
+            crate::leaked_keys::check_peer_keys(
+                &role,
+                &peer.public_key,
+                peer.pq_public_key.as_deref(),
+                peer.mldsa_public_key.as_deref(),
+            )?;
         }
 
         Ok(())

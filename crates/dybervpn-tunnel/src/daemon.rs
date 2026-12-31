@@ -3257,6 +3257,54 @@ mod tests {
         )
     }
 
+    /// CICD-5: a reload that adds a peer whose key was published in the git
+    /// history is refused as a whole; startup refuses the same config.
+    #[test]
+    fn reload_refuses_published_peer_key() {
+        let leaked: [u8; 32] = include_str!("../testdata/cicd5-leaked-keys.txt")
+            .lines()
+            .find_map(|l| l.strip_prefix("x25519-public "))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .map(|b64| {
+                dybervpn_protocol::b64::decode(b64)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            })
+            .unwrap();
+        let server_sk = StaticSecret::random_from_rng(OsRng);
+        let a_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
+        let mut server = Daemon::new(classic_server_config(
+            &server_sk,
+            92,
+            vec![PeerConfig::new(a_key)
+                .with_name("a".to_string())
+                .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 92, 0, 2)), 32)],
+        ))
+        .unwrap();
+        init_daemon_test_mode(&mut server);
+
+        let text = format!(
+            "[interface]\nprivate_key = \"{}\"\naddress = \"10.92.0.1/24\"\nmode = \"classic\"\n\n{}{}",
+            dybervpn_protocol::b64::encode(server_sk.to_bytes()),
+            toml_peer(&a_key, "a", "10.92.0.2/32", ""),
+            toml_peer(&leaked, "leaked", "10.92.0.3/32", ""),
+        );
+        let mut out_buf = vec![0u8; 8192];
+        let err = server.reload_from_str(&text, &mut out_buf).unwrap_err();
+        assert!(err.to_string().contains("git history"), "{}", err);
+        assert_eq!(server.peers.len(), 1, "nothing applied");
+
+        let err = Daemon::new(classic_server_config(
+            &server_sk,
+            92,
+            vec![PeerConfig::new(leaked)],
+        ))
+        .err()
+        .expect("startup must refuse a published peer key");
+        assert!(err.to_string().contains("CICD-5"), "{}", err);
+    }
+
     /// TUN-14: reload validates first, updates changed peers (rebuilding them
     /// when keys or keepalive change), keeps sessions of unchanged peers and
     /// installs new peers with their preshared key.
