@@ -24,7 +24,9 @@ defaults, so read "Upgrading from 0.3" first.
 - **Servers no longer route by default.** Without `[interface] forwarding =
   true`, a server only accepts traffic addressed to itself and leaves
   `net.ipv4.ip_forward` alone. Set it on servers that connect clients to each
-  other or to a LAN, or that act as a full-tunnel gateway.
+  other or to a LAN, or that act as a full-tunnel gateway. A full-tunnel
+  gateway also needs a masquerade (NAT) rule, which DyberVPN does not add;
+  docs/configuration.md has nftables, iptables and firewalld examples.
 - **The enrollment API needs TLS on a network.** `dybervpn up` refuses to serve
   it as plaintext HTTP on a non-loopback address. Set `[enrollment] tls_cert`
   and `tls_key`, put it behind a TLS proxy on a loopback address, or opt into
@@ -92,6 +94,16 @@ defaults, so read "Upgrading from 0.3" first.
   all traffic outside DyberVPN tunnels even with no tunnel connected, across
   reboots. `dybervpn up` prints a `DYBERVPN_READY` line listing the
   protections in force.
+- Routes for `allowed_ips` are installed on Windows (IP Helper API) and macOS
+  (`route`) as well as Linux, and removed when a peer is removed or revoked and
+  on a clean shutdown. Only routes DyberVPN added are ever removed.
+- Full tunnel works (`allowed_ips = "0.0.0.0/0, ::/0"`). The default route is
+  installed as two half routes, so the existing default route is left alone,
+  and each VPN server endpoint gets a host route via the previous next hop so
+  the encrypted traffic does not loop into the tunnel. That bypass route
+  follows a roaming endpoint and is put back if it disappears. Bypass routes
+  left by a crashed daemon are removed by the next `dybervpn up` or by
+  `dybervpn down`. The kill switch works with full tunnel.
 - Desktop: an Allow LAN setting; always-on reconnects a dropped tunnel with
   backoff, connects the last-used tunnel at launch and, on Windows, starts the
   app at sign-in; protections left by a crashed tunnel are listed in Settings
@@ -131,8 +143,25 @@ defaults, so read "Upgrading from 0.3" first.
   tunnel was started with, or `unknown` for a tunnel started by 0.3.
 - macOS: the tunnel's utun name is read from the kernel instead of computed,
   which went wrong for unit 0.
+- CI runs the network-protection and full-tunnel tests in Docker, and the
+  unit tests on Windows and macOS as well as Linux.
 - The fuzz workflow's `cargo fetch --locked` failed because `fuzz/Cargo.lock`
   lacked the rustls packages.
+
+### Known limitations
+
+- The kill switch, DNS leak protection, lockdown and routes are tested end to
+  end on Linux only. On Windows (WFP, IP Helper, netsh) and macOS (pf, route,
+  networksetup) the generated rules and commands are unit-tested, but they
+  have not yet been run against a live tunnel. Test them on your own systems
+  before relying on them.
+- DNS leak protection blocks plain DNS (port 53) only, not DNS over HTTPS or
+  TLS. The tunnel carries IPv4 only: with `::/0` IPv6 is sent into the tunnel
+  and dropped, so it does not leak but does not work either.
+- Broker clients without `allowed_ips` can claim up to 16 tunnel addresses
+  (audit BRK-4, partly fixed).
+- Not FIPS 140-3 validated; not CNSA 2.0 compliant. No independent third-party
+  audit yet.
 
 ### Planned
 
