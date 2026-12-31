@@ -53,8 +53,9 @@ struct Cli {
 enum Commands {
     /// Generate a new key pair (classical + post-quantum)
     Genkey {
-        /// Operating mode (hybrid, pq-only, classic)
-        #[arg(short, long, default_value = "hybrid")]
+        /// Operating mode (pq-only, hybrid, classic). pq-only, the default
+        /// since v0.4, adds ML-DSA-65 signing keys.
+        #[arg(short, long, default_value = "pq-only")]
         mode: String,
 
         /// Output format (toml, wg)
@@ -74,6 +75,12 @@ enum Commands {
         /// Run in foreground (don't daemonize)
         #[arg(short, long)]
         foreground: bool,
+
+        /// Allow the enrollment API to serve plaintext HTTP on a non-loopback
+        /// address (same as `insecure = true` in [enrollment]). Without this,
+        /// and without tls_cert / tls_key, the daemon refuses to start.
+        #[arg(long)]
+        insecure: bool,
     },
 
     /// Stop the VPN tunnel
@@ -237,8 +244,9 @@ enum Commands {
         #[arg(short, long)]
         name: String,
 
-        /// Operating mode (hybrid, pq-only, classic)
-        #[arg(short, long, default_value = "hybrid")]
+        /// Operating mode (pq-only, hybrid, classic); must match the
+        /// server's. pq-only is the default since v0.4.
+        #[arg(short, long, default_value = "pq-only")]
         mode: String,
 
         /// Output directory for client config
@@ -362,6 +370,35 @@ enum Commands {
         #[arg(short, long)]
         config: PathBuf,
     },
+
+    /// Audit log tools
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Verify the hash chain of an audit log (security audit TUN-12).
+    ///
+    /// Exits non-zero and names the first broken record if a record was
+    /// edited, or records were deleted, inserted or reordered.
+    Verify {
+        /// Audit log file(s) in chain order, oldest first
+        /// (e.g. audit.jsonl.2 audit.jsonl.1 audit.jsonl)
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+
+        /// Also check the rotated files FILE.N ... FILE.1 before FILE
+        /// (give a single FILE)
+        #[arg(long)]
+        rotated: bool,
+
+        /// Output the report as JSON
+        #[arg(short, long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -382,7 +419,11 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Genkey { mode, format } => cmd_genkey(&mode, &format),
         Commands::Pubkey => cmd_pubkey(),
-        Commands::Up { config, foreground } => cmd_up(&config, foreground),
+        Commands::Up {
+            config,
+            foreground,
+            insecure,
+        } => cmd_up(&config, foreground, insecure),
         Commands::Down { interface } => cmd_down(&interface),
         Commands::Status { interface, json } => cmd_status(interface.as_deref(), json),
         Commands::Check { config } => cmd_check(&config),
@@ -464,10 +505,92 @@ fn main() -> Result<()> {
         Commands::SelfTest { json, acvp_dir } => cmd_self_test(json, acvp_dir.as_deref()),
         Commands::Connect { config, mode } => cmd_connect(&config, mode.as_deref()),
         Commands::Broker { config } => cmd_broker(&config),
+        Commands::Audit {
+            command:
+                AuditCommand::Verify {
+                    files,
+                    rotated,
+                    json,
+                },
+        } => cmd_audit_verify(&files, rotated, json),
     }
 }
 
+/// `dybervpn audit verify`: check an audit log's hash chain (TUN-12).
+fn cmd_audit_verify(files: &[PathBuf], rotated: bool, json: bool) -> Result<()> {
+    use dybervpn_tunnel::audit::{chain_files, verify_chain};
+
+    let files = if rotated {
+        if files.len() != 1 {
+            anyhow::bail!("--rotated takes a single audit log file");
+        }
+        chain_files(&files[0])
+    } else {
+        files.to_vec()
+    };
+    let report = verify_chain(&files).context("Failed to read the audit log")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("Failed to encode the report")?
+        );
+    } else {
+        let span = match (report.first_seq, report.last_seq) {
+            (Some(a), Some(b)) => format!(" (seq {}..{})", a, b),
+            _ => String::new(),
+        };
+        if report.is_ok() {
+            println!(
+                "\u{2713} Audit log hash chain intact: {} record(s){} in {} file(s)",
+                report.records,
+                span,
+                files.len()
+            );
+            if let (Some(seq), Some(hash)) = (report.last_seq, report.head_hash.as_deref()) {
+                println!("  head: seq {}  sha256 {}", seq, hash);
+                println!(
+                    "  Keep the head hash (or the records) off this host: records removed \
+                     from the end of the log leave no other trace."
+                );
+            }
+        } else {
+            println!("\u{2717} Audit log hash chain BROKEN");
+            if report.records > 0 {
+                println!(
+                    "  {} record(s){} verified before the break",
+                    report.records, span
+                );
+            }
+        }
+        for note in &report.notes {
+            println!("  note: {}", note);
+        }
+    }
+
+    if let Some(err) = &report.error {
+        let seq = err.seq.map(|s| format!(" (seq {})", s)).unwrap_or_default();
+        anyhow::bail!(
+            "first broken record: {} line {}{}: {}",
+            err.file,
+            err.line,
+            seq,
+            err.reason
+        );
+    }
+    Ok(())
+}
+
 /// Generate a new key pair
+/// `mode` as written in config files (the serde form).
+fn config_mode_name(mode: OperatingMode) -> &'static str {
+    match mode {
+        OperatingMode::Hybrid => "hybrid",
+        OperatingMode::PqOnly => "pqonly",
+        OperatingMode::Classic => "classic",
+    }
+}
+
 fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
     let mode: OperatingMode = mode.parse().context("Invalid mode")?;
     let backend = select_backend();
@@ -486,6 +609,7 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
             println!("# Generated: {}", chrono::Utc::now().to_rfc3339());
             println!();
             println!("[interface]");
+            println!("mode = \"{}\"", config_mode_name(mode));
             println!(
                 "private_key = \"{}\"",
                 dybervpn_protocol::b64::encode(x25519_priv)
@@ -864,7 +988,8 @@ fn cmd_pubkey() -> Result<()> {
 }
 
 /// Build an AuditLogger from a server config's `[audit]` section so key
-/// lifecycle commands leave a tamper-evident record (security audit M5).
+/// lifecycle commands leave a tamper-evident record (security audit M5). It
+/// extends the running daemon's hash chain under the log's lock file (TUN-12).
 /// Returns a disabled logger if audit is off or the config can't be read.
 fn audit_logger_for(config_path: &Path) -> dybervpn_tunnel::audit::AuditLogger {
     use dybervpn_tunnel::audit::{AuditConfig, AuditLogger, EventCategory};
@@ -1003,6 +1128,29 @@ fn daemonize() -> Result<bool> {
     anyhow::bail!("Daemonization is not supported on this platform. Use -f/--foreground.");
 }
 
+/// The enrollment API's TLS identity from `[enrollment] tls_cert` /
+/// `tls_key` (relative paths are relative to the config file), or `None`
+/// when the API is disabled or serves plaintext HTTP.
+fn enrollment_tls_for(
+    config: &Config,
+    config_path: &Path,
+) -> Result<Option<dybervpn_tunnel::enrollment::EnrollmentTls>> {
+    if !config.enrollment.enabled {
+        return Ok(None);
+    }
+    let (cert, key) = match (&config.enrollment.tls_cert, &config.enrollment.tls_key) {
+        (None, None) => return Ok(None),
+        (Some(c), Some(k)) => (c, k),
+        _ => anyhow::bail!("[enrollment] tls_cert and tls_key must be set together"),
+    };
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let cert = base.join(cert);
+    let key = base.join(key);
+    let tls = dybervpn_tunnel::enrollment::EnrollmentTls::from_pem_files(&cert, &key)
+        .map_err(|e| anyhow::anyhow!("Invalid [enrollment] TLS identity: {}", e))?;
+    Ok(Some(tls))
+}
+
 /// The interface name configured in `config_path`, for "run this next"
 /// hints. Falls back to the default name if the config cannot be read.
 fn interface_name_hint(config_path: &Path) -> String {
@@ -1014,7 +1162,7 @@ fn interface_name_hint(config_path: &Path) -> String {
 }
 
 /// Start the VPN tunnel
-fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
+fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()> {
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
@@ -1044,6 +1192,18 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                 );
             }
         }
+    }
+    // BRK-3 / DESK-2: load the TLS identity and refuse a plaintext
+    // non-loopback enrollment API before daemonizing.
+    let enrollment_tls = enrollment_tls_for(&config, config_path)?;
+    let enrollment_insecure = config.enrollment.insecure || insecure;
+    if let Some(listen) = enrollment_listen {
+        dybervpn_tunnel::enrollment::check_transport_security(
+            listen,
+            enrollment_tls.is_some(),
+            enrollment_insecure,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
     }
 
     // Check if already running
@@ -1272,7 +1432,9 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
         };
 
         let enrollment_shutdown = shutdown_flag.clone();
-        let enrollment_audit = audit_logger_for(config_path);
+        // Share the daemon's logger: one writer per process keeps one hash
+        // chain (TUN-12).
+        let enrollment_audit = daemon.audit_logger().clone();
         std::thread::spawn(move || {
             let mut server = dybervpn_tunnel::enrollment::EnrollmentServer::new(
                 enrollment_config,
@@ -1280,10 +1442,10 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
             );
             server.set_audit(enrollment_audit);
             server.set_server_mldsa_public_key(server_mldsa_public_key);
+            server.set_tls(enrollment_tls);
+            server.set_allow_insecure(enrollment_insecure);
             server.run();
         });
-
-        tracing::info!("Enrollment API started on {}", enrollment_listen);
 
         // Never log the token or anything derived from it (security audit
         // H5 / BRK-18): an unsalted hash of a low-entropy token can be
@@ -1321,15 +1483,6 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                     "Enrollment API using the configured token (strong: >= 32 characters)"
                 );
             }
-        }
-
-        if !enrollment_listen.ip().is_loopback() {
-            tracing::warn!(
-                "Enrollment API is bound to {} over plaintext HTTP — the token and issued \
-                 configs are sent in the clear. Run it behind a TLS-terminating reverse proxy \
-                 or restrict it to a trusted network (security audit H6).",
-                enrollment_listen
-            );
         }
     }
 
@@ -1445,6 +1598,7 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
         handshake_timeout: std::time::Duration::from_secs(5),
         verbose: false,
         connector,
+        forwarding: config.interface.forwarding,
     };
 
     // Convert peers
@@ -1805,6 +1959,11 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
     config
         .validate()
         .context("Configuration validation failed")?;
+    // The checks `dybervpn up` adds, such as refusing keys that were
+    // published in the project's git history (CICD-5).
+    convert_config(&config)?
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Configuration validation failed: {}", e))?;
 
     println!("✓ Configuration is valid");
     println!();
@@ -1824,9 +1983,11 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
 fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> {
     let backend = select_backend();
 
-    // Generate keys
+    // Generate keys: pq-only, the default mode since v0.4, needs ML-DSA-65
+    // signing keys on top of the X25519 and ML-KEM-768 keys.
     let (x25519_pub, x25519_priv) = backend.x25519_keygen()?;
     let (mlkem_pub, mlkem_priv) = backend.mlkem_keygen()?;
+    let (mldsa_pub, mldsa_priv) = backend.mldsa_keygen()?;
 
     let config_name = if server { "server.toml" } else { "client.toml" };
     let config_path = output.join(config_name);
@@ -1840,19 +2001,26 @@ fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> 
 name = "dvpn0"
 private_key = "{}"
 pq_private_key = "{}"
+mldsa_private_key = "{}"
 listen_port = 51820
 address = "10.0.0.1/24"
-mode = "hybrid"
+mode = "pqonly"
 
-# Add peers below:
+# Route between clients and to other networks (off by default; restrict
+# it with an [access_control] policy when you turn it on):
+# forwarding = true
+
+# Add peers below (pq-only peers need all three public keys):
 # [[peer]]
 # public_key = "..."
 # pq_public_key = "..."
-# allowed_ips = ["10.0.0.2/32"]
+# mldsa_public_key = "..."
+# allowed_ips = "10.0.0.2/32"
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
             dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
         )
     } else {
         let server_addr = client.unwrap_or("SERVER_IP");
@@ -1864,20 +2032,23 @@ mode = "hybrid"
 name = "dvpn0"
 private_key = "{}"
 pq_private_key = "{}"
+mldsa_private_key = "{}"
 address = "10.0.0.2/24"
-mode = "hybrid"
+mode = "pqonly"
 
 [[peer]]
 # Replace with server's public keys
 public_key = "SERVER_PUBLIC_KEY"
 pq_public_key = "SERVER_PQ_PUBLIC_KEY"
+mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY"
 endpoint = "{}:51820"
-allowed_ips = ["0.0.0.0/0"]
+allowed_ips = "0.0.0.0/0"
 persistent_keepalive = 25
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
             dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
             server_addr,
         )
     };
@@ -1892,8 +2063,12 @@ persistent_keepalive = 25
         dybervpn_protocol::b64::encode(x25519_pub)
     );
     println!(
-        "  ML-KEM:    {}...",
-        &dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())[..40]
+        "  ML-KEM:    {}",
+        dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())
+    );
+    println!(
+        "  ML-DSA:    {}",
+        dybervpn_protocol::b64::encode(mldsa_pub.as_bytes())
     );
     println!();
 
@@ -1908,8 +2083,9 @@ persistent_keepalive = 25
         println!("Next steps:");
         println!("  1. Replace SERVER_PUBLIC_KEY with the server's X25519 public key");
         println!("  2. Replace SERVER_PQ_PUBLIC_KEY with the server's ML-KEM public key");
-        println!("  3. Replace SERVER_IP with the server's IP address");
-        println!("  4. Connect: dybervpn up -c {}", config_path.display());
+        println!("  3. Replace SERVER_MLDSA_PUBLIC_KEY with the server's ML-DSA public key");
+        println!("  4. Replace SERVER_IP with the server's IP address");
+        println!("  5. Connect: dybervpn up -c {}", config_path.display());
     }
 
     Ok(())
@@ -3453,6 +3629,38 @@ fn cmd_connect(config_path: &PathBuf, mode_override: Option<&str>) -> Result<()>
 }
 
 /// Run as a ZTNA Broker
+/// Refuse broker, connector and client keys that were published in the
+/// project's git history (security audit CICD-5).
+fn check_broker_leaked_keys(config: &dybervpn_broker::config::BrokerConfig) -> Result<(), String> {
+    use dybervpn_tunnel::leaked_keys::{check_peer_keys, check_private_keys};
+
+    check_private_keys(
+        &config.private_key,
+        config.pq_private_key.as_deref(),
+        config.mldsa_private_key.as_deref(),
+    )?;
+    for (i, c) in config.authorized_connectors.iter().enumerate() {
+        check_peer_keys(
+            &format!("authorized connector {}", i),
+            &c.public_key,
+            None,
+            c.mldsa_public_key.as_deref(),
+        )?;
+    }
+    for (i, key) in config.authorized_clients.iter().enumerate() {
+        check_peer_keys(&format!("authorized client {}", i), key, None, None)?;
+    }
+    for (i, c) in config.authorized_client_entries.iter().enumerate() {
+        check_peer_keys(
+            &format!("[[broker.authorized_client]] {}", i),
+            &c.public_key,
+            None,
+            c.mldsa_public_key.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
 fn cmd_broker(config_path: &PathBuf) -> Result<()> {
     use dybervpn_broker::broker::Broker;
     use dybervpn_broker::config::{BrokerConfig, BrokerConfigFile};
@@ -3482,6 +3690,8 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
         .filter(|p| !p.is_empty());
     let broker_config = BrokerConfig::from_section(&section)
         .map_err(|e| anyhow::anyhow!("Invalid broker config {}: {}", config_path.display(), e))?;
+    check_broker_leaked_keys(&broker_config)
+        .map_err(|e| anyhow::anyhow!("Broker config {} rejected: {}", config_path.display(), e))?;
     // `BrokerConfig::validate`, in two parts so each error gets its own hint.
     broker_config
         .validate_client_access()
@@ -3577,7 +3787,7 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{cmd_add_peer, cmd_remove_peer, get_crl_path, Config};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3742,6 +3952,135 @@ mod tests {
         );
         let err = get_crl_path(&without).unwrap_err().to_string();
         assert!(err.contains("crl_path"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broker_refuses_published_keys() {
+        use dybervpn_broker::config::{AuthorizedClient, BrokerConfig};
+
+        let fixture = include_str!("../../dybervpn-tunnel/testdata/cicd5-leaked-keys.txt");
+        let key = |kind: &str| -> Vec<u8> {
+            fixture
+                .lines()
+                .find_map(|l| l.strip_prefix(kind))
+                .and_then(|rest| rest.split_whitespace().nth(1))
+                .map(|b64| dybervpn_protocol::b64::decode(b64).unwrap())
+                .unwrap()
+        };
+        let fresh = || dybervpn_protocol::select_backend().x25519_keygen().unwrap();
+
+        let mut config = BrokerConfig {
+            private_key: fresh().1,
+            ..BrokerConfig::default()
+        };
+        super::check_broker_leaked_keys(&config).unwrap();
+
+        config.authorized_clients = vec![fresh().0, key("x25519-public ").try_into().unwrap()];
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("authorized client 1"), "{}", err);
+        assert!(err.contains("git history"), "{}", err);
+
+        config.authorized_clients.clear();
+        config.authorized_client_entries = vec![AuthorizedClient {
+            public_key: fresh().0,
+            mldsa_public_key: Some(key("mldsa65-public ")),
+            allowed_ips: Vec::new(),
+        }];
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("mldsa_public_key"), "{}", err);
+
+        config.authorized_client_entries.clear();
+        config.private_key = key("x25519-private ").try_into().unwrap();
+        let err = super::check_broker_leaked_keys(&config).unwrap_err();
+        assert!(err.contains("interface private_key"), "{}", err);
+    }
+
+    #[test]
+    fn init_writes_pq_only_configs_with_mldsa_keys() {
+        use dybervpn_protocol::OperatingMode;
+
+        let dir = temp_dir("init");
+        super::cmd_init(true, None, &dir).unwrap();
+        let server: Config =
+            toml::from_str(&std::fs::read_to_string(dir.join("server.toml")).unwrap()).unwrap();
+        assert_eq!(server.interface.mode, OperatingMode::PqOnly);
+        assert!(!server.interface.forwarding);
+        server.validate().unwrap();
+
+        super::cmd_init(false, Some("203.0.113.7"), &dir).unwrap();
+        let client: Config =
+            toml::from_str(&std::fs::read_to_string(dir.join("client.toml")).unwrap()).unwrap();
+        assert_eq!(client.interface.mode, OperatingMode::PqOnly);
+        assert!(client.interface.mldsa_private_key.is_some());
+        assert_eq!(
+            client.peer[0].mldsa_public_key.as_deref(),
+            Some("SERVER_MLDSA_PUBLIC_KEY")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_tls_paths_are_relative_to_the_config() {
+        let dir = temp_dir("enroll-tls");
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dybervpn-tunnel/testdata");
+        std::fs::copy(testdata.join("enroll-test-cert.pem"), dir.join("cert.pem")).unwrap();
+        std::fs::copy(testdata.join("enroll-test-key.pem"), dir.join("key.pem")).unwrap();
+        let config_path = dir.join("server.toml");
+
+        let mut config: Config = toml::from_str(
+            "[interface]\nprivate_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\
+             address = \"10.0.0.1/24\"\nmode = \"classic\"\n\
+             [enrollment]\nenabled = true\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n",
+        )
+        .unwrap();
+        assert!(super::enrollment_tls_for(&config, &config_path)
+            .unwrap()
+            .is_some());
+
+        config.enrollment.tls_key = None;
+        let err = super::enrollment_tls_for(&config, &config_path).unwrap_err();
+        assert!(err.to_string().contains("together"), "{}", err);
+
+        config.enrollment.tls_cert = None;
+        assert!(super::enrollment_tls_for(&config, &config_path)
+            .unwrap()
+            .is_none());
+
+        config.enrollment.tls_cert = Some("missing.pem".into());
+        config.enrollment.tls_key = Some("key.pem".into());
+        let err = super::enrollment_tls_for(&config, &config_path).unwrap_err();
+        assert!(format!("{:#}", err).contains("missing.pem"), "{:#}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_verify_accepts_intact_log_and_names_first_broken_record() {
+        use dybervpn_tunnel::audit::{AuditConfig, AuditLogger, EventType};
+
+        let dir = temp_dir("audit-verify");
+        let path = dir.join("audit.jsonl");
+        let logger = AuditLogger::new(AuditConfig {
+            enabled: true,
+            path: path.clone(),
+            ..AuditConfig::default()
+        });
+        for i in 0..4 {
+            logger.log_admin_action(EventType::PeerAdded, &format!("peer {} added", i));
+        }
+        drop(logger);
+        super::cmd_audit_verify(std::slice::from_ref(&path), false, false).unwrap();
+        super::cmd_audit_verify(std::slice::from_ref(&path), true, true).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("peer 1 added", "peer 9 added")).unwrap();
+        let err = super::cmd_audit_verify(std::slice::from_ref(&path), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 3 (seq 3)"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

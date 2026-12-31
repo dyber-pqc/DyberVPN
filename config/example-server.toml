@@ -2,11 +2,15 @@
 # /etc/dybervpn/server.toml
 
 [interface]
-# Classical WireGuard private key (base64) - REPLACE WITH YOUR OWN
-private_key = "WEFrZUtleUhlcmVGb3JUZXN0aW5nT25seQ=="
+# Keys - generate with: dybervpn genkey -m pqonly
+# Classical X25519 private key (base64)
+private_key = "YOUR_X25519_PRIVATE_KEY_HERE"
 
-# Post-quantum private key (base64, ML-KEM-768) - only needed for hybrid/pq-only modes
-# pq_private_key = "YOUR_PQ_PRIVATE_KEY_HERE"
+# Post-quantum private key (base64, ML-KEM-768) - hybrid and pq-only modes
+pq_private_key = "YOUR_MLKEM768_PRIVATE_KEY_HERE"
+
+# Post-quantum signing key (base64, ML-DSA-65) - pq-only mode
+mldsa_private_key = "YOUR_MLDSA65_PRIVATE_KEY_HERE"
 
 # UDP port to listen on
 listen_port = 51820
@@ -14,8 +18,14 @@ listen_port = 51820
 # VPN interface address
 address = "10.0.0.1/24"
 
-# Operating mode: hybrid | pq-only | classic
-mode = "classic"
+# Operating mode: pqonly (default since v0.4) | hybrid | classic
+mode = "pqonly"
+
+# Route between clients and to networks behind this server (TUN-17). Off by
+# default since v0.4: clients reach only this server's tunnel address and the
+# daemon leaves net.ipv4.ip_forward alone. Turn it on together with an
+# [access_control] policy.
+# forwarding = true
 
 # Optional: hardware acceleration
 [hardware]
@@ -30,6 +40,8 @@ backend = "auto"
 # public_key = "PEER_PUBLIC_KEY_HERE"
 # Peer's post-quantum public key (required for hybrid/pq-only modes)
 # pq_public_key = "PEER_PQ_PUBLIC_KEY_HERE"
+# Peer's ML-DSA-65 public key (required for pq-only mode)
+# mldsa_public_key = "PEER_MLDSA_PUBLIC_KEY_HERE"
 # Allowed IP ranges for this peer
 # allowed_ips = "10.0.0.2/32"
 # Optional: peer endpoint

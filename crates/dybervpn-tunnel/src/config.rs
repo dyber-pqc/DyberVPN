@@ -51,6 +51,12 @@ pub struct TunnelConfig {
 
     /// Connector mode configuration (ZTNA)
     pub connector: Option<ConnectorConfig>,
+
+    /// Route between peers and to other networks (`[interface] forwarding`,
+    /// security audit TUN-17). When false, a server delivers only packets
+    /// addressed to its own tunnel address and never touches the host's
+    /// IP-forwarding sysctl.
+    pub forwarding: bool,
 }
 
 impl Default for TunnelConfig {
@@ -64,13 +70,14 @@ impl Default for TunnelConfig {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             netmask: 24,
             mtu: crate::DEFAULT_MTU,
-            mode: OperatingMode::Hybrid,
+            mode: OperatingMode::default(),
             peers: Vec::new(),
             dns: Vec::new(),
             keepalive_interval: Some(Duration::from_secs(25)),
             handshake_timeout: Duration::from_secs(5),
             verbose: false,
             connector: None,
+            forwarding: false,
         }
     }
 }
@@ -239,6 +246,12 @@ impl TunnelConfig {
         self
     }
 
+    /// Route between peers and to other networks (TUN-17)
+    pub fn with_forwarding(mut self, forwarding: bool) -> Self {
+        self.forwarding = forwarding;
+        self
+    }
+
     /// Add a peer
     pub fn with_peer(mut self, peer: PeerConfig) -> Self {
         self.peers.push(peer);
@@ -277,7 +290,12 @@ impl TunnelConfig {
         // Check ML-DSA key if pq-only mode
         if self.mode.uses_pq_auth() {
             match self.mldsa_private_key {
-                None => return Err("ML-DSA private key required for pq-only mode".into()),
+                None => {
+                    return Err(format!(
+                        "ML-DSA private key required for pq-only mode ({})",
+                        dybervpn_protocol::types::PQ_ONLY_DEFAULT_HINT
+                    ))
+                }
                 Some(ref key)
                     if key.len() != dybervpn_protocol::types::mldsa65::SECRET_KEY_SIZE =>
                 {
@@ -289,6 +307,21 @@ impl TunnelConfig {
                 }
                 Some(_) => {}
             }
+        }
+
+        // Keys published in the project's git history (CICD-5).
+        crate::leaked_keys::check_private_keys(
+            &self.private_key,
+            self.pq_private_key.as_deref(),
+            self.mldsa_private_key.as_deref(),
+        )?;
+        if let Some(ref connector) = self.connector {
+            crate::leaked_keys::check_peer_keys(
+                "connector broker",
+                &connector.broker_public_key,
+                connector.broker_pq_public_key.as_deref(),
+                connector.broker_mldsa_public_key.as_deref(),
+            )?;
         }
 
         self.validate_peers()
@@ -323,8 +356,9 @@ impl TunnelConfig {
                 match peer.mldsa_public_key {
                     None => {
                         return Err(format!(
-                            "Peer {} requires ML-DSA public key for pq-only mode",
-                            i
+                            "Peer {} requires ML-DSA public key for pq-only mode ({})",
+                            i,
+                            dybervpn_protocol::types::PQ_ONLY_DEFAULT_HINT
                         ));
                     }
                     Some(ref key)
@@ -350,6 +384,18 @@ impl TunnelConfig {
                     ));
                 }
             }
+
+            // Keys published in the project's git history (CICD-5).
+            let role = match peer.name {
+                Some(ref name) => format!("peer {} ({})", i, name),
+                None => format!("peer {}", i),
+            };
+            crate::leaked_keys::check_peer_keys(
+                &role,
+                &peer.public_key,
+                peer.pq_public_key.as_deref(),
+                peer.mldsa_public_key.as_deref(),
+            )?;
         }
 
         Ok(())

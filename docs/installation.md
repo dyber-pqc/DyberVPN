@@ -107,11 +107,11 @@ sudo mkdir -p /var/run/dybervpn
 ### Generate Keys
 
 ```bash
-# Hybrid mode (default)
-dybervpn genkey -m hybrid > /etc/dybervpn/keys.txt
-
-# PQ-only mode (maximum quantum resistance)
+# PQ-only mode (default since v0.4; ML-KEM + ML-DSA)
 dybervpn genkey -m pqonly > /etc/dybervpn/keys.txt
+
+# Hybrid mode (no post-quantum authentication; set mode = "hybrid")
+dybervpn genkey -m hybrid > /etc/dybervpn/keys.txt
 ```
 
 ### Verify Installation

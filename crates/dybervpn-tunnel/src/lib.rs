@@ -23,6 +23,7 @@ pub mod daemon;
 pub mod device;
 pub mod enrollment;
 pub mod error;
+pub mod leaked_keys;
 pub mod policy;
 pub mod revocation;
 pub mod tunnel;

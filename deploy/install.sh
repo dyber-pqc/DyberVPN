@@ -185,17 +185,21 @@ if [ ! -f "$CONFIG_DIR/config.toml" ]; then
 
 [interface]
 name = "dvpn0"
-# Generate with: dybervpn genkey -m hybrid
+# Generate with: dybervpn genkey -m pqonly
 private_key = "YOUR_PRIVATE_KEY_HERE"
 pq_private_key = "YOUR_PQ_PRIVATE_KEY_HERE"
+mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
 listen_port = 51820
 address = "10.0.0.1/24"
-mode = "hybrid"  # hybrid, pq-only, or classic
+mode = "pqonly"  # pqonly (default since v0.4), hybrid, or classic
+# Route between clients and to other networks (off by default):
+# forwarding = true
 
 # Add peers below
 # [[peer]]
 # public_key = "PEER_PUBLIC_KEY"
 # pq_public_key = "PEER_PQ_PUBLIC_KEY"
+# mldsa_public_key = "PEER_MLDSA_PUBLIC_KEY"
 # allowed_ips = "10.0.0.2/32"
 # endpoint = "peer.example.com:51820"  # optional for clients
 # persistent_keepalive = 25
@@ -213,12 +217,13 @@ echo -e "${GREEN}║           Installation Complete!                         �
 echo -e "${GREEN}╚══════════════════════════════════════════════════════════╝${NC}"
 echo ""
 echo "Next steps:"
-echo "  1. Generate keys:      dybervpn genkey -m hybrid > keys.txt"
+echo "  1. Generate keys:      dybervpn genkey -m pqonly > keys.txt"
 echo "  2. Create config:      cp $CONFIG_DIR/config.toml.example $CONFIG_DIR/config.toml"
 echo "  3. Edit config:        nano $CONFIG_DIR/config.toml"
 echo "  4. Start manually:     dybervpn up -c $CONFIG_DIR/config.toml"
 echo "  5. Or enable service:  systemctl enable --now dybervpn"
-echo "  (on a server, enable IP forwarding persistently: net.ipv4.ip_forward = 1"
-echo "   in /etc/sysctl.d/99-dybervpn.conf; the hardened unit cannot change it)"
+echo "  (on a server with forwarding = true, enable IP forwarding persistently:"
+echo "   net.ipv4.ip_forward = 1 in /etc/sysctl.d/99-dybervpn.conf; the hardened"
+echo "   unit cannot change it)"
 echo ""
 echo -e "${YELLOW}For more info: https://github.com/dyber-pqc/DyberVPN${NC}"

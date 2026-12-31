@@ -24,38 +24,44 @@ dybervpn genkey [OPTIONS]
 
 | Option | Short | Values | Default | Description |
 |--------|-------|--------|---------|-------------|
-| `--mode` | `-m` | `hybrid`, `pqonly`, `classic` | `hybrid` | Key generation mode |
+| `--mode` | `-m` | `pqonly` (or `pq-only`), `hybrid`, `classic` | `pq-only` | Key generation mode; pq-only (the default since v0.4) adds ML-DSA-65 keys |
+| `--format` | `-f` | `toml`, `wg` | `toml` | Output format (`wg` prints only the X25519 private key) |
 
 **Examples:**
 
 ```bash
+# Generate PQ-only keys (ML-KEM + X25519 + ML-DSA), the default
+dybervpn genkey
+
 # Generate hybrid keys (ML-KEM + X25519)
 dybervpn genkey -m hybrid
-
-# Generate PQ-only keys (includes ML-DSA)
-dybervpn genkey -m pqonly
 
 # Generate classic WireGuard keys
 dybervpn genkey -m classic
 
 # Save to file
-dybervpn genkey -m hybrid > server_keys.txt
+dybervpn genkey > server_keys.txt
 ```
 
 **Output:**
 
 ```toml
 # DyberVPN Key Pair
-# Mode: Hybrid
-# Generated: 2026-02-24T12:00:00Z
+# Mode: PqOnly
+# Generated: 2026-12-31T12:00:00Z
 
 [interface]
+mode = "pqonly"
 private_key = "BASE64..."
 # public_key = "BASE64..."
 
 # Post-Quantum Keys (ML-KEM-768)
 pq_private_key = "BASE64..."
 # pq_public_key = "BASE64..."
+
+# Post-Quantum Signing Keys (ML-DSA-65)
+mldsa_private_key = "BASE64..."
+# mldsa_public_key = "BASE64..."
 ```
 
 ---
@@ -74,6 +80,7 @@ dybervpn up [OPTIONS]
 |--------|-------|----------|---------|-------------|
 | `--config` | `-c` | Yes | - | Path to configuration file |
 | `--foreground` | `-f` | No | false | Run in foreground |
+| `--insecure` | | No | false | Allow the enrollment API to serve plaintext HTTP on a non-loopback address (same as `[enrollment] insecure = true`). Without it, and without `tls_cert` / `tls_key`, `up` refuses to start |
 
 **Examples:**
 
@@ -213,6 +220,40 @@ Error: Missing required field 'pq_private_key' for hybrid mode
 
 ---
 
+### enroll
+
+Register this client with a server's enrollment API and write a client config.
+Keys are generated locally; only public keys are sent.
+
+```bash
+dybervpn enroll --server <URL> --name <NAME> [OPTIONS]
+```
+
+**Options:**
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--server` | `-s` | - | Enrollment URL, e.g. `https://vpn.example.com:8443`. The certificate and host name are verified |
+| `--name` | `-n` | - | Client name (1-64 characters of `[A-Za-z0-9._-]`; also the output file name) |
+| `--token` | `-t` | `$DYBERVPN_ENROLL_TOKEN` | Enrollment token. Prefer the environment variable: command-line arguments are visible to other local users |
+| `--mode` | `-m` | `pq-only` | Operating mode (`pq-only`, `hybrid`, `classic`); must match the server's |
+| `--output` | `-o` | `.` | Output directory |
+| `--ca-cert` | | public web roots | PEM file with the CA certificate(s) to trust instead (private CA or self-signed server certificate) |
+| `--insecure` | | off | Allow a plaintext `http://` URL. Never disables certificate verification for `https://` |
+| `--json` | | off | Print `{name, assigned_ip, config_path, mode}` as JSON |
+
+**Examples:**
+
+```bash
+export DYBERVPN_ENROLL_TOKEN=...
+dybervpn enroll --server https://vpn.example.com:8443 --name laptop
+dybervpn enroll --server https://10.0.0.1:8443 --name laptop --ca-cert enroll-cert.pem
+```
+
+See [deployment.md](deployment.md#enrollment-api-over-tls) for the server side.
+
+---
+
 ### version
 
 Show version and cryptographic information.
@@ -329,6 +370,44 @@ dybervpn self-test --json --acvp-dir target/acvp-vectors > self-test.json
 ```
 
 Log lines go to stderr, so `--json` output on stdout can be piped directly.
+
+---
+
+### audit verify
+
+Check the hash chain of an audit log (see [enterprise-features.md](enterprise-features.md#hash-chain-tamper-evidence)). Exits non-zero and names the first broken record if a record was edited, or records were deleted, inserted or reordered.
+
+```bash
+dybervpn audit verify [OPTIONS] <FILE>...
+```
+
+Give several files in chain order, oldest first (`audit.jsonl.2 audit.jsonl.1 audit.jsonl`).
+
+**Options:**
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--rotated` | | off | Also check the rotated files `FILE.N` … `FILE.1` before `FILE` (give one `FILE`) |
+| `--json` | `-j` | off | Print a machine-readable report |
+
+**Examples:**
+
+```bash
+dybervpn audit verify --rotated /var/log/dybervpn/audit.jsonl
+```
+
+```
+✓ Audit log hash chain intact: 1042 record(s) (seq 1..1042) in 3 file(s)
+  head: seq 1042  sha256 5f0c…9a1e
+```
+
+```
+✗ Audit log hash chain BROKEN
+  55 record(s) (seq 1..55) verified before the break
+Error: first broken record: /var/log/dybervpn/audit.jsonl line 57 (seq 56): prev_hash does not match the SHA-256 of the previous record (seq 55): that record was modified, or records were deleted, inserted or reordered here
+```
+
+Records removed from the very end of a log leave no trace in the chain; keep the printed head hash off the server to detect that.
 
 ---
 
