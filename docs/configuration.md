@@ -129,6 +129,29 @@ server routes:
 Set `forwarding = true` for site-to-site links, full-tunnel (`0.0.0.0/0`)
 clients, and any server that gives clients access to a LAN.
 
+**Full tunnel.** A client with `allowed_ips = "0.0.0.0/0"` sends all its
+traffic through the server. The client installs the routes itself (two
+halves of the default route plus a host route that keeps the server endpoint
+outside the tunnel; see
+[Routes and full tunnel](network-protection.md#routes-and-full-tunnel)).
+The server needs `forwarding = true` and NAT for the tunnel subnet towards
+its uplink. DyberVPN does not add NAT rules; for a `10.200.200.0/24` tunnel
+and uplink `eth0`:
+
+```bash
+# nftables
+nft add table ip nat
+nft 'add chain ip nat postrouting { type nat hook postrouting priority srcnat; }'
+nft add rule ip nat postrouting ip saddr 10.200.200.0/24 oifname "eth0" masquerade
+
+# or iptables
+iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -o eth0 -j MASQUERADE
+```
+
+To keep the rules across reboots, and for hosts whose firewall drops
+forwarded traffic, see
+[Full-tunnel clients (NAT)](deployment.md#full-tunnel-clients-nat).
+
 ### [protection] Section
 
 Client tunnels only. Each value can also be turned on with the matching

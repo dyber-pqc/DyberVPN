@@ -120,6 +120,65 @@ State is kept in `/var/lib/dybervpn/protection` on Linux,
 writable only by root or Administrators, and they hold the saved DNS
 settings that are restored on disconnect.
 
+## Routes and full tunnel
+
+`dybervpn up` adds a route into the tunnel for each peer's `allowed_ips`
+(except the interface subnet, which the interface address already covers),
+on Linux, Windows and macOS:
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Tunnel routes | `ip route add <cidr> dev <tun> proto 86` | `CreateIpForwardEntry2` on the tunnel adapter (IP Helper API) | `route -n add -net <cidr> -interface utunN` |
+| Endpoint bypass | `ip route add <endpoint>/32 via <gateway> dev <uplink> proto 86`, next hop from `ip route get` | host route with metric 17494 on the uplink, next hop from `GetBestRoute2` | `route -n add -host <endpoint> <gateway> -proto2`, next hop from `route -n get` |
+
+- **Full tunnel.** `0.0.0.0/0` is installed as `0.0.0.0/1` + `128.0.0.0/1`,
+  and `::/0` as `::/1` + `8000::/1`. The two halves win over the existing
+  default route because their prefix is longer. The default route itself is
+  never changed or removed.
+- **Endpoint bypass.** When a tunnel route covers a peer's endpoint (always
+  the case in a full tunnel), the endpoint first gets a host route through
+  the next hop it had before. The encrypted UDP then keeps leaving through
+  the physical uplink instead of looping into the tunnel. Routes that would
+  capture an endpoint wait until its bypass route is in place, for example
+  while the uplink is down.
+- **Roaming and network changes.** Once a second the daemon compares the
+  peers' current endpoints with the bypass routes: a new endpoint gets a
+  bypass route, and an old one loses it. Every 5 seconds it also checks that
+  each bypass route still steers its endpoint outside the tunnel. If not (the
+  uplink went down and came back, or the network changed), it sets the route
+  up again with the current next hop.
+- **Ownership.** DyberVPN removes only routes it added. A route that already
+  existed is left alone and is not removed later. Deletes name the exact
+  route plus the DyberVPN tag: `proto 86` on Linux, metric 17494 on Windows,
+  `RTF_PROTO2` on macOS. All DyberVPN routes are removed when the tunnel
+  stops cleanly, and a peer's routes when the peer is removed or revoked.
+- **After a crash.** Routes into the tunnel disappear with the tunnel
+  interface. Bypass routes do not, so each daemon records its own in
+  `/run/dybervpn/routes` (Linux), `/var/run/dybervpn/routes` (macOS) or
+  `%ProgramData%\DyberVPN\routes` (Windows). The next `dybervpn up` and
+  `dybervpn down` remove the bypass routes of daemons that no longer run in
+  the same boot, if the routes still carry the tag.
+- **With the kill switch.** The kill switch allows UDP to each configured
+  endpoint (address and port) on any interface, so the bypassed tunnel
+  traffic gets out; everything else outside the tunnel stays blocked. The
+  bypass routes and the kill switch exceptions both come from the peers'
+  `endpoint` settings. If a server answers from a different address
+  (roaming), the daemon moves the bypass route, but the kill switch still
+  allows only the configured endpoint, so traffic to the new address is
+  blocked (fail closed).
+- **Server side.** For full-tunnel clients the server has to route and NAT
+  their traffic: `forwarding = true` in its `[interface]`, plus a masquerade
+  rule, which DyberVPN does not add. See
+  [Routing and IP forwarding](configuration.md#routing-and-ip-forwarding)
+  and [Full-tunnel clients (NAT)](deployment.md#full-tunnel-clients-nat).
+- **IPv6.** The tunnel carries the IPv4 interface address, and the tunnel
+  socket is IPv4, so endpoints are IPv4 addresses. `::/0` in a client's
+  `allowed_ips` routes IPv6 into the tunnel, where the server drops it
+  (the client's tunnel address is IPv4). That keeps IPv6 from going around
+  the tunnel. If the system refuses the IPv6 routes (IPv6 disabled on the
+  tunnel interface), the daemon logs it and tries again after the next peer
+  change; without the kill switch, IPv6 then stays outside the tunnel.
+
 ## When things go wrong
 
 - **The tunnel process crashes or is killed.** The kill switch and DNS
@@ -172,11 +231,16 @@ settings that are restored on disconnect.
 - **DNS over HTTPS / TLS** (browsers, some apps) is not port 53 and is not
   blocked by DNS leak protection. With the kill switch on, it can still only
   leave through the tunnel.
-- **Routes.** Routes for `allowed_ips` beyond the interface subnet are
-  installed only on Linux, and there a full-tunnel `0.0.0.0/0` route is not
-  added while a default route exists. With the kill switch, traffic that is
-  not routed into the tunnel is blocked, not leaked; for full-tunnel use,
-  routing has to be set up separately for now.
+- **Routes.** The bypass next hop is the one the main routing lookup
+  reports: policy routing (rule-selected tables, VRFs) is not taken into
+  account. On Windows, when the tunnel already captures an endpoint (after
+  roaming), its next hop is picked from the route table by prefix length and
+  route metric, without the interface metric. While there is no route
+  outside the tunnel at all (uplink down), the full-tunnel routes stay in
+  place: packets to the server loop into the tunnel and are dropped once
+  they outgrow the MTU, until the uplink is back. The route code builds for
+  macOS but has not been run on a Mac yet; the Windows code has not been run
+  against a live tunnel.
 - **Endpoint exception.** The exception for the VPN server is by IP address
   and port, not by process: any program can send UDP to the server's
   address and port.
@@ -211,3 +275,15 @@ settings that are restored on disconnect.
   two containers (each with only `NET_ADMIN` and `/dev/net/tun`). It checks
   the kill switch, Allow LAN, DNS leak protection, a crash with `kill -9`,
   recovery with `down`, a clean stop, and lockdown.
+- **Routes:** `cargo test -p dybervpn-tunnel routes` covers route planning
+  (split default routes, which endpoints need a bypass, ordering, ownership,
+  roaming, stale records) against a simulated routing table, and the `ip` /
+  `route` command lines and output parsing. On Windows it also builds the IP
+  Helper route rows. `tests/e2e/full-tunnel.sh` runs a full-tunnel client, a
+  router, a server with `forwarding = true` and NAT, and a host behind the
+  server in four containers. The client reaches the server only through the
+  router, and the host behind the server only through the tunnel. It checks
+  the split routes and the bypass route, traffic to the host behind the
+  server with the kill switch off and on, a bypass route deleted by hand
+  coming back, a clean stop, a crash with `kill -9`, the next `up` taking
+  over, and `down` removing what the crash left.

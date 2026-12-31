@@ -99,6 +99,7 @@ sudo dybervpn up -c /etc/dybervpn/server.toml -f -v
 - Requires root or CAP_NET_ADMIN capability
 - Creates TUN interface specified in config
 - PID file written to `/var/run/dybervpn/{interface}.pid`
+- Adds a route into the tunnel for each peer's `allowed_ips` (Linux, Windows, macOS); `0.0.0.0/0` becomes `0.0.0.0/1` + `128.0.0.0/1`, with a host route that keeps the server endpoint outside the tunnel (see [Routes and full tunnel](network-protection.md#routes-and-full-tunnel))
 - Once the tunnel and its protections are up, prints `DYBERVPN_READY {json}` on stdout
 - See [Network Protection](network-protection.md) for the kill switch and DNS leak protection
 
@@ -117,6 +118,10 @@ dybervpn down <INTERFACE>
 | Argument | Required | Description |
 |----------|----------|-------------|
 | `INTERFACE` | Yes | Interface name to stop |
+
+Also removes what a tunnel that crashed or was killed left behind: its kill
+switch and DNS changes, and the endpoint host routes of any full-tunnel
+daemon that is no longer running.
 
 **Examples:**
 

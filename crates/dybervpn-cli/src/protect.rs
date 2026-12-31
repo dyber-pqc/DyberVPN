@@ -1425,8 +1425,16 @@ pub fn on_tunnel_stopped(interface: &str) {
 }
 
 /// `dybervpn down`: remove what the tunnel left behind (its kill switch and
-/// DNS changes stay in place after a crash until this runs).
+/// DNS changes stay in place after a crash until this runs, and so do the
+/// endpoint bypass routes of a killed full-tunnel daemon).
 pub fn on_down(interface: &str) -> Result<()> {
+    let swept = dybervpn_tunnel::routes::sweep_stale();
+    if swept > 0 {
+        println!(
+            "Removed {} endpoint route(s) left by a tunnel that did not stop cleanly",
+            swept
+        );
+    }
     let Some(store) = Store::system_if_exists()? else {
         return Ok(());
     };
@@ -1705,6 +1713,67 @@ allowed_ips = "0.0.0.0/0, 172.20.0.0/16"
         let mut c = client_config("");
         c.protection.kill_switch = true;
         assert!(plan_up(&c, ProtectionArgs::default()).unwrap().kill_switch);
+    }
+
+    /// Full tunnel with the kill switch: every endpoint that gets a bypass
+    /// route (outside the tunnel) is one the firewall lets through, on any
+    /// interface.
+    #[test]
+    fn kill_switch_permits_the_bypassed_endpoints() {
+        use dybervpn_tunnel::routes;
+        let mut c = client_config("");
+        c.protection.kill_switch = true;
+        let plan = plan_up(&c, ProtectionArgs::default()).unwrap();
+
+        // What the daemon routes (convert_config parses the same strings).
+        let allowed: Vec<(IpAddr, u8)> = c
+            .peer
+            .iter()
+            .flat_map(|p| p.allowed_ips.split(','))
+            .map(|s| parse_cidr(s).unwrap())
+            .collect();
+        let endpoints: Vec<IpAddr> = c
+            .peer
+            .iter()
+            .filter_map(|p| p.endpoint.as_deref())
+            .map(|e| e.parse::<SocketAddr>().unwrap().ip())
+            .collect();
+        let bypassed = routes::bypass_needed(endpoints, &routes::tunnel_routes(allowed));
+        assert!(!bypassed.is_empty(), "a full tunnel captures the endpoint");
+
+        let permitted: Vec<IpAddr> = plan.endpoints.iter().map(|e| e.ip()).collect();
+        for ip in &bypassed {
+            assert!(permitted.contains(ip), "{} is bypassed but blocked", ip);
+        }
+
+        // The firewall exceptions name the endpoint only, not an interface,
+        // so they hold whichever uplink the bypass route uses.
+        let rec = TunnelRecord {
+            interface: "dvpn0".into(),
+            os_interface: "dvpn0".into(),
+            pid: 1,
+            boot_id: "b".into(),
+            kill_switch: true,
+            allow_lan: false,
+            dns_leak_protection: false,
+            dns_servers: Vec::new(),
+            endpoints: plan.endpoints.clone(),
+            dns_backup: None,
+            started_at: String::new(),
+        };
+        let policy = effective_policy(&[rec], None);
+        let nft = firewall::nft::render_table(&policy);
+        let line = nft
+            .lines()
+            .find(|l| l.contains("daddr 192.0.2.1"))
+            .expect("endpoint exception");
+        assert!(!line.contains("ifname"), "{}", line);
+        let pf = firewall::pf::render_anchor(&policy);
+        let line = pf
+            .lines()
+            .find(|l| l.contains("to 192.0.2.1"))
+            .expect("endpoint exception");
+        assert!(!line.contains(" on "), "{}", line);
     }
 
     #[test]
