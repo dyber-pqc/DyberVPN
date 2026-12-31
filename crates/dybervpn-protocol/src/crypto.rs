@@ -113,14 +113,31 @@ pub trait CryptoBackend: Send + Sync {
     /// Generate an ML-DSA-65 key pair
     fn mldsa_keygen(&self) -> CryptoResult<(MlDsaPublicKey, MlDsaSecretKey)>;
 
-    /// Sign a message using ML-DSA-65
-    fn mldsa_sign(&self, secret_key: &MlDsaSecretKey, msg: &[u8]) -> CryptoResult<MlDsaSignature>;
+    /// Sign a message with ML-DSA-65 (FIPS 204 ML-DSA.Sign, pure, deterministic
+    /// variant) under the context string `ctx`.
+    ///
+    /// The context separates signing purposes: a signature made under one
+    /// context does not verify under another. DyberVPN's contexts are in
+    /// [`crate::mldsa_context`]. A context longer than
+    /// [`crate::mldsa_context::MAX_LEN`] bytes is an error.
+    fn mldsa_sign(
+        &self,
+        secret_key: &MlDsaSecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> CryptoResult<MlDsaSignature>;
 
-    /// Verify an ML-DSA-65 signature
+    /// Verify an ML-DSA-65 signature (FIPS 204 ML-DSA.Verify, pure) made
+    /// under the context string `ctx`.
+    ///
+    /// Returns `Ok(false)` for a signature that does not verify, including one
+    /// made under a different context, and an error for malformed inputs or a
+    /// context longer than [`crate::mldsa_context::MAX_LEN`] bytes.
     fn mldsa_verify(
         &self,
         public_key: &MlDsaPublicKey,
         msg: &[u8],
+        ctx: &[u8],
         signature: &MlDsaSignature,
     ) -> CryptoResult<bool>;
 
@@ -165,14 +182,19 @@ pub trait CryptoBackend: Send + Sync {
         x25519_ss: &SharedSecret,
         context: &[u8],
     ) -> CryptoResult<SharedSecret> {
-        let mut combined = [0u8; 64];
+        let mut combined = zeroize::Zeroizing::new([0u8; 64]);
         combined[..32].copy_from_slice(mlkem_ss.as_bytes());
         combined[32..].copy_from_slice(x25519_ss.as_bytes());
 
-        let mut output = [0u8; 32];
-        self.hkdf_sha256(b"DyberVPN-Hybrid-KEM", &combined, context, &mut output)?;
+        let mut output = SharedSecret([0u8; 32]);
+        self.hkdf_sha256(
+            b"DyberVPN-Hybrid-KEM",
+            &combined[..],
+            context,
+            &mut output.0,
+        )?;
 
-        Ok(SharedSecret(output))
+        Ok(output)
     }
 }
 
@@ -255,16 +277,22 @@ impl<B: CryptoBackend> CryptoBackend for GatedBackend<B> {
     fn mldsa_keygen(&self) -> CryptoResult<(MlDsaPublicKey, MlDsaSecretKey)> {
         self.gate()?.mldsa_keygen()
     }
-    fn mldsa_sign(&self, secret_key: &MlDsaSecretKey, msg: &[u8]) -> CryptoResult<MlDsaSignature> {
-        self.gate()?.mldsa_sign(secret_key, msg)
+    fn mldsa_sign(
+        &self,
+        secret_key: &MlDsaSecretKey,
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> CryptoResult<MlDsaSignature> {
+        self.gate()?.mldsa_sign(secret_key, msg, ctx)
     }
     fn mldsa_verify(
         &self,
         public_key: &MlDsaPublicKey,
         msg: &[u8],
+        ctx: &[u8],
         signature: &MlDsaSignature,
     ) -> CryptoResult<bool> {
-        self.gate()?.mldsa_verify(public_key, msg, signature)
+        self.gate()?.mldsa_verify(public_key, msg, ctx, signature)
     }
     fn mldsa_public_from_secret(
         &self,

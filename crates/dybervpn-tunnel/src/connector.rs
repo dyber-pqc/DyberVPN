@@ -346,7 +346,9 @@ pub fn registration_auth_message(public_key: &[u8; 32], timestamp: u64) -> [u8; 
     sha256(&data)
 }
 
-/// Sign the registration message with the connector's ML-DSA key pair.
+/// Sign the registration message with the connector's ML-DSA key pair,
+/// under the [`CONNECTOR_REGISTER`](dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
+/// context the Broker verifies with.
 fn sign_registration(
     keypair: &MlDsaKeyPair,
     public_key: &[u8; 32],
@@ -354,7 +356,10 @@ fn sign_registration(
 ) -> io::Result<Vec<u8>> {
     let message = registration_auth_message(public_key, timestamp);
     keypair
-        .sign(&message)
+        .sign(
+            &message,
+            dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER,
+        )
         .map(|sig| sig.as_bytes().to_vec())
         .map_err(|e| io::Error::other(format!("ML-DSA registration signature failed: {}", e)))
 }
@@ -481,14 +486,23 @@ mod tests {
 
         let signature = dybervpn_protocol::MlDsaSignature::from_bytes(&sig).unwrap();
         let backend = dybervpn_protocol::select_backend();
+        let ctx = dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER;
         assert!(backend
-            .mldsa_verify(&keypair.public_key, &message, &signature)
+            .mldsa_verify(&keypair.public_key, &message, ctx, &signature)
             .unwrap());
         // A different timestamp must not verify.
         let other = registration_auth_message(&public_key, timestamp + 1);
         assert!(!backend
-            .mldsa_verify(&keypair.public_key, &other, &signature)
+            .mldsa_verify(&keypair.public_key, &other, ctx, &signature)
             .unwrap_or(false));
+        // Nor does the signature verify for any other purpose (CRYPTO-6).
+        for (_, other_ctx) in dybervpn_protocol::mldsa_context::ALL {
+            if *other_ctx != ctx {
+                assert!(!backend
+                    .mldsa_verify(&keypair.public_key, &message, other_ctx, &signature)
+                    .unwrap_or(false));
+            }
+        }
     }
 
     #[test]

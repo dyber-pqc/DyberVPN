@@ -21,16 +21,19 @@
 //! | ML-KEM keyGen | all ML-KEM-768 | `ml-kem` KeyGen_internal(d, z), then the backend encapsulates/decapsulates with the NIST keys |
 //! | ML-KEM encapDecap | encapsulation, decapsulation, both key checks | `ml-kem` Encaps_internal(m); backend `mlkem_decaps`; backend key checks (FIPS 203 sections 7.2 / 7.3) |
 //! | ML-DSA keyGen | all ML-DSA-65 | `ml-dsa` KeyGen_internal(seed); backend `mldsa_public_from_secret` |
-//! | ML-DSA sigGen | pure (external) and internal, deterministic and hedged; external mu (deterministic) | `ml-dsa` Sign / Sign_internal; backend `mldsa_sign` when the context is empty |
-//! | ML-DSA sigVer | pure (external), internal, external mu | `ml-dsa` Verify / Verify_internal; backend `mldsa_verify` when the context is empty |
+//! | ML-DSA sigGen | pure (external) and internal, deterministic and hedged; external mu (deterministic) | `ml-dsa` Sign / Sign_internal; backend `mldsa_sign` for every deterministic external case, with its context |
+//! | ML-DSA sigVer | pure (external), internal, external mu | `ml-dsa` Verify / Verify_internal; backend `mldsa_verify` for every external case, with its context |
 //!
 //! Not run: HashML-DSA (pre-hash) groups and hedged external-mu signing.
 //! DyberVPN uses neither.
 //!
 //! "Backend" means DyberVPN's [`CryptoBackend`], the same API that the
 //! handshake code in `boringtun/src/noise/hybrid_handshake.rs` calls.
-//! DyberVPN signs with an empty ML-DSA context string, so only vectors with
-//! an empty context can go through `mldsa_sign` / `mldsa_verify` unchanged.
+//! `mldsa_sign` / `mldsa_verify` take the FIPS 204 context string as an
+//! argument (DyberVPN's own contexts are in [`crate::mldsa_context`]), so the
+//! NIST vectors go through them with whatever context each vector carries.
+//! Hedged signing is randomized and cannot be compared with a fixed answer
+//! through the backend, which only signs deterministically.
 
 use std::path::Path;
 
@@ -486,10 +489,10 @@ fn mldsa_sign_external(g: &Value, t: &Value, backend: &dyn CryptoBackend) -> Res
             .map_err(|e| format!("sign_deterministic: {e}"))?;
         expect_eq("sign_deterministic", sig.encode().as_slice(), &want)?;
     }
-    if det && ctx.is_empty() {
-        // DyberVPN signs handshakes this way: deterministic, empty context.
+    if det {
+        // DyberVPN signs this way: pure, deterministic, with a context.
         let sig = backend
-            .mldsa_sign(&MlDsaSecretKey(sk_bytes), &msg)
+            .mldsa_sign(&MlDsaSecretKey(sk_bytes), &msg, &ctx)
             .map_err(|e| format!("backend sign: {e}"))?;
         expect_eq("backend signature", sig.as_bytes(), &want)?;
         return Ok(true);
@@ -548,14 +551,16 @@ fn mldsa_verify_external(
         .map(|s| vk.verify_with_context(&msg, &ctx, &s))
         .unwrap_or(false);
     verify_result(got, want)?;
-    if ctx.is_empty() {
-        let got = backend
-            .mldsa_verify(&MlDsaPublicKey(pk_bytes), &msg, &MlDsaSignature(sig_bytes))
-            .unwrap_or(false);
-        verify_result(got, want).map_err(|e| format!("backend: {e}"))?;
-        return Ok(true);
-    }
-    Ok(false)
+    let got = backend
+        .mldsa_verify(
+            &MlDsaPublicKey(pk_bytes),
+            &msg,
+            &ctx,
+            &MlDsaSignature(sig_bytes),
+        )
+        .unwrap_or(false);
+    verify_result(got, want).map_err(|e| format!("backend: {e}"))?;
+    Ok(true)
 }
 
 fn mldsa_verify_internal(_: &Value, t: &Value, _: &dyn CryptoBackend) -> Result<bool, String> {
@@ -650,6 +655,48 @@ mod tests {
             "empty context goes through the backend"
         );
         assert!(groups[1].skip_reason.is_some(), "HashML-DSA is skipped");
+    }
+
+    /// Vectors with a non-empty context go through the backend too (the
+    /// backend takes the context as an argument, audit CRYPTO-6), and the
+    /// context is bound: the same signature under another context fails.
+    #[test]
+    fn non_empty_contexts_go_through_the_backend() {
+        let v = cast("mldsa65_sign");
+        let sk = signing_key(&hex::decode(v["sk"].as_str().unwrap()).unwrap()).unwrap();
+        let msg = hex::decode(v["message"].as_str().unwrap()).unwrap();
+        let ctx = b"an ACVP-style context".to_vec();
+        let sig = hex::encode(sk.sign_deterministic(&msg, &ctx).unwrap().encode());
+
+        let sig_gen = json!({
+            "algorithm": "ML-DSA", "mode": "sigGen",
+            "testGroups": [{
+                "tgId": 1, "testType": "AFT", "parameterSet": "ML-DSA-65",
+                "signatureInterface": "external", "preHash": "pure", "externalMu": false,
+                "deterministic": true,
+                "tests": [{"tcId": 1, "sk": v["sk"], "message": v["message"],
+                           "context": hex::encode(&ctx), "signature": sig}]
+            }]
+        });
+        let groups = run_file("t", &sig_gen.to_string(), &SoftwareBackend::new()).unwrap();
+        assert_eq!((groups[0].passed, groups[0].failed), (1, 0));
+        assert_eq!(groups[0].via_backend, 1);
+
+        let case = |id: u64, context: &[u8], passed: bool| {
+            json!({"tcId": id, "testPassed": passed, "pk": v["pk"], "message": v["message"],
+                   "context": hex::encode(context), "signature": sig})
+        };
+        let sig_ver = json!({
+            "algorithm": "ML-DSA", "mode": "sigVer",
+            "testGroups": [{
+                "tgId": 1, "testType": "AFT", "parameterSet": "ML-DSA-65",
+                "signatureInterface": "external", "preHash": "pure", "externalMu": false,
+                "tests": [case(1, &ctx, true), case(2, b"", false), case(3, b"other", false)]
+            }]
+        });
+        let groups = run_file("t", &sig_ver.to_string(), &SoftwareBackend::new()).unwrap();
+        assert_eq!((groups[0].passed, groups[0].failed), (3, 0));
+        assert_eq!(groups[0].via_backend, 3);
     }
 
     #[test]

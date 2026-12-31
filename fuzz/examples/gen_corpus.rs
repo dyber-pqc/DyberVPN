@@ -369,7 +369,10 @@ fn main() {
     {
         c.put("pq_kem_dsa", "decaps-real-ct", &cat(&[&[1], &ct]));
     }
-    let sig = a.mldsa.sign(b"hello").unwrap();
+    let sig = a
+        .mldsa
+        .sign(b"hello", dybervpn_protocol::mldsa_context::HANDSHAKE_INIT)
+        .unwrap();
     c.put(
         "pq_kem_dsa",
         "verify-real-sig",

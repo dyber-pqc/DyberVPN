@@ -58,7 +58,17 @@ In hybrid and PQ-only mode the initiator sends a fresh ML-KEM-768 encapsulation 
 | X25519 static keys | Classical (Noise_IK) | 128-bit | RFC 7748 | all |
 | ML-DSA-65 | Post-Quantum Signature | NIST Level 3 | FIPS 204 | pq-only |
 
-In classic and hybrid mode, peers authenticate with their X25519 static keys only. Hybrid mode therefore protects recorded traffic against a future quantum computer ("harvest now, decrypt later"), but not against an active attacker who can already break X25519. PQ-only mode adds ML-DSA-65 signatures over the handshake transcript in both directions. Signatures are pure, deterministic, and use an empty context string (CRYPTO-6 in the [audit report](security-audit-2026-12.md)).
+In classic and hybrid mode, peers authenticate with their X25519 static keys only. Hybrid mode therefore protects recorded traffic against a future quantum computer ("harvest now, decrypt later"), but not against an active attacker who can already break X25519. PQ-only mode adds ML-DSA-65 signatures over the handshake transcript in both directions. Signatures are pure and deterministic, and each signing purpose has its own FIPS 204 context string that names the protocol version, so a signature made for one purpose never verifies for another (CRYPTO-6 in the [audit report](security-audit-2026-12.md)):
+
+| Purpose | Context string |
+|---|---|
+| Handshake initiation (type 7), signed by the initiator | `dybervpn/v2/handshake-init` |
+| Handshake response (type 8), signed by the responder | `dybervpn/v2/handshake-resp` |
+| Connector registration with the Broker | `dybervpn/v2/connector-register` |
+| Key-pair consistency checks (config load, enrollment, self-test) | `dybervpn/v2/key-check` |
+| Detached file signatures (`dybervpn sign` / `verify`, release `*.sig.mldsa`) | empty, as in v0.3 |
+
+The contexts are defined in `crates/dybervpn-protocol/src/mldsa_context.rs`. DyberVPN v0.3 and earlier signed handshakes and connector registrations with the empty context, so v0.3 and v0.4 peers do not interoperate in PQ-only mode; the verification failure is logged with a hint that the peer may be running an older version. File signatures kept the empty context, so v0.3 release signatures still verify.
 
 The Ed25519 keys that `dybervpn genkey` produces are not used by the handshake.
 
@@ -109,6 +119,12 @@ Each side accepts only the message types of its configured mode. A hybrid or PQ-
 - **Rekey Interval**: 2 minutes or 2^64 messages
 - **Handshake Timeout**: 5 seconds
 - **Keepalive**: Configurable (default: disabled)
+
+### Key Material in Memory
+
+Secrets are overwritten with zeros when they are dropped (CRYPTO-8): static X25519 private keys, ML-DSA-65 secret keys, ML-KEM-768 decapsulation keys and the per-handshake ML-KEM state, ML-KEM and combined shared secrets, Noise chaining keys and intermediate handshake keys, preshared keys, and the ChaCha20-Poly1305 session keys (wiped when a session is dropped; the chaining key a session keeps for hybrid key derivation is wiped as soon as the session keys are final). This uses the `zeroize` crate and the `zeroize` features of `x25519-dalek`, `ml-kem` and `ml-dsa`.
+
+Zeroization limits how long secrets stay in memory; it is not a guarantee that no copy remains. Values the compiler moves or copies on the stack, values in swap or core dumps, and some internal state of the upstream crates (for example the NTT-domain copies `ml-dsa` keeps inside a signing key) can survive. Run the daemon with swap encrypted or disabled and core dumps off if that matters in your threat model.
 
 ## CNSA 2.0 Gap Analysis
 

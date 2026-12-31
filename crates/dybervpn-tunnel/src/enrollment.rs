@@ -261,8 +261,9 @@ fn mldsa_pair_matches(pk: &[u8], sk: &[u8]) -> bool {
     };
     let backend = dybervpn_protocol::select_backend();
     let msg = b"dybervpn enrollment: ML-DSA key consistency check";
-    match backend.mldsa_sign(&sk, msg) {
-        Ok(sig) => matches!(backend.mldsa_verify(&pk, msg, &sig), Ok(true)),
+    let ctx = dybervpn_protocol::mldsa_context::KEY_CHECK;
+    match backend.mldsa_sign(&sk, msg, ctx) {
+        Ok(sig) => matches!(backend.mldsa_verify(&pk, msg, ctx, &sig), Ok(true)),
         Err(_) => false,
     }
 }

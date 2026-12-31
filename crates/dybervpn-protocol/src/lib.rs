@@ -15,9 +15,14 @@
 //!
 //! # Operating Modes
 //!
-//! - `Hybrid` (default): ML-KEM-768 + X25519 key exchange, Ed25519 authentication
-//! - `PqOnly`: Pure ML-KEM-768 key exchange, ML-DSA-65 authentication
-//! - `Classic`: Standard WireGuard-compatible X25519 + Ed25519
+//! - `Hybrid`: ML-KEM-768 + X25519 key exchange; peers are authenticated by
+//!   their static X25519 keys (WireGuard's Noise IK)
+//! - `PqOnly`: hybrid key exchange plus ML-DSA-65 signatures over the
+//!   handshake transcript
+//! - `Classic`: standard WireGuard (X25519 only)
+//!
+//! The ML-KEM keys are ephemeral, generated for every handshake; there are no
+//! static ML-KEM keys and no Ed25519 keys in the handshake.
 //!
 //! # Example
 //!
@@ -41,6 +46,7 @@ pub mod config;
 pub mod crypto;
 pub mod fips;
 pub mod fips203;
+pub mod mldsa_context;
 pub mod software;
 pub mod types;
 

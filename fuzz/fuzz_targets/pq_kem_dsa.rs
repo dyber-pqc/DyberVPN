@@ -7,7 +7,9 @@
 //!      (`HybridInitiatorState::process_response`, the 1088 bytes of a type
 //!      6/8 response)
 //!   2  ML-DSA-65 verification of an arbitrary signature with a fixed key
-//!      (`mldsa_verify`, the 3309 signature bytes of a type 7/8 message)
+//!      (`mldsa_verify`, the 3309 signature bytes of a type 7/8 message;
+//!      selector bit 0x40 picks the response context instead of the
+//!      initiation context)
 //!   3  ML-DSA-65 verification with an arbitrary public key (a configured
 //!      peer key or a connector key from a config file)
 //!   4  the Broker's connector-registration check
@@ -27,6 +29,7 @@ use boringtun::noise::{
     MLKEM_CIPHERTEXT_SIZE, MLKEM_PUBLIC_KEY_SIZE,
 };
 use dybervpn_fuzz::*;
+use dybervpn_protocol::mldsa_context::{HANDSHAKE_INIT, HANDSHAKE_RESP, KEY_CHECK};
 use dybervpn_protocol::{MlDsaPublicKey, MlDsaSignature, OperatingMode};
 use libfuzzer_sys::fuzz_target;
 
@@ -44,6 +47,11 @@ fuzz_target!(|data: &[u8]| {
         OperatingMode::PqOnly
     } else {
         OperatingMode::Hybrid
+    };
+    let ctx = if selector & 0x40 != 0 {
+        HANDSHAKE_RESP
+    } else {
+        HANDSHAKE_INIT
     };
     match selector & 0x0F {
         0 => {
@@ -67,16 +75,17 @@ fuzz_target!(|data: &[u8]| {
             let (sig, msg) = rest.split_at(rest.len().min(MLDSA_SIGNATURE_SIZE));
             let sig = MlDsaSignature::from_bytes(&exact(sig, MLDSA_SIGNATURE_SIZE)).unwrap();
             let pk = identity(CLIENT_A).mldsa.public_key.clone();
-            let _ = mldsa_verify(&pk, msg, &sig);
+            let _ = mldsa_verify(&pk, msg, ctx, &sig);
         }
         3 => {
             let (pk, msg) = rest.split_at(rest.len().min(MLDSA_PUBLIC_KEY_SIZE));
             let pk = MlDsaPublicKey::from_bytes(&exact(pk, MLDSA_PUBLIC_KEY_SIZE)).unwrap();
             let signer = &identity(CLIENT_A).mldsa;
-            let sig = signer.sign(b"fixed message").unwrap();
-            let ok = mldsa_verify(&pk, msg, &sig);
+            let sig = signer.sign(b"fixed message", HANDSHAKE_INIT).unwrap();
+            let ok = mldsa_verify(&pk, msg, ctx, &sig);
             if pk.as_bytes() == signer.public_key.as_bytes() && msg == b"fixed message" {
-                assert_eq!(ok, Ok(true));
+                // Valid exactly under the context it was made with (CRYPTO-6).
+                assert_eq!(ok, Ok(ctx == HANDSHAKE_INIT));
             }
         }
         4 => {
@@ -96,7 +105,7 @@ fuzz_target!(|data: &[u8]| {
         _ => {
             let sk = exact(rest, MLDSA_SECRET_KEY_SIZE);
             if let Ok(pair) = MlDsaKeyPair::from_secret_key_bytes(&sk) {
-                let _ = pair.sign(b"DyberVPN ML-DSA key self-check");
+                let _ = pair.sign(b"DyberVPN ML-DSA key self-check", KEY_CHECK);
             }
         }
     }

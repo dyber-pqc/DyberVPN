@@ -2358,11 +2358,12 @@ fn cmd_benchmark(iterations: usize) -> Result<()> {
         elapsed.as_micros() as f64 / iterations as f64
     );
 
-    // ML-DSA sign
+    // ML-DSA sign (as a handshake initiation is signed)
+    let mldsa_ctx = dybervpn_protocol::mldsa_context::HANDSHAKE_INIT;
     let (_, mldsa_sk) = backend.mldsa_keygen().unwrap();
     let start = Instant::now();
     for _ in 0..iterations {
-        let _ = backend.mldsa_sign(&mldsa_sk, msg).unwrap();
+        let _ = backend.mldsa_sign(&mldsa_sk, msg, mldsa_ctx).unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -2372,10 +2373,12 @@ fn cmd_benchmark(iterations: usize) -> Result<()> {
 
     // ML-DSA verify
     let (mldsa_pk, mldsa_sk) = backend.mldsa_keygen().unwrap();
-    let mldsa_sig = backend.mldsa_sign(&mldsa_sk, msg).unwrap();
+    let mldsa_sig = backend.mldsa_sign(&mldsa_sk, msg, mldsa_ctx).unwrap();
     let start = Instant::now();
     for _ in 0..iterations {
-        let _ = backend.mldsa_verify(&mldsa_pk, msg, &mldsa_sig).unwrap();
+        let _ = backend
+            .mldsa_verify(&mldsa_pk, msg, mldsa_ctx, &mldsa_sig)
+            .unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -2521,8 +2524,14 @@ fn cmd_sign(file: &Path, key_path: &Path, output: Option<&Path>) -> Result<()> {
         file_size
     );
 
+    // Detached file signatures keep the empty FIPS 204 context, as in v0.3,
+    // so release signatures made by earlier versions still verify.
     let signature = backend
-        .mldsa_sign(&sk, &sign_message)
+        .mldsa_sign(
+            &sk,
+            &sign_message,
+            dybervpn_protocol::mldsa_context::DETACHED_FILE,
+        )
         .context("ML-DSA-65 signing failed")?;
 
     assert_eq!(signature.as_bytes().len(), mldsa65::SIGNATURE_SIZE);
@@ -2662,7 +2671,12 @@ fn cmd_verify(file: &Path, key_path: &Path, sig_path: Option<&Path>) -> Result<(
     let sign_message = &sig_data[0..49]; // magic + hash + timestamp
 
     let valid = backend
-        .mldsa_verify(&pk, sign_message, &signature)
+        .mldsa_verify(
+            &pk,
+            sign_message,
+            dybervpn_protocol::mldsa_context::DETACHED_FILE,
+            &signature,
+        )
         .context("ML-DSA-65 verification error")?;
 
     if valid {

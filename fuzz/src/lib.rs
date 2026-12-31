@@ -678,7 +678,7 @@ pub fn connector_registration_proof() -> (u64, String) {
     let msg = dybervpn_tunnel::connector::registration_auth_message(&pk, now);
     let sig = identity(CONNECTOR)
         .mldsa
-        .sign(&msg)
+        .sign(&msg, dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
         .expect("sign registration");
     let sig = base64::encode(sig.as_bytes());
     *cache = Some((now, sig.clone()));

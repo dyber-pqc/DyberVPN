@@ -66,7 +66,10 @@ pub(crate) fn load_mldsa_keypair(config: &TunnelConfig) -> TunnelResult<Option<M
             if pq_only {
                 // Prove the key can sign before we rely on it for every handshake.
                 keypair
-                    .sign(b"DyberVPN ML-DSA key self-check")
+                    .sign(
+                        b"DyberVPN ML-DSA key self-check",
+                        dybervpn_protocol::mldsa_context::KEY_CHECK,
+                    )
                     .map_err(|e| {
                         TunnelError::Config(format!("ML-DSA private key cannot sign: {}", e))
                     })?;

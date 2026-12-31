@@ -27,7 +27,7 @@ Everything below runs with a stock Rust toolchain. No Linux root is needed excep
 | Function | Algorithm | Code |
 |---|---|---|
 | Post-quantum KEM | ML-KEM-768 (`ml-kem` 0.2) | `crates/dybervpn-protocol/src/software.rs` |
-| Post-quantum signatures (PQ-only mode) | ML-DSA-65 (`ml-dsa` 0.1), pure, deterministic, empty context | `crates/dybervpn-protocol/src/software.rs` |
+| Post-quantum signatures (PQ-only mode) | ML-DSA-65 (`ml-dsa` 0.1), pure, deterministic, one FIPS 204 context string per purpose | `crates/dybervpn-protocol/src/software.rs`, `mldsa_context.rs` |
 | Classical key exchange and authentication | Noise_IKpsk2 with X25519 (WireGuard) | `boringtun/src/noise/handshake.rs` |
 | Key schedule | HMAC-BLAKE2s. The ML-KEM shared secret is mixed into the Noise chaining key: `ck' = HMAC(HMAC(ck, ss_pq), 0x01)` | `boringtun/src/noise/hybrid_integration.rs` |
 | Data plane | ChaCha20-Poly1305 with counter nonces | `boringtun/src/noise/session.rs` |
@@ -59,7 +59,7 @@ Expected output, 225 cases:
 
 The runner reports the other 630 cases as skipped, each with a reason. They cover parameter sets DyberVPN does not use (ML-KEM-512/1024, ML-DSA-44/87), HashML-DSA (pre-hash), which DyberVPN does not use, and hedged external-mu signing, which the `ml-dsa` crate has no interface for.
 
-107 of the 225 cases go through DyberVPN's own `CryptoBackend` trait, not only the underlying crates: all ML-KEM cases, ML-DSA key generation, and the empty-context signing and verification cases, which use the interface DyberVPN signs with. The others call the `ml-dsa` crate directly, because the backend has no interface for a caller-chosen context string, pre-computed `mu`, or external randomness.
+135 of the 225 cases go through DyberVPN's own `CryptoBackend` trait, not only the underlying crates: all ML-KEM cases, ML-DSA key generation, and every external (pure) deterministic signing and external verification case, with the context string each vector carries. These use the interface DyberVPN signs with, which takes the context as an argument. The others call the `ml-dsa` crate directly, because the backend has no interface for the internal interface, a pre-computed `mu`, or external randomness.
 
 The test fails when a file is missing, when any case fails, or when a file runs no cases at all, for example after an ACVP format change. With `DYBERVPN_ACVP_REQUIRED=1`, as set in CI, a missing vector directory is also a failure rather than a skip.
 

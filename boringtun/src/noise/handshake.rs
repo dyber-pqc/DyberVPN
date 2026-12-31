@@ -15,6 +15,7 @@ use rand_core::OsRng;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
+use zeroize::Zeroizing;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::thread_local::Instant;
@@ -256,8 +257,8 @@ struct NoiseParams {
     static_shared: x25519::SharedSecret,
     /// A pre-computation of HASH("mac1----", peer_static_public) for this peer
     sending_mac1_key: [u8; KEY_LEN],
-    /// An optional preshared key
-    preshared_key: Option<[u8; KEY_LEN]>,
+    /// An optional preshared key (wiped on drop)
+    preshared_key: Option<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl std::fmt::Debug for NoiseParams {
@@ -279,7 +280,7 @@ impl std::fmt::Debug for NoiseParams {
 struct HandshakeInitSentState {
     local_index: u32,
     hash: [u8; KEY_LEN],
-    chaining_key: [u8; KEY_LEN],
+    chaining_key: Zeroizing<[u8; KEY_LEN]>,
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
 }
@@ -304,7 +305,7 @@ enum HandshakeState {
     /// Handshake initiated by peer
     InitReceived {
         hash: [u8; KEY_LEN],
-        chaining_key: [u8; KEY_LEN],
+        chaining_key: Zeroizing<[u8; KEY_LEN]>,
         peer_ephemeral_public: x25519::PublicKey,
         peer_index: u32,
     },
@@ -370,7 +371,7 @@ pub fn parse_handshake_anon(
 ) -> Result<HalfHandshake, WireGuardError> {
     let peer_index = packet.sender_idx;
     // initiator.chaining_key = HASH(CONSTRUCTION)
-    let mut chaining_key = INITIAL_CHAIN_KEY;
+    let mut chaining_key = Zeroizing::new(INITIAL_CHAIN_KEY);
     // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
     let mut hash = INITIAL_CHAIN_HASH;
     hash = b2s_hash(&hash, static_public.as_bytes());
@@ -380,23 +381,24 @@ pub fn parse_handshake_anon(
     hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
     // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(
-        &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
-        &[0x01],
-    );
+    let temp = Zeroizing::new(b2s_hmac(
+        &chaining_key[..],
+        peer_ephemeral_public.as_bytes(),
+    ));
+    *chaining_key = b2s_hmac(&temp[..], &[0x01]);
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
     let ephemeral_shared = static_private.diffie_hellman(&peer_ephemeral_public);
-    let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+    let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], ephemeral_shared.as_bytes()));
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = b2s_hmac(&temp, &[0x01]);
+    *chaining_key = b2s_hmac(&temp[..], &[0x01]);
     // key = HMAC(temp, initiator.chaining_key || 0x2)
-    let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+    let key = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
 
     let mut peer_static_public = [0u8; KEY_LEN];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
     aead_chacha20_open(
         &mut peer_static_public,
-        &key,
+        &key[..],
         0,
         packet.encrypted_static,
         &hash,
@@ -416,6 +418,7 @@ impl NoiseParams {
         peer_static_public: x25519::PublicKey,
         preshared_key: Option<[u8; 32]>,
     ) -> NoiseParams {
+        let preshared_key = preshared_key.map(Zeroizing::new);
         let static_shared = static_private.diffie_hellman(&peer_static_public);
 
         let initial_sending_mac_key = b2s_hash(LABEL_MAC1, peer_static_public.as_bytes());
@@ -537,7 +540,7 @@ impl Handshake {
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = Zeroizing::new(INITIAL_CHAIN_KEY);
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.static_public.as_bytes());
@@ -549,26 +552,27 @@ impl Handshake {
         hash = b2s_hash(&hash, peer_ephemeral_public.as_bytes());
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(
-            &b2s_hmac(&chaining_key, peer_ephemeral_public.as_bytes()),
-            &[0x01],
-        );
+        let temp = Zeroizing::new(b2s_hmac(
+            &chaining_key[..],
+            peer_ephemeral_public.as_bytes(),
+        ));
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = self
             .params
             .static_private
             .diffie_hellman(&peer_ephemeral_public);
-        let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], ephemeral_shared.as_bytes()));
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
 
         let mut peer_static_public_decrypted = [0u8; KEY_LEN];
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
         aead_chacha20_open(
             &mut peer_static_public_decrypted,
-            &key,
+            &key[..],
             0,
             packet.encrypted_static,
             &hash,
@@ -585,14 +589,23 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = b2s_hash(&hash, packet.encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = b2s_hmac(&chaining_key, self.params.static_shared.as_bytes());
+        let temp = Zeroizing::new(b2s_hmac(
+            &chaining_key[..],
+            self.params.static_shared.as_bytes(),
+        ));
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let mut timestamp = [0u8; TIMESTAMP_LEN];
-        aead_chacha20_open(&mut timestamp, &key, 0, packet.encrypted_timestamp, &hash)?;
+        aead_chacha20_open(
+            &mut timestamp,
+            &key[..],
+            0,
+            packet.encrypted_timestamp,
+            &hash,
+        )?;
 
         let timestamp = Tai64N::parse(&timestamp)?;
         if !timestamp.after(&self.last_handshake_timestamp) {
@@ -636,42 +649,42 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         let mut hash = b2s_hash(&state.hash, unencrypted_ephemeral.as_bytes());
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = b2s_hmac(&state.chaining_key, unencrypted_ephemeral.as_bytes());
+        let temp = Zeroizing::new(b2s_hmac(
+            &state.chaining_key[..],
+            unencrypted_ephemeral.as_bytes(),
+        ));
         // responder.chaining_key = HMAC(temp, 0x1)
-        let mut chaining_key = b2s_hmac(&temp, &[0x01]);
+        let mut chaining_key = Zeroizing::new(b2s_hmac(&temp[..], &[0x01]));
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = state
             .ephemeral_private
             .diffie_hellman(&unencrypted_ephemeral);
-        let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], ephemeral_shared.as_bytes()));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self
-                .params
-                .static_private
-                .diffie_hellman(&unencrypted_ephemeral)
-                .to_bytes(),
-        );
+        let static_shared = self
+            .params
+            .static_private
+            .diffie_hellman(&unencrypted_ephemeral);
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], static_shared.as_bytes()));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        let temp = Zeroizing::new(b2s_hmac(
+            &chaining_key[..],
+            self.params.preshared_key.as_deref().unwrap_or(&[0u8; 32]),
+        ));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
         // key = HMAC(temp, temp2 || 0x3)
-        let key = b2s_hmac2(&temp, &temp2, &[0x03]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &temp2[..], &[0x03]));
         // responder.hash = HASH(responder.hash || temp2)
-        hash = b2s_hash(&hash, &temp2);
+        hash = b2s_hash(&hash, &temp2[..]);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_chacha20_open(&mut [], &key, 0, packet.encrypted_nothing, &hash)?;
+        aead_chacha20_open(&mut [], &key[..], 0, packet.encrypted_nothing, &hash)?;
 
         // responder.hash = HASH(responder.hash || msg.encrypted_nothing)
         // hash = b2s_hash(hash, buf[ENC_NOTHING_OFF..ENC_NOTHING_OFF + ENC_NOTHING_SZ]);
@@ -684,9 +697,9 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = b2s_hmac(&chaining_key, &[]);
-        let temp2 = b2s_hmac(&temp1, &[0x01]);
-        let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02]);
+        let temp1 = Zeroizing::new(b2s_hmac(&chaining_key[..], &[]));
+        let temp2 = Zeroizing::new(b2s_hmac(&temp1[..], &[0x01]));
+        let temp3 = Zeroizing::new(b2s_hmac2(&temp1[..], &temp2[..], &[0x02]));
 
         let rtt_time = Instant::now().duration_since(state.time_sent);
         self.last_rtt = Some(rtt_time.as_millis() as u32);
@@ -699,9 +712,9 @@ impl Handshake {
         Ok(Session::new(
             local_index,
             peer_index,
-            temp3,
-            temp2,
-            chaining_key,
+            &temp3,
+            &temp2,
+            &chaining_key,
         ))
     }
 
@@ -784,7 +797,7 @@ impl Handshake {
         let local_index = self.inc_index();
 
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = Zeroizing::new(INITIAL_CHAIN_KEY);
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
@@ -802,18 +815,19 @@ impl Handshake {
         hash = b2s_hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&b2s_hmac(&chaining_key, unencrypted_ephemeral), &[0x01]);
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], unencrypted_ephemeral));
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = ephemeral_private.diffie_hellman(&self.params.peer_static_public);
-        let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], ephemeral_shared.as_bytes()));
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
         aead_chacha20_seal(
             encrypted_static,
-            &key,
+            &key[..],
             0,
             self.params.static_public.as_bytes(),
             &hash,
@@ -821,14 +835,17 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = b2s_hash(&hash, encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = b2s_hmac(&chaining_key, self.params.static_shared.as_bytes());
+        let temp = Zeroizing::new(b2s_hmac(
+            &chaining_key[..],
+            self.params.static_shared.as_bytes(),
+        ));
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let timestamp = self.stamper.stamp();
-        aead_chacha20_seal(encrypted_timestamp, &key, 0, &timestamp, &hash);
+        aead_chacha20_seal(encrypted_timestamp, &key[..], 0, &timestamp, &hash);
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
         hash = b2s_hash(&hash, encrypted_timestamp);
 
@@ -891,38 +908,34 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         hash = b2s_hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = b2s_hmac(&chaining_key, unencrypted_ephemeral);
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], unencrypted_ephemeral));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = ephemeral_private.diffie_hellman(&peer_ephemeral_public);
-        let temp = b2s_hmac(&chaining_key, &ephemeral_shared.to_bytes());
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], ephemeral_shared.as_bytes()));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = b2s_hmac(
-            &chaining_key,
-            &ephemeral_private
-                .diffie_hellman(&self.params.peer_static_public)
-                .to_bytes(),
-        );
+        let static_shared = ephemeral_private.diffie_hellman(&self.params.peer_static_public);
+        let temp = Zeroizing::new(b2s_hmac(&chaining_key[..], static_shared.as_bytes()));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        let temp = Zeroizing::new(b2s_hmac(
+            &chaining_key[..],
+            self.params.preshared_key.as_deref().unwrap_or(&[0u8; 32]),
+        ));
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = b2s_hmac(&temp, &[0x01]);
+        *chaining_key = b2s_hmac(&temp[..], &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = b2s_hmac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = Zeroizing::new(b2s_hmac2(&temp[..], &chaining_key[..], &[0x02]));
         // key = HMAC(temp, temp2 || 0x3)
-        let key = b2s_hmac2(&temp, &temp2, &[0x03]);
+        let key = Zeroizing::new(b2s_hmac2(&temp[..], &temp2[..], &[0x03]));
         // responder.hash = HASH(responder.hash || temp2)
-        hash = b2s_hash(&hash, &temp2);
+        hash = b2s_hash(&hash, &temp2[..]);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_chacha20_seal(encrypted_nothing, &key, 0, &[], &hash);
+        aead_chacha20_seal(encrypted_nothing, &key[..], 0, &[], &hash);
 
         // Derive keys
         // temp1 = HMAC(initiator.chaining_key, [empty])
@@ -932,15 +945,15 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = b2s_hmac(&chaining_key, &[]);
-        let temp2 = b2s_hmac(&temp1, &[0x01]);
-        let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02]);
+        let temp1 = Zeroizing::new(b2s_hmac(&chaining_key[..], &[]));
+        let temp2 = Zeroizing::new(b2s_hmac(&temp1[..], &[0x01]));
+        let temp3 = Zeroizing::new(b2s_hmac2(&temp1[..], &temp2[..], &[0x02]));
 
         let dst = self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_RESP_SZ])?;
 
         Ok((
             dst,
-            Session::new(local_index, peer_index, temp2, temp3, chaining_key),
+            Session::new(local_index, peer_index, &temp2, &temp3, &chaining_key),
         ))
     }
 }

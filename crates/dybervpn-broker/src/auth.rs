@@ -1,13 +1,16 @@
 //! ML-DSA-65 mutual authentication for Broker↔Connector/Client
 //!
 //! Connectors (and optionally Clients) authenticate to the Broker by signing
-//! `SHA-256(public_key || timestamp_be_bytes)` with their ML-DSA-65 private key.
+//! `SHA-256(public_key || timestamp_be_bytes)` with their ML-DSA-65 private key,
+//! under the FIPS 204 context
+//! [`CONNECTOR_REGISTER`](dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER).
 //! The Broker verifies the signature using the peer's known public key.
 //!
 //! Timestamp must be within `MAX_CLOCK_SKEW` seconds of the Broker's clock
 //! to prevent replay attacks.
 
 use crate::error::{BrokerError, BrokerResult};
+use dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER;
 use dybervpn_protocol::{select_backend, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,7 +69,7 @@ pub fn verify_mldsa_auth(
 
     // Verify using the protocol's crypto backend
     let backend = select_backend();
-    match backend.mldsa_verify(&mldsa_pk, &message, &signature) {
+    match backend.mldsa_verify(&mldsa_pk, &message, CONNECTOR_REGISTER, &signature) {
         Ok(valid) => Ok(valid),
         Err(e) => Err(BrokerError::AuthFailed(format!(
             "ML-DSA verify error: {}",
@@ -88,7 +91,7 @@ pub fn sign_mldsa_auth(
 
     let backend = select_backend();
     let signature = backend
-        .mldsa_sign(&mldsa_sk, &message)
+        .mldsa_sign(&mldsa_sk, &message, CONNECTOR_REGISTER)
         .map_err(|e| BrokerError::AuthFailed(format!("ML-DSA sign error: {}", e)))?;
 
     Ok(signature.as_bytes().to_vec())
