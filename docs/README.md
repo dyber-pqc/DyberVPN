@@ -12,6 +12,8 @@ Welcome to the DyberVPN documentation. This guide covers installation, configura
 6. [Deployment](deployment.md)
 7. [Troubleshooting](troubleshooting.md)
 8. [Architecture](architecture.md)
+9. [Verifying the Cryptography](verifying-cryptography.md)
+10. [Releasing](releasing.md) (maintainers)
 
 ## What is DyberVPN?
 
