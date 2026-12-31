@@ -1,0 +1,4 @@
+{"type":"Heartbeat","timestamp":1767225600}
+
+{"type":"HeartbeatAck","timestamp":1767225600}
+{"type":"Disconnect","reason":"registration no longer active"}

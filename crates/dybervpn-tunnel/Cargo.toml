@@ -9,6 +9,10 @@ authors.workspace = true
 
 [features]
 default = []
+# Entry points for the fuzz targets in fuzz/ (enrollment request handling and
+# the daemon's datagram / config-reload paths without a TUN device). Not a
+# stable API; never enabled by the shipped binaries.
+fuzzing = []
 
 [dependencies]
 dybervpn-protocol = { path = "../dybervpn-protocol" }

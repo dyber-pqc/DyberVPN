@@ -1,0 +1,18 @@
+[interface]
+name = "dvpn0"
+private_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
+listen_port = 51820
+address = "10.0.0.1/24"
+mode = "classic"
+mtu = 1420
+dns = ["10.0.0.53"]
+
+[[peer]]
+public_key = "vPk8cHH6gHVqxBTr77wAwlOK/JCnQJVwbHNGcX7ttV8="
+allowed_ips = "10.0.0.2/32"
+endpoint = "127.0.0.1:9"
+persistent_keepalive = 25
+
+[[peer]]
+public_key = "A+0Gr7dwF3rQZF2C9hy3X9+JhWTGVbylq9RWX4TUakU="
+allowed_ips = "10.0.0.3/32, 10.9.0.0/16"

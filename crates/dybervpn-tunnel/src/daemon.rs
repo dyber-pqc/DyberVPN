@@ -2036,6 +2036,55 @@ impl Daemon {
     }
 }
 
+/// Fuzzing entry points (feature `fuzzing`, used by `fuzz/`; not a stable
+/// API). They call the same code as the event loop, but there is never a TUN
+/// device, so no route or other OS command is run.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+impl Daemon {
+    /// Bind the UDP socket to `127.0.0.1` on an ephemeral port and activate
+    /// the configured peers: [`init`](Self::init) without the TUN device,
+    /// routes and IP forwarding. Returns the socket's address.
+    pub fn fuzz_init_loopback(&mut self) -> TunnelResult<SocketAddr> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        let addr = socket.local_addr()?;
+        self.socket = Some(socket);
+        self.init_peers()?;
+        Ok(addr)
+    }
+
+    /// Process one datagram as if it had been received from `src`.
+    pub fn fuzz_handle_udp_packet(&mut self, datagram: &[u8], src: SocketAddr) {
+        let mut out_buf = vec![0u8; MAX_UDP_SIZE];
+        self.handle_udp_packet(datagram, src, &mut out_buf);
+    }
+
+    /// Send a handshake initiation to every peer, as the event loop does at
+    /// startup.
+    pub fn fuzz_initiate_handshakes(&mut self) {
+        let mut out_buf = vec![0u8; MAX_UDP_SIZE];
+        self.initiate_handshakes(&mut out_buf);
+    }
+
+    /// Run one timer pass of the event loop.
+    pub fn fuzz_handle_timers(&mut self) {
+        let mut out_buf = vec![0u8; MAX_UDP_SIZE];
+        self.handle_timers(&mut out_buf);
+    }
+
+    /// Apply a config file's text as a SIGHUP reload does (parse, validate,
+    /// then add/remove/rebuild peers). The socket is detached meanwhile, so
+    /// handshakes to endpoints named in the text are never sent.
+    pub fn fuzz_reload_from_str(&mut self, text: &str) -> TunnelResult<()> {
+        let mut out_buf = vec![0u8; MAX_UDP_SIZE];
+        let socket = self.socket.take();
+        let result = self.reload_from_str(text, &mut out_buf).map(|_| ());
+        self.socket = socket;
+        result
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         if let Some(ref tun) = self.tun {

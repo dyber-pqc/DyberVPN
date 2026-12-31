@@ -1,0 +1,155 @@
+# DyberVPN fuzz targets (cargo-fuzz / libFuzzer)
+# Copyright 2026 Dyber, Inc.
+#
+# Not a member of the main workspace (the root Cargo.toml excludes `fuzz`):
+# it needs a nightly toolchain and has its own lockfile, which keeps the
+# versions of the root Cargo.lock (in particular ml-dsa 0.1.0-rc.7).
+# Build and run with `cargo fuzz`; see README.md.
+
+[package]
+name = "dybervpn-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "libFuzzer targets for the DyberVPN parsers that take untrusted input"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+boringtun = { path = "../boringtun" }
+dybervpn-protocol = { path = "../crates/dybervpn-protocol" }
+dybervpn-tunnel = { path = "../crates/dybervpn-tunnel", features = ["fuzzing"] }
+dybervpn-broker = { path = "../crates/dybervpn-broker" }
+
+base64 = "0.13"
+blake2 = "0.10"
+hex = "0.4"
+libc = "0.2"
+# Same versions as the root Cargo.lock: deterministic ML-DSA / ML-KEM test
+# identities, so seed inputs (signed handshake messages) stay valid.
+ml-dsa = "=0.1.0-rc.7"
+ml-kem = "=0.2.3"
+rand_core = "0.6.4"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+toml = "0.8"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "tunn_decapsulate"
+path = "fuzz_targets/tunn_decapsulate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunn_session"
+path = "fuzz_targets/tunn_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "handshake_messages"
+path = "fuzz_targets/handshake_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pq_kem_dsa"
+path = "fuzz_targets/pq_kem_dsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "daemon_udp"
+path = "fuzz_targets/daemon_udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_datagram"
+path = "fuzz_targets/broker_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_control"
+path = "fuzz_targets/broker_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connector_control"
+path = "fuzz_targets/connector_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_message"
+path = "fuzz_targets/control_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "enrollment_request"
+path = "fuzz_targets/enrollment_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "broker_config"
+path = "fuzz_targets/broker_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_file"
+path = "fuzz_targets/policy_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_packet"
+path = "fuzz_targets/ip_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "revocation_file"
+path = "fuzz_targets/revocation_file.rs"
+test = false
+doc = false
+bench = false
+
+[[example]]
+name = "gen_corpus"
+path = "examples/gen_corpus.rs"
+test = false

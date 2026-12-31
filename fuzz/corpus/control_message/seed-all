@@ -1,0 +1,6 @@
+{"type":"RegisterAck","success":true}
+{"type":"RegisterAck","success":false,"error":"connector not authorized"}
+{"type":"Heartbeat","timestamp":1767225600}
+{"type":"HeartbeatAck","timestamp":1767225600}
+{"type":"Disconnect","reason":"registration no longer active"}
+{"type":"Register","public_key":"I7e7jJGuAIcR+xKEZ4C83x4GX4Ib3+xJ9X58fc1MSCM=","mldsa_signature":"AAAA","advertised_routes":["192.168.1.0/24","10.0.0.0/8"],"service_name":"intranet","timestamp":1767225600}

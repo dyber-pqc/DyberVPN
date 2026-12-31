@@ -1664,6 +1664,40 @@ impl Inner {
     }
 }
 
+/// Fuzzing entry point (feature `fuzzing`, used by `fuzz/`; not a stable API).
+///
+/// Runs one raw HTTP request through the code a worker thread runs for a
+/// connection — [`Inner::read_request`] and [`Inner::dispatch`] — but reads
+/// from memory instead of a socket and uses a fresh auth-failure limiter, so
+/// every call is independent. Returns the status and body a worker would
+/// send, or `None` where it would close the connection without a response.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_handle_request(
+    config: &EnrollmentConfig,
+    server_mldsa_public_key: Option<String>,
+    max_enrollments: usize,
+    request: &[u8],
+    peer: SocketAddr,
+) -> Option<(u16, String)> {
+    let inner = Inner {
+        config: config.clone(),
+        audit: crate::audit::AuditLogger::disabled(),
+        enrolled_names: Arc::new(Mutex::new(Vec::new())),
+        server_mldsa_public_key,
+        max_enrollments,
+        limits: Limits::default(),
+        limiter: Mutex::new(AuthLimiter::default()),
+        config_mutex: Mutex::new(()),
+    };
+    let mut reader = io::Cursor::new(request);
+    match inner.read_request(&mut reader, peer) {
+        Ok((route, body)) => Some(inner.dispatch(route, &body, peer)),
+        Err(ReqError::Respond(status, msg)) => Some((status, error_body(&msg))),
+        Err(ReqError::Close(_)) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

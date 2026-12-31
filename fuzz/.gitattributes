@@ -1,0 +1,4 @@
+# Seed inputs are exact bytes (HTTP requests use CRLF): never convert them.
+corpus/** -text
+# Scripts run on Linux.
+*.sh text eol=lf

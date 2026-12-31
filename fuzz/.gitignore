@@ -1,0 +1,10 @@
+target/
+artifacts/
+corpus-cache/
+coverage/
+# libFuzzer writes these to the current directory unless -artifact_prefix is set.
+crash-*
+leak-*
+timeout-*
+oom-*
+slow-unit-*

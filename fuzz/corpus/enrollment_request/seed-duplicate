@@ -1,0 +1,7 @@
+POST /enroll HTTP/1.1
+Host: vpn.example.test
+Authorization: Bearer fuzz-enrollment-token-0123456789
+Content-Type: application/json
+Content-Length: 76
+
+{"name":"alice","public_key":"vPk8cHH6gHVqxBTr77wAwlOK/JCnQJVwbHNGcX7ttV8="}
