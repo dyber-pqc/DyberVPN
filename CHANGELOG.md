@@ -7,14 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Container images: a release now also moves the rolling tags `:X.Y`, `:X`
-  and `:latest`, each only when it is the newest final release that tag
-  covers. Before this, `:0` and `:0.1` had pointed at 0.1.3 since that
-  release. The new Container Tags workflow repairs the tags of a release
-  that is already published.
-
 ### Planned
 
 - QUAC 100 hardware acceleration
@@ -24,6 +16,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - iOS/Android mobile clients
 - Enterprise fleet management
 - Certificate-based authentication
+
+## [0.3.1] - 2026-12-31
+
+### Security
+
+- Desktop app on Linux: update zbus 5.14.0 to 5.19.2 and zvariant 5.10.0 to
+  5.15.2 for [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740)
+  and [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741)
+  (GHSA-v9rf-3vmw-55xv, denial of service). A program in the user's login
+  session could send a D-Bus message that made the app use gigabytes of
+  memory, drop its D-Bus connection or panic. zbus is used only by the Linux
+  build, to keep a single instance of the app running; the Windows and macOS
+  installers, the CLI, the daemon, the broker and the container image do not
+  include it. Upgrade the Linux `.deb` or `.AppImage` from 0.3.0.
+
+### Fixed
+
+- Container images: a release now also moves the rolling tags `:X.Y`, `:X`
+  and `:latest`, each only when it is the newest final release that tag
+  covers. Before this, `:0` and `:0.1` had pointed at 0.1.3 since that
+  release. The new Container Tags workflow repairs the tags of a release
+  that is already published.
+- CI can be started by hand (`workflow_dispatch`).
 
 ## [0.3.0] - 2026-12-31
 

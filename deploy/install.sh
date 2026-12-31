@@ -6,7 +6,7 @@
 #   sudo ./deploy/install.sh
 #       Installs ./target/release/dybervpn or ./dybervpn if present,
 #       otherwise builds from source (installing Rust with rustup if needed).
-#   sudo DYBERVPN_VERSION=v0.3.0 ./deploy/install.sh
+#   sudo DYBERVPN_VERSION=v0.3.1 ./deploy/install.sh
 #       Downloads that release for this architecture from GitHub and installs
 #       it after verifying its SHA-256 checksum against the release's
 #       SHA256SUMS.txt.
