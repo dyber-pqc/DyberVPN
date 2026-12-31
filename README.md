@@ -50,8 +50,9 @@ DyberVPN supports **full post-quantum authentication** with ML-DSA-65 signatures
 ### Desktop Client (Tauri)
 - **Cross-Platform**: Windows (.exe/.msi), macOS (.dmg), Linux (.deb/.AppImage) from a single codebase
 - **Tunnel Management**: Import TOML configs, connect/disconnect with real-time traffic stats, uptime, and latency
-- **Key Generation UI**: Generate hybrid, PQ-only, or classic key pairs with one click
-- **Settings Dashboard**: Kill switch, DNS leak protection, split tunneling, MTU/port config, crypto mode selection
+- **Key Generation UI**: Generate PQ-only (default), hybrid, or classic key pairs with one click
+- **Network Protection**: Kill switch, DNS leak protection, always-on VPN and lockdown mode, enforced through the OS firewall (nftables, Windows Filtering Platform, pf); see [Network Protection](docs/network-protection.md)
+- **Settings Dashboard**: Crypto mode selection, plus MTU, port and split-tunnel settings (shown, not yet applied to the tunnel)
 - **Fleet Management**: Device enrollment, key revocation/suspension, compliance audit log viewer
 - **Device Posture**: Real-time OS security assessment (firewall, encryption, antivirus)
 - **System Tray**: Minimize to tray, double-click to restore, quick connect/disconnect
@@ -108,7 +109,7 @@ Create `server.toml`:
 name = "dvpn0"
 listen_port = 51820
 address = "10.200.200.1/24"
-mode = "pqonly"  # or "hybrid" for Ed25519 auth
+mode = "pqonly"  # the default; "hybrid" authenticates with X25519 only
 
 private_key = "<your_x25519_private_key>"
 mldsa_private_key = "<your_mldsa_private_key>"  # Required for pqonly mode
@@ -177,22 +178,26 @@ Create `broker.toml`:
 [broker]
 listen_udp = "0.0.0.0:51820"
 listen_control = "0.0.0.0:51821"
+mode = "pqonly"
 private_key = "<broker_x25519_private_key>"
-mode = "hybrid"
+mldsa_private_key = "<broker_mldsa_private_key>"
+policy_file = "/etc/dybervpn/broker-policy.json"  # deny by default
+crl_file = "/etc/dybervpn/revoked-keys.json"
+audit_dir = "/var/log/dybervpn"
 max_clients = 1000
-session_timeout_secs = 300
-heartbeat_timeout_secs = 120
+session_timeout = 300     # seconds
+heartbeat_timeout = 120   # seconds
 
-[access_control]
-enabled = true
-default_action = "deny"
+# Only listed Connectors may register, and only for their own routes
+[[broker.authorized_connector]]
+public_key = "<connector_x25519_public_key>"
+mldsa_public_key = "<connector_mldsa_public_key>"
+allowed_routes = ["10.1.0.0/16", "192.168.1.0/24"]
 
-[security]
-crl_path = "/etc/dybervpn/revoked-keys.json"
-
-[audit]
-enabled = true
-path = "/var/log/dybervpn/broker-audit.jsonl"
+# Only listed Clients may connect (or set allow_any_client = true)
+[[broker.authorized_client]]
+public_key = "<client_x25519_public_key>"
+mldsa_public_key = "<client_mldsa_public_key>"
 ```
 
 Start the Broker:
@@ -208,13 +213,15 @@ Create `connector.toml`:
 ```toml
 [interface]
 name = "dvpn-conn0"
-mode = "hybrid"
+mode = "pqonly"
 private_key = "<connector_x25519_private_key>"
+mldsa_private_key = "<connector_mldsa_private_key>"
 
 [connector]
 broker_endpoint = "broker.example.com:51820"
 broker_control = "broker.example.com:51821"
 broker_public_key = "<broker_x25519_public_key>"
+broker_mldsa_public_key = "<broker_mldsa_public_key>"
 advertised_routes = ["10.1.0.0/16", "192.168.1.0/24"]
 service_name = "corp-network"
 heartbeat_interval = 30
@@ -236,15 +243,17 @@ Clients connect to the Broker using standard WireGuard configuration with the Br
 
 | Mode | Key Exchange | Authentication | Use Case |
 |------|--------------|----------------|----------|
-| `hybrid` (default) | ML-KEM-768 + X25519 | Ed25519 | Production — defense-in-depth |
-| `pqonly` | ML-KEM-768 + X25519 | ML-DSA-65 | Maximum quantum resistance |
-| `classic` | X25519 | Ed25519 | WireGuard compatibility |
+| `pqonly` (default) | ML-KEM-768 + X25519 | ML-DSA-65 | Production: post-quantum key exchange and authentication |
+| `hybrid` | ML-KEM-768 + X25519 | X25519 static keys (Noise IK) | Peers without ML-DSA keys. Protects recorded traffic, but a quantum attacker could impersonate a peer. |
+| `classic` | X25519 | X25519 static keys (Noise IK) | WireGuard compatibility; not quantum-resistant |
+
+Since v0.4 the default mode is `pqonly`. A config without `mode` needs ML-DSA keys, or set `mode = "hybrid"` to keep the 0.3 behaviour. ML-KEM-768 key pairs are generated fresh for every handshake, so there are no static ML-KEM keys to configure.
 
 ## CLI Reference
 
 ```bash
 # Core VPN
-dybervpn genkey -m <mode>       # Generate key pairs (hybrid, pqonly, classic)
+dybervpn genkey -m <mode>       # Generate key pairs (pqonly, hybrid, classic)
 dybervpn up -c <config> -f     # Start VPN tunnel (foreground)
 dybervpn up -c <config>        # Start VPN tunnel (daemon)
 dybervpn down <interface>      # Stop VPN tunnel
@@ -270,6 +279,13 @@ dybervpn revoke-key -c <config> -p <peer> -r <reason>
 dybervpn suspend-key -c <config> -p <peer> -e 24h
 dybervpn reinstate-key -c <config> -p <peer>
 dybervpn list-revoked -c <config> [--json]
+
+# Network Protection (client tunnels; see docs/network-protection.md)
+dybervpn up -c <config> --kill-switch --dns-leak-protection [--allow-lan]
+dybervpn lockdown enable|disable|status   # Block all traffic outside DyberVPN, across reboots
+
+# Audit Log
+dybervpn audit verify <log> [--rotated] [--json]   # Check the audit log's hash chain
 
 # ML-DSA Signatures
 dybervpn sign-keygen -m pqonly     # Generate ML-DSA key pair
