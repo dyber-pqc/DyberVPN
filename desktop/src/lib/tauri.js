@@ -25,6 +25,16 @@ function getTauriInvoke() {
   try { return window.__TAURI_INTERNALS__?.invoke || null; } catch (_) { return null; }
 }
 
+/**
+ * True when running inside the Tauri desktop shell (real backend).
+ * False in a plain browser, where the UI runs in demo mode with simulated data.
+ * Callers must only fall back to simulated data when this is false — a real
+ * backend error must surface as an error, never as fake success.
+ */
+export function isTauri() {
+  return getTauriInvoke() !== null;
+}
+
 export async function invoke(cmd, args = {}) {
   const ti = getTauriInvoke();
   if (ti) {
@@ -43,22 +53,16 @@ export async function invoke(cmd, args = {}) {
       let s = ""; for (let i = 0; i < len; i++) s += chars[Math.floor(Math.random() * 64)];
       return s + "=";
     };
+    // Mirrors the real `dybervpn genkey -m <mode>` TOML output.
     const mode = args.mode || "hybrid";
-    let out = "";
-    if (mode === "hybrid" || mode === "classic") {
-      out += `[classical]\n`;
-      out += `private_key = ${b64(43)}\n`;
-      out += `public_key  = ${b64(43)}\n`;
-    }
+    let out = `# DyberVPN Key Pair\n# Mode: ${mode}\n# Generated: ${new Date().toISOString()}\n\n[interface]\n`;
+    out += `private_key = "${b64(43)}"\n# public_key = "${b64(43)}"\n\n`;
+    out += `# Signing Keys\nsigning_private_key = "${b64(43)}"\n# signing_public_key = "${b64(43)}"\n`;
     if (mode === "hybrid" || mode === "pqonly") {
-      out += `\n[ml-kem-768]\n`;
-      out += `pq_private_key = ${b64(86)}\n`;
-      out += `pq_public_key  = ${b64(86)}\n`;
+      out += `\n# Post-Quantum Keys (ML-KEM-768)\npq_private_key = "${b64(86)}"\n# pq_public_key = "${b64(86)}"\n`;
     }
-    if (mode === "pqonly" || mode === "hybrid") {
-      out += `\n[ml-dsa-65]\n`;
-      out += `signing_private_key = ${b64(120)}\n`;
-      out += `signing_public_key  = ${b64(86)}\n`;
+    if (mode === "pqonly") {
+      out += `\n# Post-Quantum Signing Keys (ML-DSA-65)\nmldsa_private_key = "${b64(120)}"\n# mldsa_public_key = "${b64(86)}"\n`;
     }
     return out;
   }
@@ -93,7 +97,12 @@ export async function invoke(cmd, args = {}) {
   if (cmd === "enroll_device") {
     await new Promise(r => setTimeout(r, 2000));
     const ip = `10.200.200.${Math.floor(Math.random() * 200 + 10)}`;
-    return `Enrolled successfully!\n\n  Name:        ${args.name}\n  Assigned IP: ${ip}\n  Config:      ${args.outputDir}/${args.name}.toml\n  Mode:        ${args.mode}`;
+    return {
+      name: args.name,
+      assigned_ip: ip,
+      config_path: `~/.config/org.dyber.vpn/enrolled/${args.name}.toml`,
+      mode: args.mode,
+    };
   }
   if (cmd === "revoke_peer") {
     await new Promise(r => setTimeout(r, 500));

@@ -30,6 +30,10 @@ pub mod error;
 pub mod peer;
 pub mod registry;
 pub mod session;
+pub(crate) mod state;
+
+#[cfg(test)]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {
@@ -37,6 +41,7 @@ mod tests {
     use crate::peer::{BrokerPeer, PeerRole};
     use crate::registry::ServiceRegistry;
     use crate::session;
+    use crate::state::BrokerState;
 
     use boringtun::noise::Tunn;
     use dashmap::DashMap;
@@ -65,8 +70,19 @@ mod tests {
             listen_control: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             private_key,
             mode: OperatingMode::Classic,
+            allow_any_client: true,
+            allow_all_traffic: true,
             ..BrokerConfig::default()
         }
+    }
+
+    /// Helper: shared broker state for control-plane tests
+    fn make_state(config: BrokerConfig, revocation: Option<RevocationEngine>) -> Arc<BrokerState> {
+        let state = BrokerState::new(config).expect("valid config");
+        if let Some(rev) = revocation {
+            *state.revocation_write() = rev;
+        }
+        Arc::new(state)
     }
 
     // ─── Test 1: Connector registration and heartbeat ────────────────────────
@@ -75,11 +91,6 @@ mod tests {
     async fn test_connector_register_and_heartbeat() {
         let (broker_secret, _broker_public) = gen_keypair();
         let config = test_broker_config(broker_secret.to_bytes());
-
-        let peers: Arc<DashMap<[u8; 32], BrokerPeer>> = Arc::new(DashMap::new());
-        let registry = Arc::new(ServiceRegistry::new());
-        let audit = AuditLogger::disabled();
-        let revocation = Arc::new(RevocationEngine::disabled());
 
         // Bind the control plane listener to get the actual port
         let listener = tokio::net::TcpListener::bind(config.listen_control)
@@ -92,36 +103,25 @@ mod tests {
         let (_conn_secret, conn_public) = gen_keypair();
         let conn_pk = conn_public.to_bytes();
 
-        let config = Arc::new(BrokerConfig {
-            listen_control: control_addr,
-            authorized_connectors: vec![AuthorizedConnector {
-                public_key: conn_pk,
-                mldsa_public_key: None,
-                allowed_routes: vec![(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0)), 16)],
-            }],
-            ..config
-        });
+        let state = make_state(
+            BrokerConfig {
+                listen_control: control_addr,
+                authorized_connectors: vec![AuthorizedConnector {
+                    public_key: conn_pk,
+                    mldsa_public_key: None,
+                    allowed_routes: vec![(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0)), 16)],
+                }],
+                ..config
+            },
+            None,
+        );
 
         // Spawn the control plane handler in the background
-        let ctrl_config = Arc::clone(&config);
-        let ctrl_peers = Arc::clone(&peers);
-        let ctrl_registry = Arc::clone(&registry);
-        let ctrl_audit = audit.clone();
-        let ctrl_revocation = Arc::clone(&revocation);
-
+        let ctrl_state = Arc::clone(&state);
         tokio::spawn(async move {
             // Accept one connection and handle it
             let (stream, addr) = listener.accept().await.unwrap();
-            let _ = crate::control::handle_connector_for_test(
-                stream,
-                addr,
-                ctrl_config,
-                ctrl_peers,
-                ctrl_registry,
-                ctrl_audit,
-                ctrl_revocation,
-            )
-            .await;
+            let _ = crate::control::handle_connector_for_test(stream, addr, ctrl_state).await;
         });
 
         // Connect as a Connector
@@ -157,11 +157,13 @@ mod tests {
         }
 
         // Verify peer was registered
-        assert_eq!(peers.len(), 1);
-        assert!(peers.contains_key(&conn_pk));
-        assert_eq!(registry.route_count(), 1);
+        assert_eq!(state.peers.len(), 1);
+        assert!(state.peers.contains_key(&conn_pk));
+        assert_eq!(state.registry.route_count(), 1);
         assert_eq!(
-            registry.lookup(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5))),
+            state
+                .registry
+                .lookup(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5))),
             Some(conn_pk),
         );
 
@@ -200,8 +202,16 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         // Verify cleanup
-        assert_eq!(peers.len(), 0, "Peer should be cleaned up after disconnect");
-        assert_eq!(registry.route_count(), 0, "Routes should be cleaned up");
+        assert_eq!(
+            state.peers.len(),
+            0,
+            "Peer should be cleaned up after disconnect"
+        );
+        assert_eq!(
+            state.registry.route_count(),
+            0,
+            "Routes should be cleaned up"
+        );
     }
 
     // ─── Test 2: Revoked peer rejected ───────────────────────────────────────
@@ -212,10 +222,6 @@ mod tests {
 
         let (broker_secret, _) = gen_keypair();
         let config = test_broker_config(broker_secret.to_bytes());
-
-        let peers: Arc<DashMap<[u8; 32], BrokerPeer>> = Arc::new(DashMap::new());
-        let registry = Arc::new(ServiceRegistry::new());
-        let audit = AuditLogger::disabled();
 
         // Create revocation engine and revoke a key
         let (_conn_secret, conn_public) = gen_keypair();
@@ -237,35 +243,23 @@ mod tests {
                 Some("test"),
             )
             .unwrap();
-        let revocation = Arc::new(rev_engine);
 
         // Bind TCP listener
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control_addr = listener.local_addr().unwrap();
 
-        let config = Arc::new(BrokerConfig {
-            listen_control: control_addr,
-            ..config
-        });
+        let state = make_state(
+            BrokerConfig {
+                listen_control: control_addr,
+                ..config
+            },
+            Some(rev_engine),
+        );
 
-        let ctrl_config = Arc::clone(&config);
-        let ctrl_peers = Arc::clone(&peers);
-        let ctrl_registry = Arc::clone(&registry);
-        let ctrl_audit = audit.clone();
-        let ctrl_revocation = Arc::clone(&revocation);
-
+        let ctrl_state = Arc::clone(&state);
         tokio::spawn(async move {
             let (stream, addr) = listener.accept().await.unwrap();
-            let _ = crate::control::handle_connector_for_test(
-                stream,
-                addr,
-                ctrl_config,
-                ctrl_peers,
-                ctrl_registry,
-                ctrl_audit,
-                ctrl_revocation,
-            )
-            .await;
+            let _ = crate::control::handle_connector_for_test(stream, addr, ctrl_state).await;
         });
 
         // Connect and try to register with the revoked key
@@ -301,8 +295,12 @@ mod tests {
         }
 
         // Verify no peer was registered
-        assert_eq!(peers.len(), 0, "Revoked peer should not be registered");
-        assert_eq!(registry.route_count(), 0);
+        assert_eq!(
+            state.peers.len(),
+            0,
+            "Revoked peer should not be registered"
+        );
+        assert_eq!(state.registry.route_count(), 0);
     }
 
     // ─── C3/C4 regression: connector authorization ───────────────────────────
@@ -319,40 +317,21 @@ mod tests {
     async fn register_once(
         config: BrokerConfig,
         register: &ControlMessage,
-    ) -> (
-        ControlMessage,
-        Arc<DashMap<[u8; 32], BrokerPeer>>,
-        Arc<ServiceRegistry>,
-    ) {
-        let peers: Arc<DashMap<[u8; 32], BrokerPeer>> = Arc::new(DashMap::new());
-        let registry = Arc::new(ServiceRegistry::new());
-        let audit = AuditLogger::disabled();
-        let revocation = Arc::new(RevocationEngine::disabled());
-
+    ) -> (ControlMessage, Arc<BrokerState>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control_addr = listener.local_addr().unwrap();
-        let config = Arc::new(BrokerConfig {
-            listen_control: control_addr,
-            ..config
-        });
+        let state = make_state(
+            BrokerConfig {
+                listen_control: control_addr,
+                ..config
+            },
+            None,
+        );
 
-        let ctrl_config = Arc::clone(&config);
-        let ctrl_peers = Arc::clone(&peers);
-        let ctrl_registry = Arc::clone(&registry);
-        let ctrl_audit = audit.clone();
-        let ctrl_revocation = Arc::clone(&revocation);
+        let ctrl_state = Arc::clone(&state);
         tokio::spawn(async move {
             let (stream, addr) = listener.accept().await.unwrap();
-            let _ = crate::control::handle_connector_for_test(
-                stream,
-                addr,
-                ctrl_config,
-                ctrl_peers,
-                ctrl_registry,
-                ctrl_audit,
-                ctrl_revocation,
-            )
-            .await;
+            let _ = crate::control::handle_connector_for_test(stream, addr, ctrl_state).await;
         });
 
         let stream = TcpStream::connect(control_addr).await.unwrap();
@@ -364,7 +343,9 @@ mod tests {
         writer.flush().await.unwrap();
         let line = lines.next_line().await.unwrap().unwrap();
         let ack: ControlMessage = serde_json::from_str(&line).unwrap();
-        (ack, peers, registry)
+        // Give the handler a moment to finish committing/cleaning up.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        (ack, state)
     }
 
     /// C3: a connector not on the allowlist must be rejected (fail-closed).
@@ -383,7 +364,7 @@ mod tests {
             timestamp: now_secs(),
         };
 
-        let (ack, peers, registry) = register_once(config, &register).await;
+        let (ack, state) = register_once(config, &register).await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "unauthorized connector must be rejected");
@@ -391,8 +372,8 @@ mod tests {
             }
             other => panic!("expected RegisterAck, got {:?}", other),
         }
-        assert_eq!(peers.len(), 0);
-        assert_eq!(registry.route_count(), 0);
+        assert_eq!(state.peers.len(), 0);
+        assert_eq!(state.registry.route_count(), 0);
     }
 
     /// C3: the ML-DSA registration signature must actually be verified — a
@@ -410,6 +391,9 @@ mod tests {
 
         let mut config = test_broker_config(broker_secret.to_bytes());
         config.mode = OperatingMode::PqOnly;
+        // pq-only mode requires the broker's own ML-DSA key.
+        let broker_mldsa = boringtun::noise::MlDsaKeyPair::generate().unwrap();
+        config.mldsa_private_key = Some(broker_mldsa.secret_key.as_bytes().to_vec());
         config.authorized_connectors = vec![AuthorizedConnector {
             public_key: conn_pk,
             mldsa_public_key: Some(mldsa_pk.as_bytes().to_vec()),
@@ -428,19 +412,13 @@ mod tests {
             service_name: "svc".to_string(),
             timestamp: ts,
         };
-        let (ack, peers, _r) = register_once(config.clone(), &register_ok).await;
+        let (ack, state) = register_once(config.clone(), &register_ok).await;
         assert!(
-            matches!(
-                ack,
-                ControlMessage::RegisterAck {
-                    success: true,
-                    ..
-                }
-            ),
+            matches!(ack, ControlMessage::RegisterAck { success: true, .. }),
             "valid ML-DSA signature must be accepted, got {:?}",
             ack
         );
-        assert_eq!(peers.len(), 1);
+        assert_eq!(state.peers.len(), 1);
 
         // Tampered signature → rejected.
         let mut bad_sig = good_sig.clone();
@@ -453,7 +431,7 @@ mod tests {
             service_name: "svc".to_string(),
             timestamp: ts,
         };
-        let (ack2, peers2, _r2) = register_once(config, &register_bad).await;
+        let (ack2, state2) = register_once(config, &register_bad).await;
         match ack2 {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "tampered signature must be rejected");
@@ -461,7 +439,7 @@ mod tests {
             }
             other => panic!("expected RegisterAck, got {:?}", other),
         }
-        assert_eq!(peers2.len(), 0);
+        assert_eq!(state2.peers.len(), 0);
     }
 
     /// C4: an authorized connector may not advertise routes broader than its
@@ -489,7 +467,7 @@ mod tests {
             timestamp: now_secs(),
         };
 
-        let (ack, peers, registry) = register_once(config, &register).await;
+        let (ack, state) = register_once(config, &register).await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "route hijack must be rejected");
@@ -497,8 +475,8 @@ mod tests {
             }
             other => panic!("expected RegisterAck, got {:?}", other),
         }
-        assert_eq!(peers.len(), 0);
-        assert_eq!(registry.route_count(), 0);
+        assert_eq!(state.peers.len(), 0);
+        assert_eq!(state.registry.route_count(), 0);
     }
 
     // ─── Test 3: Session stitching with WireGuard tunnels ────────────────────

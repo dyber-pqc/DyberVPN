@@ -17,6 +17,13 @@ on:
       - 'desktop/**'
       - '.github/workflows/desktop-ci.yml'
 
+permissions:
+  contents: read # checkout only; jobs that need more ask for it
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -29,20 +36,22 @@ jobs:
       run:
         working-directory: desktop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: desktop/package-lock.json
 
       - name: Install dependencies
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Build frontend
-        run: npx vite build
+        run: npx --no vite build
 
   # Tauri build matrix
   tauri-build:
@@ -59,16 +68,22 @@ jobs:
           - platform: macos
             runner: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri -> target
 
@@ -85,11 +100,11 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: desktop
-        run: npm ci || npm install
+        run: npm ci
 
       - name: Build frontend
         working-directory: desktop
-        run: npx vite build
+        run: npx --no vite build
 
       # The CLI is bundled as a Tauri externalBin sidecar. For a `cargo check`
       # a placeholder file at the expected per-target path is enough to satisfy
@@ -104,24 +119,28 @@ jobs:
 
       - name: Check Tauri build
         working-directory: desktop/src-tauri
-        run: cargo check
+        run: cargo check --locked
 
       - name: Upload build
         if: matrix.platform == 'linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-build-${{ matrix.platform }}
           path: desktop/src-tauri/target/
+          if-no-files-found: error
 
   # Rust backend checks
   tauri-clippy:
     name: Tauri Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Install Linux dependencies
@@ -134,7 +153,7 @@ jobs:
             libgtk-3-dev \
             libayatana-appindicator3-dev
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: desktop/src-tauri -> target
 
@@ -156,7 +175,7 @@ jobs:
 
       - name: Run Clippy
         working-directory: desktop/src-tauri
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked -- -D warnings
 
   desktop-ci-success:
     name: Desktop CI Success
@@ -165,11 +184,14 @@ jobs:
     if: always()
     steps:
       - name: Check all jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          if [[ "${{ needs.frontend.result }}" != "success" ]] || \
-             [[ "${{ needs.tauri-build.result }}" != "success" ]] || \
-             [[ "${{ needs.tauri-clippy.result }}" != "success" ]]; then
-            echo "One or more desktop CI jobs failed"
-            exit 1
-          fi
+          echo "Job results: ${RESULTS}"
+          for r in ${RESULTS}; do
+            if [ "$r" != "success" ]; then
+              echo "::error::One or more desktop CI jobs did not succeed"
+              exit 1
+            fi
+          done
           echo "All desktop CI checks passed!"

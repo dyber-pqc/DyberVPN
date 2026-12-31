@@ -76,7 +76,9 @@ impl Default for TunnelConfig {
 }
 
 /// Configuration for a peer
-#[derive(Debug, Clone)]
+///
+/// `PartialEq` lets a config reload tell which peers changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerConfig {
     /// Human-readable peer name (from config comments or enrollment)
     pub name: Option<String>,
@@ -273,14 +275,41 @@ impl TunnelConfig {
         }
 
         // Check ML-DSA key if pq-only mode
-        if self.mode.uses_pq_auth() && self.mldsa_private_key.is_none() {
-            return Err("ML-DSA private key required for pq-only mode".into());
+        if self.mode.uses_pq_auth() {
+            match self.mldsa_private_key {
+                None => return Err("ML-DSA private key required for pq-only mode".into()),
+                Some(ref key)
+                    if key.len() != dybervpn_protocol::types::mldsa65::SECRET_KEY_SIZE =>
+                {
+                    return Err(format!(
+                        "ML-DSA private key has wrong size: {} (expected {})",
+                        key.len(),
+                        dybervpn_protocol::types::mldsa65::SECRET_KEY_SIZE
+                    ));
+                }
+                Some(_) => {}
+            }
         }
 
-        // Check each peer
+        self.validate_peers()
+    }
+
+    /// Validate the peer list against the interface settings.
+    ///
+    /// Used at startup and for every config reload, so a reload cannot
+    /// install a peer set the daemon would refuse at startup.
+    pub fn validate_peers(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
         for (i, peer) in self.peers.iter().enumerate() {
             if peer.public_key.iter().all(|&b| b == 0) {
                 return Err(format!("Peer {} has all-zero public key", i));
+            }
+
+            if !seen.insert(peer.public_key) {
+                return Err(format!(
+                    "Peer {} duplicates the public key of an earlier peer",
+                    i
+                ));
             }
 
             if self.mode.uses_pq_kex() && peer.pq_public_key.is_none() {
@@ -290,11 +319,36 @@ impl TunnelConfig {
                 ));
             }
 
-            if self.mode.uses_pq_auth() && peer.mldsa_public_key.is_none() {
-                return Err(format!(
-                    "Peer {} requires ML-DSA public key for pq-only mode",
-                    i
-                ));
+            if self.mode.uses_pq_auth() {
+                match peer.mldsa_public_key {
+                    None => {
+                        return Err(format!(
+                            "Peer {} requires ML-DSA public key for pq-only mode",
+                            i
+                        ));
+                    }
+                    Some(ref key)
+                        if key.len() != dybervpn_protocol::types::mldsa65::PUBLIC_KEY_SIZE =>
+                    {
+                        return Err(format!(
+                            "Peer {} ML-DSA public key has wrong size: {} (expected {})",
+                            i,
+                            key.len(),
+                            dybervpn_protocol::types::mldsa65::PUBLIC_KEY_SIZE
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            for (ip, prefix) in &peer.allowed_ips {
+                let max = if ip.is_ipv4() { 32 } else { 128 };
+                if *prefix > max {
+                    return Err(format!(
+                        "Peer {} has invalid allowed IP {}/{} (prefix longer than {})",
+                        i, ip, prefix, max
+                    ));
+                }
             }
         }
 

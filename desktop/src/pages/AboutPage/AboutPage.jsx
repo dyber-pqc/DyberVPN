@@ -1,3 +1,4 @@
+import { APP_VERSION } from "../../lib/version";
 import styles from "./AboutPage.module.css";
 
 export function AboutPage() {
@@ -14,7 +15,7 @@ export function AboutPage() {
       </div>
       <div className={styles.grid}>
         {[
-          ["Version", "0.1.1"],
+          ["Version", APP_VERSION],
           ["License", "Apache 2.0 + BSD-3"],
           ["Key Exchange", "ML-KEM-768 (FIPS 203)"],
           ["Authentication", "ML-DSA-65 (FIPS 204)"],

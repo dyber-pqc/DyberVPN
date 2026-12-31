@@ -145,6 +145,8 @@ impl Tunn {
         }
 
         self.packet_queue.clear();
+        // Forget ML-KEM ephemeral secrets of initiations that can no longer complete
+        self.pq_pending.clear();
 
         self.timers.clear();
     }

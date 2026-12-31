@@ -1,5 +1,7 @@
 import { useState } from "react";
-import { invoke } from "../../lib/tauri";
+import { invoke, isTauri } from "../../lib/tauri";
+import { tunnelFromConfig } from "../../lib/tunnels";
+import { APP_VERSION } from "../../lib/version";
 import { Icon } from "../../components/Icon";
 import { Toggle } from "../../components/Toggle/Toggle";
 import { SettingRow } from "../../components/SettingRow/SettingRow";
@@ -19,7 +21,7 @@ const TABS = [
   { id: "app", label: "Application", icon: "gear" },
 ];
 
-export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, addToast, tunnels, setTunnels }) {
+export function SettingsPage({ settings, updateSetting, updateSettings, auditLog, setAuditLog, addToast, tunnels, setTunnels }) {
   const [settingsTab, setSettingsTab] = useState("security");
   const [copied, setCopied] = useState(false);
 
@@ -39,31 +41,34 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
   const ts = () => new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
   // Fleet handlers
-  const handleEnroll = async ({ server, token, name, mode }) => {
-    const outputDir = ".";
-    const result = await invoke("enroll_device", { server, token, name, mode, outputDir });
-    const ipMatch = result.match(/Assigned IP:\s*(\S+)/);
-    const configMatch = result.match(/Config:\s*(.+)/);
-    const assignedIp = ipMatch ? ipMatch[1] : "unknown";
-    const configPath = configMatch ? configMatch[1].trim() : "";
+  const handleEnroll = async ({ server, token, name, mode, insecure }) => {
+    // The backend writes the enrolled config into the app's private config
+    // directory; the frontend does not choose where key material is written.
+    const result = await invoke("enroll_device", { server, token, name, mode, insecure });
+    const assignedIp = result?.assigned_ip || "unknown";
+    const configPath = result?.config_path || "";
 
-    updateSetting("fleetEnrolled", true);
-    updateSetting("fleetServerUrl", server);
-    updateSetting("fleetDeviceName", name);
-    updateSetting("fleetAssignedIp", assignedIp);
-    updateSetting("fleetMode", mode);
-    updateSetting("fleetConfigPath", configPath);
-    updateSetting("fleetEnrolledAt", new Date().toISOString());
+    // One atomic update: separate calls would each start from a stale copy of
+    // the settings and only the last key would survive.
+    await updateSettings({
+      fleetEnrolled: true,
+      fleetServerUrl: server,
+      fleetDeviceName: name,
+      fleetAssignedIp: assignedIp,
+      fleetMode: mode,
+      fleetConfigPath: configPath,
+      fleetEnrolledAt: new Date().toISOString(),
+    });
 
     if (configPath && setTunnels) {
-      setTunnels(prev => [...prev, {
+      // Read the endpoint and mode from the config the server issued.
+      let config = null;
+      try { config = await invoke("import_config", { path: configPath }); } catch (_) {}
+      setTunnels(prev => [...prev, tunnelFromConfig(config, configPath, {
         id: `fleet-${Date.now()}`,
         name: `Fleet: ${name}`,
-        endpoint: server.replace(/^https?:\/\//, "").replace(/:\d+$/, "") + ":51820",
-        mode,
-        status: "disconnected",
-        configPath,
-      }]);
+        mode: config?.mode || mode,
+      })]);
     }
 
     addToast?.("success", `Enrolled as "${name}" with IP ${assignedIp}`);
@@ -72,13 +77,18 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
   };
 
   const handleUnenroll = () => {
-    updateSetting("fleetEnrolled", false);
-    updateSetting("fleetServerUrl", "");
-    updateSetting("fleetDeviceName", "");
-    updateSetting("fleetAssignedIp", "");
-    updateSetting("fleetMode", "");
-    updateSetting("fleetConfigPath", "");
-    updateSetting("fleetEnrolledAt", "");
+    updateSettings({
+      fleetEnrolled: false,
+      fleetServerUrl: "",
+      fleetDeviceName: "",
+      fleetAssignedIp: "",
+      fleetMode: "",
+      fleetConfigPath: "",
+      fleetEnrolledAt: "",
+    });
+    setPolicyConfig(null);
+    setFleetAuditLog(null);
+    setMetricsData(null);
     setRevokedKeys([]);
     setServerHealth(null);
     setShowUnenrollConfirm(false);
@@ -139,14 +149,7 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
       if (!path) return;
       const config = await invoke("import_config", { path });
       if (setTunnels) {
-        setTunnels(prev => [...prev, {
-          id: `policy-${Date.now()}`,
-          name: config?.name || path.split(/[\\/]/).pop().replace(".toml", ""),
-          endpoint: config?.endpoint || "--",
-          mode: config?.mode || "hybrid",
-          status: "disconnected",
-          configPath: path,
-        }]);
+        setTunnels(prev => [...prev, tunnelFromConfig(config, path, { id: `policy-${Date.now()}` })]);
       }
       addToast?.("success", `Policy imported: ${path.split(/[\\/]/).pop()}`);
     } catch (e) {
@@ -175,9 +178,9 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
   const handlePostureCheck = async () => {
     setLoadingPosture(true);
     try {
-      const result = await invoke("run_posture_check");
-      setPostureResult(JSON.parse(result));
-      addToast?.(JSON.parse(result).compliant ? "success" : "warn", `Posture score: ${JSON.parse(result).score}/100`);
+      const posture = JSON.parse(await invoke("run_posture_check"));
+      setPostureResult(posture);
+      addToast?.(posture.compliant ? "success" : "warn", `Posture score: ${posture.score}/100`);
     } catch (e) {
       addToast?.("error", `Posture check failed: ${e}`);
     }
@@ -200,9 +203,10 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
     } else {
       content = auditLog.map(e => `<${e.severity === "warn" ? "4" : e.severity === "error" ? "3" : "6"}>1 ${e.time} dybervpn-client - - - ${e.event}: ${e.detail}`).join("\n");
     }
-    navigator.clipboard.writeText(content);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    navigator.clipboard.writeText(content).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }).catch(() => addToast?.("error", "Could not copy to clipboard"));
   };
 
   return (
@@ -227,19 +231,19 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <h3 className={styles.sectionTitle}>Security</h3>
             <p className={styles.sectionDesc}>Network protection and leak prevention settings</p>
             <div className={styles.card}>
-              <SettingRow icon="lock" label="Kill Switch" desc="Block all network traffic if the VPN tunnel drops unexpectedly. Prevents data leaks during connection interruptions.">
+              <SettingRow icon="lock" label="Kill Switch" notEnforced desc="Block all network traffic if the VPN tunnel drops unexpectedly. Prevents data leaks during connection interruptions.">
                 <Toggle value={settings.killSwitch} onChange={v => updateSetting("killSwitch", v)} />
               </SettingRow>
-              <SettingRow icon="globe" label="DNS Leak Protection" desc="Route all DNS queries through the encrypted tunnel. Prevents your ISP from seeing which domains you visit.">
+              <SettingRow icon="globe" label="DNS Leak Protection" notEnforced desc="Route all DNS queries through the encrypted tunnel. Prevents your ISP from seeing which domains you visit.">
                 <Toggle value={settings.dnsLeakProtection} onChange={v => updateSetting("dnsLeakProtection", v)} />
               </SettingRow>
-              <SettingRow icon="refresh" label="Always-On VPN" desc="Automatically reconnect if the tunnel is interrupted. Ensures continuous protection without manual intervention.">
+              <SettingRow icon="refresh" label="Always-On VPN" notEnforced desc="Automatically reconnect if the tunnel is interrupted. Ensures continuous protection without manual intervention.">
                 <Toggle value={settings.alwaysOn} onChange={v => updateSetting("alwaysOn", v)} />
               </SettingRow>
-              <SettingRow icon="zap" label="Auto-Connect on Launch" desc="Establish the last active tunnel immediately when DyberVPN starts.">
+              <SettingRow icon="zap" label="Auto-Connect on Launch" desc="Connect the first tunnel in the list when DyberVPN starts.">
                 <Toggle value={settings.autoConnect} onChange={v => updateSetting("autoConnect", v)} />
               </SettingRow>
-              <SettingRow icon="shield" label="Lockdown Mode" desc="Prevent non-admin users from modifying settings or disconnecting tunnels. For managed enterprise deployments." last>
+              <SettingRow icon="shield" label="Lockdown Mode" notEnforced desc="Prevent non-admin users from modifying settings or disconnecting tunnels. For managed enterprise deployments." last>
                 <Toggle value={settings.lockdownMode} onChange={v => updateSetting("lockdownMode", v)} />
               </SettingRow>
             </div>
@@ -247,9 +251,9 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
               <div className={styles.lockdownWarn}>
                 <span className={styles.lockdownWarnIcon}><Icon name="shield" size={18} color="#f59e0b" /></span>
                 <div>
-                  <div className={styles.lockdownWarnTitle}>Lockdown Mode Active</div>
+                  <div className={styles.lockdownWarnTitle}>Lockdown Mode Selected (not yet enforced)</div>
                   <div className={styles.lockdownWarnText}>
-                    Settings and tunnel controls are locked. Users cannot modify security policies, disconnect active tunnels, or change cryptographic configurations. This mode is designed for fleet-managed deployments where an administrator controls the VPN policy.
+                    This version of the desktop client does not lock settings or tunnel controls yet. Lockdown is intended for fleet-managed deployments where an administrator controls the VPN policy; until it is enforced, rely on OS-level controls.
                   </div>
                 </div>
               </div>
@@ -263,18 +267,18 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <h3 className={styles.sectionTitle}>Network</h3>
             <p className={styles.sectionDesc}>Tunnel networking and split tunneling configuration</p>
             <div className={styles.card}>
-              <SettingRow icon="ruler" label="MTU" desc="Maximum Transmission Unit size. Lower values improve compatibility; higher values improve throughput.">
+              <SettingRow icon="ruler" label="MTU" notEnforced desc="Maximum Transmission Unit size. Lower values improve compatibility; higher values improve throughput.">
                 <NumInput value={settings.mtu} onChange={v => updateSetting("mtu", v)} min={1280} max={1500} />
               </SettingRow>
-              <SettingRow icon="plug" label="Listen Port" desc="UDP port for WireGuard protocol traffic.">
+              <SettingRow icon="plug" label="Listen Port" notEnforced desc="UDP port for WireGuard protocol traffic.">
                 <NumInput value={settings.listenPort} onChange={v => updateSetting("listenPort", v)} min={1024} max={65535} />
               </SettingRow>
-              <SettingRow icon="heart" label="Persistent Keepalive" desc="Interval in seconds to send keepalive packets. Keeps NAT mappings alive." last>
+              <SettingRow icon="heart" label="Persistent Keepalive" notEnforced desc="Interval in seconds to send keepalive packets. Keeps NAT mappings alive." last>
                 <NumInput value={settings.keepalive} onChange={v => updateSetting("keepalive", v)} min={0} max={300} suffix="sec" />
               </SettingRow>
             </div>
             <div className={styles.card}>
-              <SettingRow icon="shuffle" label="Split Tunneling" desc="Route only specific subnets through the VPN tunnel. All other traffic uses your normal connection.">
+              <SettingRow icon="shuffle" label="Split Tunneling" notEnforced desc="Route only specific subnets through the VPN tunnel. All other traffic uses your normal connection.">
                 <Toggle value={settings.splitTunnel} onChange={v => updateSetting("splitTunnel", v)} />
               </SettingRow>
               {settings.splitTunnel && (
@@ -295,17 +299,17 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <h3 className={styles.sectionTitle}>Cryptography</h3>
             <p className={styles.sectionDesc}>Post-quantum cryptographic backend and algorithm configuration</p>
             <div className={styles.card}>
-              <SettingRow icon="gear" label="Crypto Backend" desc="Hardware accelerated (QUAC 100) or pure software. Auto will detect hardware at startup.">
+              <SettingRow icon="gear" label="Crypto Backend" notEnforced desc="Hardware accelerated (QUAC 100) or pure software. Auto will detect hardware at startup.">
                 <Select value={settings.cryptoBackend} onChange={v => updateSetting("cryptoBackend", v)} options={[
                   { value: "auto", label: "Auto Detect" }, { value: "software", label: "Software Only" }, { value: "quac100", label: "QUAC 100 HW" },
                 ]} />
               </SettingRow>
-              <SettingRow icon="key" label="Default Mode" desc="Cryptographic mode for new tunnel configurations.">
+              <SettingRow icon="key" label="Default Mode" desc="Default cryptographic mode when enrolling this device with a fleet server.">
                 <Select value={settings.preferredMode} onChange={v => updateSetting("preferredMode", v)} options={[
                   { value: "hybrid", label: "Hybrid (recommended)" }, { value: "pqonly", label: "PQ-Only (CNSA 2.0)" }, { value: "classic", label: "Classic (WireGuard)" },
                 ]} />
               </SettingRow>
-              <SettingRow icon="refresh" label="Key Rotation Interval" desc="How often session keys are renegotiated. Lower = more secure, slightly more overhead." last>
+              <SettingRow icon="refresh" label="Key Rotation Interval" notEnforced desc="How often session keys are renegotiated. Lower = more secure, slightly more overhead." last>
                 <NumInput value={settings.keyRotationInterval} onChange={v => updateSetting("keyRotationInterval", v)} min={30} max={3600} suffix="sec" />
               </SettingRow>
             </div>
@@ -313,7 +317,7 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <div className={styles.algoGrid}>
               {[
                 { label: "Key Exchange", algo: settings.preferredMode === "classic" ? "X25519 (Curve25519)" : "ML-KEM-768 + X25519", fips: settings.preferredMode !== "classic" ? "FIPS 203" : "\u2014", level: settings.preferredMode !== "classic" ? "NIST Level 3" : "128-bit classical", color: "#a78bfa" },
-                { label: "Authentication", algo: settings.preferredMode === "pqonly" ? "ML-DSA-65" : "Ed25519", fips: settings.preferredMode === "pqonly" ? "FIPS 204" : "\u2014", level: settings.preferredMode === "pqonly" ? "NIST Level 3" : "128-bit classical", color: "#34d399" },
+                { label: "Authentication", algo: settings.preferredMode === "pqonly" ? "ML-DSA-65" : "X25519 static (Noise IK)", fips: settings.preferredMode === "pqonly" ? "FIPS 204" : "\u2014", level: settings.preferredMode === "pqonly" ? "NIST Level 3" : "128-bit classical", color: "#34d399" },
                 { label: "Symmetric Cipher", algo: "ChaCha20-Poly1305", fips: "\u2014", level: "256-bit (quantum-safe)", color: "#38bdf8" },
                 { label: "Key Derivation", algo: "HKDF-SHA256", fips: "FIPS 198-1", level: "256-bit", color: "#f59e0b" },
               ].map(a => (
@@ -336,7 +340,7 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <div className={styles.card}>
               {[
                 { req: "Key Exchange: ML-KEM (FIPS 203)", status: settings.preferredMode !== "classic" ? "pass" : "warn", detail: settings.preferredMode !== "classic" ? "ML-KEM-768 active (Level 3). Upgrade to ML-KEM-1024 for Level 5." : "Classical X25519 only \u2014 not quantum resistant" },
-                { req: "Digital Signature: ML-DSA (FIPS 204)", status: settings.preferredMode === "pqonly" ? "pass" : "warn", detail: settings.preferredMode === "pqonly" ? "ML-DSA-65 active for authentication" : "Ed25519 classical auth \u2014 switch to PQ-Only for ML-DSA" },
+                { req: "Digital Signature: ML-DSA (FIPS 204)", status: settings.preferredMode === "pqonly" ? "pass" : "warn", detail: settings.preferredMode === "pqonly" ? "ML-DSA-65 active for authentication" : "Classical X25519 static-key auth \u2014 switch to PQ-Only for ML-DSA" },
                 { req: "Symmetric Encryption: AES-256 or equivalent", status: "pass", detail: "ChaCha20-Poly1305 (256-bit) \u2014 quantum resistant symmetric cipher" },
                 { req: "Hashing: SHA-384 or SHA-512", status: "info", detail: "HKDF-SHA256 in use. SHA-384/512 upgrade planned for CNSA 2.0 strict." },
                 { req: "No hybrid/transitional cryptography", status: settings.preferredMode === "pqonly" ? "pass" : "info", detail: settings.preferredMode === "pqonly" ? "PQ-Only mode: no classical fallback" : "Hybrid mode uses classical + PQ (CNSA 2.0 considers hybrid transitional)" },
@@ -358,11 +362,11 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
               <div>
                 <div className={styles.fipsTitle}>FIPS 140-3 Validation In Progress</div>
                 <div className={styles.fipsText}>
-                  The DyberVPN cryptographic module is undergoing FIPS 140-3 Level 3 validation. Software backend uses aws-lc-rs which has an active FIPS submission. Target: CMVP certificate by Q4 2026.
+                  The DyberVPN cryptographic module is not yet FIPS 140-3 validated. The software backend uses the RustCrypto ml-kem and ml-dsa crates, which implement the FIPS 203 / FIPS 204 algorithms but are not a validated module.
                 </div>
                 <div className={styles.fipsMeta}>
-                  <div><span className={styles.fipsMetaKey}>Module: </span><span className={styles.fipsMetaVal}>dybervpn-crypto v0.1.1</span></div>
-                  <div><span className={styles.fipsMetaKey}>Backend: </span><span className={styles.fipsMetaVal}>aws-lc-rs (FIPS pending)</span></div>
+                  <div><span className={styles.fipsMetaKey}>Module: </span><span className={styles.fipsMetaVal}>dybervpn-crypto v{APP_VERSION}</span></div>
+                  <div><span className={styles.fipsMetaKey}>Backend: </span><span className={styles.fipsMetaVal}>RustCrypto ml-kem + ml-dsa (not validated)</span></div>
                   <div><span className={styles.fipsMetaKey}>Level: </span><span className={styles.fipsMetaVal}>3 (targeted)</span></div>
                 </div>
               </div>
@@ -678,7 +682,7 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
 
             {/* Fleet modals */}
             {showEnrollModal && (
-              <EnrollModal onConfirm={handleEnroll} onCancel={() => setShowEnrollModal(false)} />
+              <EnrollModal defaultMode={settings.preferredMode} onConfirm={handleEnroll} onCancel={() => setShowEnrollModal(false)} />
             )}
             {showKeyModal && (
               <KeyLifecycleModal action={showKeyModal} onConfirm={handleKeyAction} onCancel={() => setShowKeyModal(null)} />
@@ -686,11 +690,12 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             {showUnenrollConfirm && (
               <ConfirmModal
                 title="Unenroll Device"
-                message="Remove this device from fleet management? The enrollment configuration will be cleared. You can re-enroll at any time."
                 confirmLabel="Unenroll"
                 onConfirm={handleUnenroll}
                 onCancel={() => setShowUnenrollConfirm(false)}
-              />
+              >
+                Remove this device from fleet management? The enrollment settings will be cleared. You can re-enroll at any time.
+              </ConfirmModal>
             )}
           </div>
         )}
@@ -701,27 +706,27 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
             <h3 className={styles.sectionTitle}>Application</h3>
             <p className={styles.sectionDesc}>Desktop client preferences and update settings</p>
             <div className={styles.card}>
-              <SettingRow icon="bell" label="System Tray" desc="Keep DyberVPN running in the system tray when the window is closed.">
+              <SettingRow icon="bell" label="System Tray" notEnforced desc="Keep DyberVPN running in the system tray when the window is closed.">
                 <Toggle value={settings.systemTray} onChange={v => updateSetting("systemTray", v)} />
               </SettingRow>
-              <SettingRow icon="rocket" label="Start Minimized" desc="Launch DyberVPN minimized to the system tray on startup.">
+              <SettingRow icon="rocket" label="Start Minimized" notEnforced desc="Launch DyberVPN minimized to the system tray on startup.">
                 <Toggle value={settings.startMinimized} onChange={v => updateSetting("startMinimized", v)} />
               </SettingRow>
-              <SettingRow icon="download" label="Auto-Update" desc="Automatically download and install new versions of DyberVPN.">
+              <SettingRow icon="download" label="Auto-Update" notEnforced desc="Automatically download and install new versions of DyberVPN.">
                 <Toggle value={settings.autoUpdate} onChange={v => updateSetting("autoUpdate", v)} />
               </SettingRow>
-              <SettingRow icon="shuffle" label="Update Channel" desc="Stable releases are recommended. Beta channel provides early access to new features.">
+              <SettingRow icon="shuffle" label="Update Channel" notEnforced desc="Stable releases are recommended. Beta channel provides early access to new features.">
                 <Select value={settings.updateChannel} onChange={v => updateSetting("updateChannel", v)} width={120} options={[
                   { value: "stable", label: "Stable" }, { value: "beta", label: "Beta" }, { value: "nightly", label: "Nightly" },
                 ]} />
               </SettingRow>
-              <SettingRow icon="clipboard" label="Log Level" desc="Controls verbosity of application logs.">
+              <SettingRow icon="clipboard" label="Log Level" notEnforced desc="Controls verbosity of application logs.">
                 <Select value={settings.logLevel} onChange={v => updateSetting("logLevel", v)} width={120} options={[
                   { value: "error", label: "Error" }, { value: "warn", label: "Warning" }, { value: "info", label: "Info" }, { value: "debug", label: "Debug" }, { value: "trace", label: "Trace" },
                 ]} />
               </SettingRow>
-              <SettingRow icon="folder" label="Config Directory" last>
-                <span className={styles.diagValue} style={{ color: "#6b7280" }}>/etc/dybervpn/</span>
+              <SettingRow icon="folder" label="Fleet Config" desc={settings.fleetConfigPath || "Not enrolled"} last>
+                <span className={styles.diagValue} style={{ color: "#6b7280" }}>{settings.fleetConfigPath ? "Enrolled" : "\u2014"}</span>
               </SettingRow>
             </div>
             <div className={styles.sectionLabel}>DIAGNOSTICS</div>
@@ -729,11 +734,11 @@ export function SettingsPage({ settings, updateSetting, auditLog, setAuditLog, a
               <SettingRow icon="monitor" label="Platform" desc={navigator.platform || "Unknown"}>
                 <span className={styles.diagValue} style={{ color: "#6b7280" }}>{navigator.userAgent.includes("Windows") ? "Windows" : navigator.userAgent.includes("Mac") ? "macOS" : "Linux"}</span>
               </SettingRow>
-              <SettingRow icon="wrench" label="Crypto Backend">
+              <SettingRow icon="wrench" label="Active Crypto Backend">
                 <span className={styles.diagValue} style={{ color: "#34d399" }}>Software (ml-kem + ml-dsa)</span>
               </SettingRow>
               <SettingRow icon="hexagon" label="QUAC 100 Hardware">
-                <span className={styles.diagValue} style={{ color: "#f59e0b" }}>Not Detected</span>
+                <span className={styles.diagValue} style={{ color: "#6b7280" }}>Not supported in this build</span>
               </SettingRow>
               <SettingRow icon="dice" label="Entropy Source" last>
                 <span className={styles.diagValue} style={{ color: "#6b7280" }}>OS (urandom / BCryptGenRandom)</span>

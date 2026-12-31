@@ -1,0 +1,37 @@
+# Docker build context exclusions (used by deploy/Dockerfile, context = repo root)
+# The image only needs Cargo.toml, Cargo.lock, boringtun/ and crates/.
+
+# Build output
+target/
+**/target/
+
+# VCS and local tooling
+.git/
+.github/
+.claude/
+.idea/
+.vscode/
+
+# Desktop app (not part of the image)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/
+
+# Secrets: never send keys, tokens or real configs to the daemon
+*.key
+**/*.key
+*.pem
+**/*.pem
+*.pfx
+**/*.pfx
+*.p12
+**/*.p12
+**/*.enroll-token
+secrets
+**/secrets/
+.env
+**/.env
+deploy/server.toml
+deploy/client.toml
+test-configs/

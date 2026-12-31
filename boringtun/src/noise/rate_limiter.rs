@@ -197,24 +197,36 @@ impl RateLimiter {
         //
         // Returns (mac1_offset, classic_message_type, sender_idx).
         let mac_params: Option<(usize, u32, u32)> = match &packet {
-            Packet::HandshakeInit(HandshakeInit { sender_idx, .. }) => {
-                Some((super::HANDSHAKE_INIT_SZ - 32, super::HANDSHAKE_INIT, *sender_idx))
-            }
-            Packet::HandshakeResponse(HandshakeResponse { sender_idx, .. }) => {
-                Some((super::HANDSHAKE_RESP_SZ - 32, super::HANDSHAKE_RESP, *sender_idx))
-            }
-            Packet::HandshakeInitPq(p) => {
-                Some((super::HANDSHAKE_INIT_SZ - 32, super::HANDSHAKE_INIT, p.sender_idx))
-            }
-            Packet::HandshakeInitPqAuth(p) => {
-                Some((super::HANDSHAKE_INIT_SZ - 32, super::HANDSHAKE_INIT, p.sender_idx))
-            }
-            Packet::HandshakeResponsePq(p) => {
-                Some((super::HANDSHAKE_RESP_SZ - 32, super::HANDSHAKE_RESP, p.sender_idx))
-            }
-            Packet::HandshakeResponsePqAuth(p) => {
-                Some((super::HANDSHAKE_RESP_SZ - 32, super::HANDSHAKE_RESP, p.sender_idx))
-            }
+            Packet::HandshakeInit(HandshakeInit { sender_idx, .. }) => Some((
+                super::HANDSHAKE_INIT_SZ - 32,
+                super::HANDSHAKE_INIT,
+                *sender_idx,
+            )),
+            Packet::HandshakeResponse(HandshakeResponse { sender_idx, .. }) => Some((
+                super::HANDSHAKE_RESP_SZ - 32,
+                super::HANDSHAKE_RESP,
+                *sender_idx,
+            )),
+            Packet::HandshakeInitPq(p) => Some((
+                super::HANDSHAKE_INIT_SZ - 32,
+                super::HANDSHAKE_INIT,
+                p.sender_idx,
+            )),
+            Packet::HandshakeInitPqAuth(p) => Some((
+                super::HANDSHAKE_INIT_SZ - 32,
+                super::HANDSHAKE_INIT,
+                p.sender_idx,
+            )),
+            Packet::HandshakeResponsePq(p) => Some((
+                super::HANDSHAKE_RESP_SZ - 32,
+                super::HANDSHAKE_RESP,
+                p.sender_idx,
+            )),
+            Packet::HandshakeResponsePqAuth(p) => Some((
+                super::HANDSHAKE_RESP_SZ - 32,
+                super::HANDSHAKE_RESP,
+                p.sender_idx,
+            )),
             _ => None,
         };
 

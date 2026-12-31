@@ -14,10 +14,18 @@
     dead_code
 )]
 
+mod enroll;
+mod peers;
+mod pidfile;
+mod secure_fs;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use dybervpn_protocol::{select_backend, Config, OperatingMode};
 use dybervpn_tunnel::{Daemon, PeerConfig, TunnelConfig};
+use peers::parse_cidr;
+use pidfile::{remove_pid_file, write_pid_file};
+use secure_fs::write_secret_file;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -161,11 +169,13 @@ enum Commands {
         #[arg(short, long)]
         config: PathBuf,
 
-        /// Client name (used for output filename)
+        /// Client name (used for output filename; 1-64 characters of
+        /// [A-Za-z0-9._-], not starting with '.')
         #[arg(short, long)]
         name: String,
 
-        /// Server endpoint (IP:port) for client config
+        /// Server endpoint for the client config, as IP:port
+        /// (e.g. 203.0.113.10:51820 or [2001:db8::1]:51820)
         #[arg(short, long)]
         endpoint: String,
 
@@ -208,17 +218,22 @@ enum Commands {
 
     /// Enroll this client with a DyberVPN server's enrollment API
     Enroll {
-        /// Server enrollment URL (e.g., http://server:8443)
+        /// Server enrollment URL (e.g., https://vpn.example.com:8443). The
+        /// server certificate and host name are verified; plaintext http://
+        /// URLs require --insecure.
         #[arg(short, long)]
         server: String,
 
-        /// Enrollment token. Prefer the DYBERVPN_ENROLL_TOKEN environment
-        /// variable — passing secrets on the command line exposes them to
-        /// other local users via the process list (security audit M11).
+        /// Enrollment token. If omitted, the DYBERVPN_ENROLL_TOKEN environment
+        /// variable is used. Prefer the environment variable: a token passed
+        /// on the command line is visible to other local users via the
+        /// process list (security audit M11). --token takes precedence if
+        /// both are set.
         #[arg(short, long)]
         token: Option<String>,
 
-        /// Client name
+        /// Client name (1-64 characters of [A-Za-z0-9._-]; also the output
+        /// file name)
         #[arg(short, long)]
         name: String,
 
@@ -232,9 +247,21 @@ enum Commands {
 
         /// Allow enrolling over plaintext HTTP. Without this, a non-HTTPS
         /// server URL is refused because the token and issued config would
-        /// travel in the clear (security audit H6).
+        /// travel in the clear (security audit H6). Has no effect on https://
+        /// URLs: certificate verification is never disabled.
         #[arg(long)]
         insecure: bool,
+
+        /// PEM file with the CA certificate(s) that issued the enrollment
+        /// server's TLS certificate (private PKI). When given, only these CAs
+        /// are trusted instead of the public web roots.
+        #[arg(long, value_name = "PEM_FILE")]
+        ca_cert: Option<PathBuf>,
+
+        /// Print a single JSON object {name, assigned_ip, config_path, mode}
+        /// on stdout instead of the human-readable summary.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Revoke a peer's key (add to CRL, optionally disconnect immediately)
@@ -379,18 +406,38 @@ fn main() -> Result<()> {
             mode,
             output,
             insecure,
+            ca_cert,
+            json,
         } => {
-            // M11: resolve the token from --token or the env var, preferring the
-            // env var so the secret need not appear in argv.
+            // M11: --token takes precedence; otherwise fall back to the
+            // DYBERVPN_ENROLL_TOKEN environment variable, which keeps the
+            // secret out of argv (and therefore out of the process list).
+            let from_cli = token.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
             let token = token
+                .filter(|t| !t.is_empty())
                 .or_else(|| std::env::var("DYBERVPN_ENROLL_TOKEN").ok())
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "enrollment token required: pass --token or set DYBERVPN_ENROLL_TOKEN"
+                        "enrollment token required: set DYBERVPN_ENROLL_TOKEN or pass --token"
                     )
                 })?;
-            cmd_enroll(&server, &token, &name, &mode, &output, insecure)
+            if from_cli {
+                eprintln!(
+                    "Warning: --token exposes the enrollment token to other local users via \
+                     the process list; prefer the DYBERVPN_ENROLL_TOKEN environment variable."
+                );
+            }
+            enroll::run(&enroll::EnrollArgs {
+                server_url: &server,
+                token: &token,
+                name: &name,
+                mode: &mode,
+                output: &output,
+                insecure,
+                ca_cert: ca_cert.as_deref(),
+                json,
+            })
         }
         Commands::RevokeKey {
             config,
@@ -497,13 +544,54 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
 }
 
 /// Add a new peer to server config and generate client config
+/// How long add-peer / remove-peer wait for the server config lock that the
+/// enrollment server also takes (TUN-6), so concurrent writers never lose a
+/// peer.
+const CONFIG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn lock_server_config(path: &Path) -> Result<dybervpn_tunnel::enrollment::ConfigLock> {
+    dybervpn_tunnel::enrollment::ConfigLock::acquire(path, CONFIG_LOCK_TIMEOUT).with_context(|| {
+        format!(
+            "Could not lock {} (another dybervpn command or the enrollment API is writing it)",
+            path.display()
+        )
+    })
+}
+
+/// The server's ML-DSA-65 public key, derived from `interface.mldsa_private_key`
+/// (CRYPTO-3/CRYPTO-5). pq-only clients need it to authenticate the server.
+fn server_mldsa_public_b64(config: &Config) -> Result<Option<String>> {
+    let Some(sk_b64) = config.interface.mldsa_private_key.as_deref() else {
+        return Ok(None);
+    };
+    let sk_bytes =
+        base64::decode(sk_b64.trim()).context("interface.mldsa_private_key is not valid base64")?;
+    let sk = dybervpn_protocol::MlDsaSecretKey::from_bytes(&sk_bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid interface.mldsa_private_key: {}", e))?;
+    let pk = select_backend()
+        .mldsa_public_from_secret(&sk)
+        .map_err(|e| anyhow::anyhow!("Cannot derive the server's ML-DSA public key: {}", e))?;
+    Ok(Some(base64::encode(pk.as_bytes())))
+}
+
 fn cmd_add_peer(
     server_config_path: &Path,
     client_name: &str,
     endpoint: &str,
     output_dir: &Path,
 ) -> Result<()> {
+    use peers::toml_string;
+
+    // BRK-14: validate every user-supplied value before it reaches a file.
+    // The name becomes a file name and a config comment; the endpoint is
+    // re-rendered from its parsed form, so nothing unvalidated is written.
+    peers::validate_peer_name(client_name)?;
+    let endpoint = peers::parse_endpoint(endpoint)?.to_string();
+
     let backend = select_backend();
+
+    // Hold the config lock from the read until the append (TUN-6).
+    let _config_lock = lock_server_config(server_config_path)?;
 
     // Read and parse server config
     let server_config_str = fs::read_to_string(server_config_path).with_context(|| {
@@ -516,170 +604,157 @@ fn cmd_add_peer(
     let server_config: Config =
         toml::from_str(&server_config_str).context("Failed to parse server config")?;
 
+    let lines: Vec<&str> = server_config_str.lines().collect();
+    if peers::find_peer_blocks(&lines)
+        .iter()
+        .any(|b| b.name.eq_ignore_ascii_case(client_name))
+    {
+        anyhow::bail!(
+            "A peer named '{}' already exists in {}",
+            client_name,
+            server_config_path.display()
+        );
+    }
+
     // Extract server's public keys from private keys
     let server_priv_bytes = base64::decode(&server_config.interface.private_key)
         .context("Invalid server private_key base64")?;
-    let mut server_priv_arr = [0u8; 32];
-    server_priv_arr.copy_from_slice(&server_priv_bytes);
+    let server_priv_arr: [u8; 32] = server_priv_bytes.as_slice().try_into().map_err(|_| {
+        anyhow::anyhow!(
+            "Server private_key must be 32 bytes (got {})",
+            server_priv_bytes.len()
+        )
+    })?;
     let server_secret = x25519_dalek::StaticSecret::from(server_priv_arr);
     let server_public = x25519_dalek::PublicKey::from(&server_secret);
     let server_public_b64 = base64::encode(server_public.as_bytes());
 
-    let server_pq_public_b64 = if let Some(ref pq_priv) = server_config.interface.pq_private_key {
-        // For ML-KEM, we need the public key from the private key
-        // The PQ public key isn't derivable from private key alone in ML-KEM
-        // So we need to look for it in comments or ask the user
-        // Workaround: extract from the private key bytes (ML-KEM-768 sk contains pk)
-        let pq_priv_bytes =
-            base64::decode(pq_priv).context("Invalid server pq_private_key base64")?;
-        // ML-KEM-768 secret key is 2400 bytes; last 1184 bytes are the public key
-        if pq_priv_bytes.len() >= 2400 {
-            let pk_bytes = &pq_priv_bytes[pq_priv_bytes.len() - 1184..];
-            base64::encode(pk_bytes)
-        } else {
-            anyhow::bail!(
-                "Cannot derive PQ public key from server config. \
-                Please provide server's pq_public_key manually."
-            );
+    // The ML-KEM-768 decapsulation key embeds the encapsulation (public) key.
+    let server_pq_public_b64 = match server_config.interface.pq_private_key {
+        Some(ref pq_priv) => {
+            let pq_priv_bytes =
+                base64::decode(pq_priv).context("Invalid server pq_private_key base64")?;
+            Some(base64::encode(
+                peers::mlkem_public_from_secret(&pq_priv_bytes)
+                    .context("Cannot derive the server's ML-KEM public key")?,
+            ))
         }
-    } else {
-        String::new()
+        None => None,
     };
 
-    // Determine next available IP
+    // Determine next available IP: every CIDR of every peer is considered and
+    // all address arithmetic is checked (BRK-14).
     let (server_ip, prefix) = parse_cidr(&server_config.interface.address)?;
-    let existing_ips: Vec<u8> = server_config
-        .peer
-        .iter()
-        .filter_map(|p| {
-            parse_cidr(&p.allowed_ips)
-                .ok()
-                .and_then(|(ip, _)| match ip {
-                    IpAddr::V4(v4) => Some(v4.octets()[3]),
-                    _ => None,
-                })
-        })
-        .collect();
-
-    let server_last_octet = match server_ip {
-        IpAddr::V4(v4) => v4.octets()[3],
+    let server_v4 = match server_ip {
+        IpAddr::V4(v4) => v4,
         _ => anyhow::bail!("Only IPv4 supported for auto-IP assignment"),
     };
-
-    let base_octets = match server_ip {
-        IpAddr::V4(v4) => v4.octets(),
-        _ => anyhow::bail!("Only IPv4 supported"),
-    };
-
-    // Find next free IP (start from server+1, skip existing)
-    let mut next_octet = server_last_octet + 1;
-    while existing_ips.contains(&next_octet) || next_octet == 0 || next_octet == 255 {
-        next_octet += 1;
-        if next_octet >= 255 {
-            anyhow::bail!("No free IP addresses in subnet");
-        }
-    }
-
-    let client_ip = format!(
-        "{}.{}.{}.{}",
-        base_octets[0], base_octets[1], base_octets[2], next_octet
-    );
+    let used = peers::used_v4_ranges(
+        server_config.peer.iter().map(|p| p.allowed_ips.as_str()),
+        prefix,
+    )?;
+    let client_ip = peers::allocate_ipv4(server_v4, prefix, &used)?.to_string();
     let client_cidr = format!("{}/{}", client_ip, prefix);
-    let subnet = format!(
-        "{}.{}.{}.0/{}",
-        base_octets[0], base_octets[1], base_octets[2], prefix
-    );
+    let subnet = peers::v4_subnet_string(server_v4, prefix);
 
     // Generate client keys
+    let mode = server_config.interface.mode;
     let (client_x25519_pub, client_x25519_priv) = backend
         .x25519_keygen()
         .context("Failed to generate X25519 key")?;
-    let (_client_ed25519_pub, _client_ed25519_priv) = backend
-        .ed25519_keygen()
-        .context("Failed to generate Ed25519 key")?;
 
-    let mut client_pq_pub_b64 = String::new();
-    let mut client_pq_priv_b64 = String::new();
-
-    if server_config.interface.mode.uses_pq_kex() {
+    let mut client_pq = None; // (public, private) base64
+    if mode.uses_pq_kex() {
         let (mlkem_pub, mlkem_priv) = backend
             .mlkem_keygen()
             .context("Failed to generate ML-KEM key")?;
-        client_pq_pub_b64 = base64::encode(mlkem_pub.as_bytes());
-        client_pq_priv_b64 = base64::encode(mlkem_priv.as_bytes());
+        client_pq = Some((
+            base64::encode(mlkem_pub.as_bytes()),
+            base64::encode(mlkem_priv.as_bytes()),
+        ));
+    }
+    let mut client_mldsa = None; // (public, private) base64
+    if mode.uses_pq_auth() {
+        let (mldsa_pub, mldsa_priv) = backend
+            .mldsa_keygen()
+            .context("Failed to generate ML-DSA key")?;
+        client_mldsa = Some((
+            base64::encode(mldsa_pub.as_bytes()),
+            base64::encode(mldsa_priv.as_bytes()),
+        ));
     }
 
-    // Build the [[peer]] block to append to server config
+    // Build the [[peer]] block to append to server config (all values quoted
+    // and escaped as TOML strings).
     let mut peer_block = format!(
-        "\n# Peer: {} (added {})\n[[peer]]\npublic_key = \"{}\"\n",
+        "\n# Peer: {} (added {})\n[[peer]]\npublic_key = {}\n",
         client_name,
         chrono::Utc::now().format("%Y-%m-%d %H:%M"),
-        base64::encode(&client_x25519_pub),
+        toml_string(&base64::encode(client_x25519_pub)),
     );
-
-    if !client_pq_pub_b64.is_empty() {
-        peer_block.push_str(&format!("pq_public_key = \"{}\"\n", client_pq_pub_b64));
+    if let Some((ref pk, _)) = client_pq {
+        peer_block.push_str(&format!("pq_public_key = {}\n", toml_string(pk)));
     }
-
-    peer_block.push_str(&format!("allowed_ips = \"{}/32\"\n", client_ip));
+    if let Some((ref pk, _)) = client_mldsa {
+        peer_block.push_str(&format!("mldsa_public_key = {}\n", toml_string(pk)));
+    }
+    peer_block.push_str(&format!(
+        "allowed_ips = {}\n",
+        toml_string(&format!("{}/32", client_ip))
+    ));
     peer_block.push_str("persistent_keepalive = 25\n");
 
-    // Append to server config
-    let mut server_file = fs::OpenOptions::new()
-        .append(true)
-        .open(server_config_path)
-        .with_context(|| {
-            format!(
-                "Failed to open server config for writing: {}",
-                server_config_path.display()
-            )
-        })?;
-
-    server_file
-        .write_all(peer_block.as_bytes())
-        .context("Failed to append peer to server config")?;
-
     // Build client config
-    let mode_str = format!("{:?}", server_config.interface.mode).to_lowercase();
+    let mode_str = format!("{:?}", mode).to_lowercase();
     let mut client_config = format!(
         "# DyberVPN Client Configuration — {}\n\
          # Generated: {}\n\
          # Server: {}\n\n\
          [interface]\n\
          name = \"dvpn0\"\n\
-         address = \"{}\"\n\
-         mode = \"{}\"\n\
-         private_key = \"{}\"\n",
+         address = {}\n\
+         mode = {}\n\
+         private_key = {}\n",
         client_name,
         chrono::Utc::now().to_rfc3339(),
         endpoint,
-        client_cidr,
-        mode_str,
-        base64::encode(&client_x25519_priv),
+        toml_string(&client_cidr),
+        toml_string(&mode_str),
+        toml_string(&base64::encode(client_x25519_priv)),
     );
-
-    if !client_pq_priv_b64.is_empty() {
-        client_config.push_str(&format!("pq_private_key = \"{}\"\n", client_pq_priv_b64));
+    if let Some((_, ref sk)) = client_pq {
+        client_config.push_str(&format!("pq_private_key = {}\n", toml_string(sk)));
+    }
+    if let Some((_, ref sk)) = client_mldsa {
+        client_config.push_str(&format!("mldsa_private_key = {}\n", toml_string(sk)));
     }
 
     client_config.push_str(&format!(
-        "\n[[peer]]\n\
-         public_key = \"{}\"\n",
-        server_public_b64,
+        "\n[[peer]]\npublic_key = {}\n",
+        toml_string(&server_public_b64),
     ));
-
-    if !server_pq_public_b64.is_empty() {
-        client_config.push_str(&format!("pq_public_key = \"{}\"\n", server_pq_public_b64));
+    if let Some(ref pk) = server_pq_public_b64 {
+        client_config.push_str(&format!("pq_public_key = {}\n", toml_string(pk)));
     }
-
+    if mode.uses_pq_auth() {
+        match server_mldsa_public_b64(&server_config)? {
+            Some(pk) => {
+                client_config.push_str(&format!("mldsa_public_key = {}\n", toml_string(&pk)))
+            }
+            None => client_config.push_str(
+                "# pq-only: set the server's ML-DSA-65 public key before connecting\n\
+                 # mldsa_public_key = \"SERVER_MLDSA_PUBLIC_KEY\"\n",
+            ),
+        }
+    }
     client_config.push_str(&format!(
-        "allowed_ips = \"{}\"\n\
-         endpoint = \"{}\"\n\
-         persistent_keepalive = 25\n",
-        subnet, endpoint,
+        "allowed_ips = {}\nendpoint = {}\npersistent_keepalive = 25\n",
+        toml_string(&subnet),
+        toml_string(&endpoint),
     ));
 
-    // Write client config
+    // Write the client config first, so a peer is never registered on the
+    // server whose private keys failed to be saved.
     let client_config_path = output_dir.join(format!("{}.toml", client_name));
     write_secret_file(&client_config_path, client_config.as_bytes()).with_context(|| {
         format!(
@@ -687,6 +762,27 @@ fn cmd_add_peer(
             client_config_path.display()
         )
     })?;
+
+    // Append to server config
+    let append_result = fs::OpenOptions::new()
+        .append(true)
+        .open(server_config_path)
+        .and_then(|mut f| {
+            if !server_config_str.is_empty() && !server_config_str.ends_with('\n') {
+                f.write_all(b"\n")?;
+            }
+            f.write_all(peer_block.as_bytes())?;
+            f.sync_all()
+        });
+    if let Err(e) = append_result {
+        let _ = fs::remove_file(&client_config_path);
+        return Err(e).with_context(|| {
+            format!(
+                "Failed to append peer to server config {}",
+                server_config_path.display()
+            )
+        });
+    }
 
     // Summary
     println!(
@@ -701,6 +797,14 @@ fn cmd_add_peer(
         server_config_path.display()
     );
     println!("  Mode:          {}", mode_str);
+    if mode.uses_pq_auth() {
+        println!();
+        println!(
+            "  NOTE: pq-only mode — edit {} and set the server's ML-DSA-65",
+            client_config_path.display()
+        );
+        println!("        public key (mldsa_public_key in [[peer]]) before connecting.");
+    }
     println!();
     println!("  Peers in server config: {}", server_config.peer.len() + 1);
     println!();
@@ -750,79 +854,6 @@ fn cmd_pubkey() -> Result<()> {
     Ok(())
 }
 
-/// PID file locations (in order of preference)
-const PID_DIR_PRIMARY: &str = "/var/run/dybervpn";
-const PID_DIR_FALLBACK: &str = "/tmp";
-
-/// Get the PID file path for an interface
-fn get_pid_path(interface: &str) -> PathBuf {
-    // Try primary location first
-    let primary_dir = Path::new(PID_DIR_PRIMARY);
-    if primary_dir.exists() || fs::create_dir_all(primary_dir).is_ok() {
-        return primary_dir.join(format!("{}.pid", interface));
-    }
-    // Fall back to /tmp
-    PathBuf::from(format!("{}/dybervpn-{}.pid", PID_DIR_FALLBACK, interface))
-}
-
-/// Write PID file
-fn write_pid_file(path: &Path, pid: u32) -> Result<()> {
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).ok(); // Best effort
-    }
-
-    let mut file = fs::File::create(path)
-        .with_context(|| format!("Failed to create PID file: {}", path.display()))?;
-
-    writeln!(file, "{}", pid)
-        .with_context(|| format!("Failed to write PID file: {}", path.display()))?;
-
-    // Set restrictive permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o644);
-        fs::set_permissions(path, perms).ok();
-    }
-
-    Ok(())
-}
-
-/// Write `contents` to `path`, restricting the file to owner-only (0600) on
-/// Unix. Use for any file that contains private keys, so secrets are never left
-/// world-readable (security audit H3). On Unix the mode is applied at creation
-/// (avoiding a brief world-readable window) and re-applied afterwards in case
-/// the file already existed with looser permissions.
-fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-    }
-}
-
-/// SHA-256 fingerprint of a secret, so it can be identified in logs without
-/// revealing the secret itself (security audit H5).
-fn token_fingerprint(token: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(token.as_bytes());
-    hex::encode(&digest[..8])
-}
-
 /// Build an AuditLogger from a server config's `[audit]` section so key
 /// lifecycle commands leave a tamper-evident record (security audit M5).
 /// Returns a disabled logger if audit is off or the config can't be read.
@@ -865,78 +896,32 @@ fn audit_logger_for(config_path: &Path) -> dybervpn_tunnel::audit::AuditLogger {
     })
 }
 
-/// Remove PID file
-fn remove_pid_file(path: &Path) {
-    if let Err(e) = fs::remove_file(path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!("Failed to remove PID file {}: {}", path.display(), e);
-        }
-    }
-}
-
-/// Check if a process is running
-/// Uses multiple methods to check, works regardless of permissions
-#[cfg(unix)]
-fn is_process_running(pid: i32) -> bool {
-    // Method 1: Try to read /proc/PID/stat (world-readable)
-    // This is more reliable than exists() which can fail due to permission checks
-    let proc_stat = format!("/proc/{}/stat", pid);
-    if fs::metadata(&proc_stat).is_ok() {
-        return true;
-    }
-
-    // Method 2: Try to read /proc/PID/cmdline (also world-readable)
-    let proc_cmdline = format!("/proc/{}/cmdline", pid);
-    if fs::read(&proc_cmdline).is_ok() {
-        return true;
-    }
-
-    // Method 3: Check /proc/PID directory using metadata
-    let proc_dir = format!("/proc/{}", pid);
-    if fs::metadata(&proc_dir).is_ok() {
-        return true;
-    }
-
-    // Method 4: Fall back to kill(0) - works if we have permission
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
-        return true;
-    }
-
-    // Method 5: Check errno for EPERM (process exists but no permission)
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    errno == libc::EPERM
-}
-
-#[cfg(not(unix))]
-fn is_process_running(_pid: i32) -> bool {
-    true // Assume running on non-Unix
-}
-
 /// Check if tunnel is already running
 fn check_already_running(interface: &str) -> Result<()> {
-    let pid_path = get_pid_path(interface);
+    use pidfile::ProcessState;
 
-    if pid_path.exists() {
-        if let Ok(pid_str) = fs::read_to_string(&pid_path) {
-            if let Ok(pid) = pid_str.trim().parse::<i32>() {
-                if is_process_running(pid) {
-                    anyhow::bail!(
-                        "Tunnel '{}' is already running (PID {}). \
-                         Use 'dybervpn down {}' to stop it first.",
-                        interface,
-                        pid,
-                        interface
-                    );
-                } else {
-                    // Stale PID file, remove it
-                    tracing::warn!("Removing stale PID file for '{}'", interface);
-                    remove_pid_file(&pid_path);
-                }
+    let Some(pid_path) = pidfile::find_pid_file(interface) else {
+        return Ok(());
+    };
+    match pidfile::read_pid_file(&pid_path) {
+        Ok(pid) => match pidfile::process_state(pid) {
+            ProcessState::Dybervpn | ProcessState::Unknown => anyhow::bail!(
+                "Tunnel '{}' is already running (PID {}). \
+                 Use 'dybervpn down {}' to stop it first.",
+                interface,
+                pid,
+                interface
+            ),
+            ProcessState::NotRunning | ProcessState::Other(_) => {
+                tracing::warn!("Removing stale PID file for '{}'", interface);
+                remove_pid_file(&pid_path);
             }
+        },
+        Err(e) => {
+            tracing::warn!("Ignoring unusable PID file {}: {:#}", pid_path.display(), e);
+            remove_pid_file(&pid_path);
         }
     }
-
     Ok(())
 }
 
@@ -964,8 +949,10 @@ fn daemonize() -> Result<bool> {
     // Create new session (detach from terminal)
     setsid().context("Failed to create new session")?;
 
-    // Set umask
-    umask(Mode::from_bits_truncate(0o022));
+    // Owner-only by default: anything the daemon creates (logs, CRL updates,
+    // generated tokens) must not be readable by other users (BRK-12). Files
+    // meant to be world-readable (PID files) set their mode explicitly.
+    umask(Mode::from_bits_truncate(0o077));
 
     // Second fork (prevent acquiring a controlling terminal)
     match unsafe { fork() } {
@@ -1017,11 +1004,35 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
 
     let interface_name = config.interface.name.clone();
 
+    // BRK-15: an unparseable enrollment listen address is a hard error (it
+    // used to silently become 0.0.0.0:8443). Checked before daemonizing.
+    let enrollment_listen: Option<SocketAddr> = if config.enrollment.enabled {
+        Some(config.enrollment.listen.trim().parse().with_context(|| {
+            format!(
+                "Invalid [enrollment] listen address '{}': expected IP:port, e.g. 127.0.0.1:8443",
+                config.enrollment.listen
+            )
+        })?)
+    } else {
+        None
+    };
+    if config.enrollment.enabled {
+        if let Some(ref t) = config.enrollment.token {
+            if t.is_empty() || !t.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                anyhow::bail!(
+                    "Invalid [enrollment] token: it must be non-empty printable ASCII without \
+                     whitespace"
+                );
+            }
+        }
+    }
+
     // Check if already running
     check_already_running(&interface_name)?;
 
-    // Get PID file path before potential daemonization
-    let pid_path = get_pid_path(&interface_name);
+    // Get PID file path before potential daemonization (creates and verifies
+    // a private runtime directory — no world-writable fallback, BRK-13).
+    let pid_path = pidfile::pid_path_for_write(&interface_name)?;
 
     if !foreground {
         // Daemonize before initializing the tunnel
@@ -1177,7 +1188,10 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
     {
         let reload_flag_clone = reload_flag.clone();
         unsafe {
-            libc::signal(libc::SIGHUP, sighup_handler as libc::sighandler_t);
+            libc::signal(
+                libc::SIGHUP,
+                sighup_handler as *const () as libc::sighandler_t,
+            );
         }
         // Store the reload flag in a static so the signal handler can access it
         RELOAD_FLAG.store(
@@ -1196,7 +1210,7 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
     }
 
     // Start enrollment API if enabled
-    if config.enrollment.enabled {
+    if let Some(enrollment_listen) = enrollment_listen {
         // Use the configured token, or generate a strong one. Generation uses
         // the vetted CSPRNG and fails hard on RNG error rather than falling
         // back to a weak/all-zero token (security audit H4).
@@ -1205,18 +1219,12 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
             None => {
                 let backend = select_backend();
                 let mut buf = [0u8; 32];
-                backend.random_bytes(&mut buf).map_err(|e| {
-                    anyhow::anyhow!("Failed to generate enrollment token: {}", e)
-                })?;
+                backend
+                    .random_bytes(&mut buf)
+                    .map_err(|e| anyhow::anyhow!("Failed to generate enrollment token: {}", e))?;
                 (hex::encode(buf), true)
             }
         };
-
-        let enrollment_listen: SocketAddr = config
-            .enrollment
-            .listen
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8443));
 
         let server_endpoint = config
             .enrollment
@@ -1234,6 +1242,16 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
             reload_flag: reload_flag.clone(),
         };
 
+        // pq-only clients need the server's ML-DSA public key; the enrollment
+        // server checks it against the private key before handing it out.
+        let server_mldsa_public_key = match server_mldsa_public_b64(&config) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!("{:#}; pq-only enrollment will be refused", e);
+                None
+            }
+        };
+
         let enrollment_shutdown = shutdown_flag.clone();
         let enrollment_audit = audit_logger_for(config_path);
         std::thread::spawn(move || {
@@ -1242,24 +1260,28 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                 enrollment_shutdown,
             );
             server.set_audit(enrollment_audit);
+            server.set_server_mldsa_public_key(server_mldsa_public_key);
             server.run();
         });
 
         tracing::info!("Enrollment API started on {}", enrollment_listen);
 
-        // Never log the token in cleartext (security audit H5). A generated
-        // token is delivered out-of-band via a 0600 sidecar file; only its
-        // location and a SHA-256 fingerprint are logged.
+        // Never log the token or anything derived from it (security audit
+        // H5 / BRK-18): an unsalted hash of a low-entropy token can be
+        // brute-forced from the logs. A generated token is delivered
+        // out-of-band via an owner-only sidecar file; only its location is
+        // logged.
         if generated {
             let token_path = config_path.with_extension("enroll-token");
             match write_secret_file(&token_path, enrollment_token.as_bytes()) {
                 Ok(()) => tracing::warn!(
-                    "Enrollment API had no token configured; a random one was generated and \
-                     written to {} (SHA-256 {}). Distribute it to clients out-of-band.",
+                    "Enrollment API had no token configured; a random 256-bit token was \
+                     generated and written to {}. Distribute it to clients out-of-band.",
                     token_path.display(),
-                    token_fingerprint(&enrollment_token),
                 ),
                 Err(e) => {
+                    shutdown_flag.store(true, Ordering::Relaxed);
+                    remove_pid_file(&pid_path);
                     anyhow::bail!(
                         "Failed to write generated enrollment token to {}: {}",
                         token_path.display(),
@@ -1268,10 +1290,18 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                 }
             }
         } else {
-            tracing::info!(
-                "Enrollment API using configured token (SHA-256 {})",
-                token_fingerprint(&enrollment_token),
-            );
+            let len = enrollment_token.chars().count();
+            if len < 32 {
+                tracing::warn!(
+                    "Enrollment API using a configured token that is only {} characters long \
+                     (weak). Use at least 32 random characters, e.g. `openssl rand -hex 32`.",
+                    len
+                );
+            } else {
+                tracing::info!(
+                    "Enrollment API using the configured token (strong: >= 32 characters)"
+                );
+            }
         }
 
         if !enrollment_listen.ip().is_loopback() {
@@ -1431,8 +1461,8 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             .split(',')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .filter_map(|s| parse_cidr(s).ok())
-            .collect();
+            .map(|s| parse_cidr(s).with_context(|| format!("Invalid allowed_ips entry '{}'", s)))
+            .collect::<Result<_>>()?;
 
         let preshared_key = if let Some(ref psk) = peer_config.preshared_key {
             let psk_bytes = base64::decode(psk).context("Invalid preshared_key base64")?;
@@ -1467,34 +1497,13 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
     Ok(tunnel_config)
 }
 
-/// Parse CIDR notation
-fn parse_cidr(s: &str) -> Result<(IpAddr, u8)> {
-    let parts: Vec<&str> = s.split('/').collect();
-    if parts.len() != 2 {
-        anyhow::bail!("Invalid CIDR format: {}", s);
-    }
-    let ip: IpAddr = parts[0].parse().context("Invalid IP address")?;
-    let prefix: u8 = parts[1].parse().context("Invalid prefix length")?;
-    Ok((ip, prefix))
-}
-
 /// Stop the VPN tunnel
 fn cmd_down(interface: &str) -> Result<()> {
-    let pid_path = get_pid_path(interface);
+    pidfile::validate_interface_arg(interface)?;
 
-    // Also check alternate location if primary doesn't exist
-    let pid_file_to_use = if pid_path.exists() {
-        pid_path
-    } else {
-        // Try both locations
-        let primary = PathBuf::from(format!("{}/{}.pid", PID_DIR_PRIMARY, interface));
-        let fallback = PathBuf::from(format!("{}/dybervpn-{}.pid", PID_DIR_FALLBACK, interface));
-
-        if primary.exists() {
-            primary
-        } else if fallback.exists() {
-            fallback
-        } else {
+    let pid_file_to_use = match pidfile::find_pid_file(interface) {
+        Some(p) => p,
+        None => {
             eprintln!("No PID file found for interface '{}'", interface);
             eprintln!("The tunnel may not be running, or was started in foreground mode.");
             eprintln!();
@@ -1530,26 +1539,46 @@ fn cmd_down(interface: &str) -> Result<()> {
 }
 
 fn stop_tunnel_from_pid(pid_file: &Path, interface: &str) -> Result<()> {
-    let pid_str = fs::read_to_string(pid_file).context("Failed to read PID file")?;
-    let pid: i32 = pid_str.trim().parse().context("Invalid PID in file")?;
+    use pidfile::ProcessState;
+
+    // BRK-13: O_NOFOLLOW read, plain decimal PID > 1 only.
+    let pid = pidfile::read_pid_file(pid_file)?;
 
     println!("Stopping DyberVPN tunnel '{}' (PID: {})", interface, pid);
 
     // Send SIGTERM to the process
     #[cfg(unix)]
     {
-        // Check if process exists
-        let exists = unsafe { libc::kill(pid, 0) } == 0;
-        if !exists {
-            eprintln!("Process {} is not running. Cleaning up PID file.", pid);
-            let _ = fs::remove_file(pid_file);
-            return Ok(());
+        match pidfile::process_state(pid) {
+            ProcessState::NotRunning => {
+                eprintln!("Process {} is not running. Cleaning up PID file.", pid);
+                remove_pid_file(pid_file);
+                return Ok(());
+            }
+            ProcessState::Other(what) => {
+                eprintln!(
+                    "PID {} now belongs to another program ({}); the tunnel is not running. \
+                     Cleaning up stale PID file.",
+                    pid, what
+                );
+                remove_pid_file(pid_file);
+                return Ok(());
+            }
+            ProcessState::Unknown => anyhow::bail!(
+                "Cannot verify that PID {} is a dybervpn process — refusing to signal it",
+                pid
+            ),
+            ProcessState::Dybervpn => {}
         }
 
-        // Send SIGTERM
+        // SAFETY: pid > 1 and verified to be a dybervpn process above.
         let result = unsafe { libc::kill(pid, libc::SIGTERM) };
         if result != 0 {
-            anyhow::bail!("Failed to send SIGTERM to process {}", pid);
+            anyhow::bail!(
+                "Failed to send SIGTERM to process {}: {}",
+                pid,
+                std::io::Error::last_os_error()
+            );
         }
 
         println!("Sent SIGTERM to process {}", pid);
@@ -1557,10 +1586,9 @@ fn stop_tunnel_from_pid(pid_file: &Path, interface: &str) -> Result<()> {
         // Wait for process to exit (up to 5 seconds)
         for i in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            let exists = unsafe { libc::kill(pid, 0) } == 0;
-            if !exists {
+            if pidfile::process_state(pid) != ProcessState::Dybervpn {
                 println!("Tunnel '{}' stopped successfully", interface);
-                let _ = fs::remove_file(pid_file);
+                remove_pid_file(pid_file);
                 return Ok(());
             }
             if i == 20 {
@@ -1568,14 +1596,16 @@ fn stop_tunnel_from_pid(pid_file: &Path, interface: &str) -> Result<()> {
             }
         }
 
-        // Process didn't exit, try SIGKILL
+        // Process didn't exit, try SIGKILL (re-verified: never kill a reused PID)
         eprintln!("Process didn't exit gracefully, sending SIGKILL");
+        pidfile::ensure_signalable(pid)?;
+        // SAFETY: as above.
         let result = unsafe { libc::kill(pid, libc::SIGKILL) };
         if result != 0 {
             anyhow::bail!("Failed to send SIGKILL to process {}", pid);
         }
 
-        let _ = fs::remove_file(pid_file);
+        remove_pid_file(pid_file);
         println!("Tunnel '{}' killed", interface);
     }
 
@@ -1603,33 +1633,10 @@ fn cmd_status(interface: Option<&str>, json: bool) -> Result<()> {
         // Track interfaces we've already shown to avoid duplicates
         let mut shown_interfaces: HashSet<String> = HashSet::new();
 
-        // Check /var/run/dybervpn/ for PID files
-        if let Ok(entries) = fs::read_dir("/var/run/dybervpn") {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.ends_with(".pid") {
-                        let iface = name.trim_end_matches(".pid");
-                        if shown_interfaces.insert(iface.to_string()) {
-                            show_interface_status(iface, json)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check /tmp for PID files (only if not already shown)
-        if let Ok(entries) = fs::read_dir("/tmp") {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("dybervpn-") && name.ends_with(".pid") {
-                        let iface = name
-                            .trim_start_matches("dybervpn-")
-                            .trim_end_matches(".pid");
-                        if shown_interfaces.insert(iface.to_string()) {
-                            show_interface_status(iface, json)?;
-                        }
-                    }
-                }
+        // PID files in the trusted runtime directories only (no /tmp, BRK-13)
+        for iface in pidfile::list_pid_interfaces() {
+            if shown_interfaces.insert(iface.clone()) {
+                show_interface_status(&iface, json)?;
             }
         }
 
@@ -1647,7 +1654,9 @@ fn cmd_status(interface: Option<&str>, json: bool) -> Result<()> {
                         // Extract interface name
                         if let Some(name) = line.split(':').nth(1) {
                             let name = name.trim().split('@').next().unwrap_or("").trim();
-                            if !name.is_empty() && shown_interfaces.insert(name.to_string()) {
+                            if dybervpn_protocol::config::is_valid_interface_name(name)
+                                && shown_interfaces.insert(name.to_string())
+                            {
                                 show_interface_status(name, json)?;
                             }
                         }
@@ -1667,6 +1676,7 @@ fn cmd_status(interface: Option<&str>, json: bool) -> Result<()> {
     }
 
     let iface = interface.unwrap();
+    pidfile::validate_interface_arg(iface)?;
     show_interface_status(iface, json)
 }
 
@@ -1687,22 +1697,19 @@ fn show_interface_status(interface: &str, json: bool) -> Result<()> {
     let mut pid: Option<i32> = None;
     let mut address: Option<String> = None;
 
-    // Check for PID file
-    let pid_file = format!("/var/run/dybervpn/{}.pid", interface);
-    let alt_pid_file = format!("/tmp/dybervpn-{}.pid", interface);
-
-    for pf in [&pid_file, &alt_pid_file] {
-        if let Ok(pid_str) = fs::read_to_string(pf) {
-            if let Ok(p) = pid_str.trim().parse::<i32>() {
-                // Check if process is actually running using our robust function
-                if is_process_running(p) {
+    // Check for PID file (trusted runtime directories only, BRK-13)
+    if let Some(pf) = pidfile::find_pid_file(interface) {
+        match pidfile::read_pid_file(&pf) {
+            Ok(p) => match pidfile::process_state(p) {
+                pidfile::ProcessState::Dybervpn | pidfile::ProcessState::Unknown => {
                     pid = Some(p);
                     state = "running";
-                } else {
+                }
+                pidfile::ProcessState::NotRunning | pidfile::ProcessState::Other(_) => {
                     state = "stale (process not found)";
                 }
-            }
-            break;
+            },
+            Err(_) => state = "stale (invalid PID file)",
         }
     }
 
@@ -1928,93 +1935,23 @@ fn cmd_remove_peer(config_path: &Path, peer_identifier: &str, skip_confirm: bool
     let config_str = fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
 
-    // Find the peer to remove by matching:
-    // 1. Comment name (# Peer: <name>)
-    // 2. Public key prefix
-    // 3. VPN IP in allowed_ips
+    // Find the peer to remove by matching (exact first, then fuzzy):
+    // 1. Name (`name = "..."` field or `# Peer: <name>` comment)
+    // 2. Public key (prefix)
+    // 3. VPN IP / CIDR in allowed_ips (exact only)
     let lines: Vec<&str> = config_str.lines().collect();
 
-    // Find [[peer]] block boundaries
-    let mut peer_blocks: Vec<(usize, usize, String, String, String)> = Vec::new(); // (start, end, name, pub_key, allowed_ips)
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].trim() == "[[peer]]" {
-            let block_start = {
-                // Include preceding comment lines (# Peer: ...)
-                let mut s = i;
-                while s > 0 && lines[s - 1].trim().starts_with('#') {
-                    s -= 1;
-                }
-                // Also include blank line before comment
-                if s > 0 && lines[s - 1].trim().is_empty() {
-                    s -= 1;
-                }
-                s
-            };
-
-            // Find end of block (next [[peer]] or EOF)
-            let mut block_end = i + 1;
-            while block_end < lines.len() {
-                if lines[block_end].trim() == "[[peer]]" {
-                    break;
-                }
-                // Also check for preceding comment of next block
-                if block_end + 1 < lines.len() && lines[block_end + 1].trim() == "[[peer]]" {
-                    if lines[block_end].trim().starts_with('#') {
-                        break;
-                    }
-                }
-                block_end += 1;
-            }
-
-            // Extract fields from this block
-            let mut name = String::new();
-            let mut pub_key = String::new();
-            let mut allowed_ips = String::new();
-
-            for j in block_start..block_end {
-                let line = lines[j].trim();
-                if line.starts_with("# Peer:") {
-                    name = line
-                        .trim_start_matches("# Peer:")
-                        .trim()
-                        .split('(')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                }
-                if line.starts_with("public_key") {
-                    pub_key = line.split('"').nth(1).unwrap_or("").to_string();
-                }
-                if line.starts_with("allowed_ips") {
-                    allowed_ips = line.split('"').nth(1).unwrap_or("").to_string();
-                }
-            }
-
-            peer_blocks.push((block_start, block_end, name, pub_key, allowed_ips));
-            i = block_end;
-        } else {
-            i += 1;
-        }
-    }
+    // BRK-11: a block ends at the next section header of ANY kind, so
+    // [security] / [access_control] / [audit] / [enrollment] tables after a
+    // peer are never deleted along with it.
+    let peer_blocks = peers::find_peer_blocks(&lines);
 
     if peer_blocks.is_empty() {
         println!("No peers found in config.");
         return Ok(());
     }
 
-    // Find matching peer
-    let identifier_lower = peer_identifier.to_lowercase();
-    let matched: Vec<_> = peer_blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, _, name, pub_key, allowed_ips))| {
-            name.to_lowercase().contains(&identifier_lower)
-                || pub_key.to_lowercase().starts_with(&identifier_lower)
-                || allowed_ips.contains(peer_identifier)
-        })
-        .collect();
+    let matched = peers::match_peer_blocks(&peer_blocks, peer_identifier);
 
     if matched.is_empty() {
         anyhow::bail!(
@@ -2026,26 +1963,35 @@ fn cmd_remove_peer(config_path: &Path, peer_identifier: &str, skip_confirm: bool
 
     if matched.len() > 1 {
         println!("Multiple peers match '{}':", peer_identifier);
-        for (_, (_, _, name, pub_key, allowed_ips)) in &matched {
-            let display_name = if name.is_empty() { "unnamed" } else { name };
+        for b in &matched {
+            let display_name = if b.name.is_empty() {
+                "unnamed"
+            } else {
+                &b.name
+            };
             println!(
                 "  - {} (key: {}..., ips: {})",
                 display_name,
-                &pub_key[..16.min(pub_key.len())],
-                allowed_ips
+                b.public_key.get(..16).unwrap_or(&b.public_key),
+                b.allowed_ips
             );
         }
         anyhow::bail!("Be more specific to match a single peer.");
     }
 
-    let (_, (start, end, name, pub_key, allowed_ips)) = matched[0];
+    let block = matched[0];
+    let (start, end) = (&block.start, &block.end);
+    let (name, pub_key, allowed_ips) = (&block.name, &block.public_key, &block.allowed_ips);
     let display_name = if name.is_empty() { "unnamed" } else { name };
 
     // Confirm removal
     if !skip_confirm {
         println!("Removing peer:");
         println!("  Name:        {}", display_name);
-        println!("  Public key:  {}...", &pub_key[..16.min(pub_key.len())]);
+        println!(
+            "  Public key:  {}...",
+            pub_key.get(..16).unwrap_or(pub_key.as_str())
+        );
         println!("  Allowed IPs: {}", allowed_ips);
         println!();
         print!("Confirm removal? [y/N] ");
@@ -2054,32 +2000,32 @@ fn cmd_remove_peer(config_path: &Path, peer_identifier: &str, skip_confirm: bool
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
+            anyhow::bail!("Cancelled — no changes made");
         }
+    }
+
+    // Lock after the prompt (a slow answer must not make the lock look stale)
+    // and make sure nobody changed the file meanwhile (TUN-6).
+    let _config_lock = lock_server_config(config_path)?;
+    let current = fs::read_to_string(config_path)
+        .with_context(|| format!("Failed to re-read config: {}", config_path.display()))?;
+    if current != config_str {
+        anyhow::bail!(
+            "{} changed while waiting for confirmation (a peer was enrolled or edited); \
+             no changes made, run the command again",
+            config_path.display()
+        );
     }
 
     // Remove the peer block from the config
-    let mut new_lines: Vec<&str> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if idx >= *start && idx < *end {
-            continue;
-        }
-        new_lines.push(line);
-    }
+    let new_config = peers::remove_line_range(&lines, *start, *end);
 
-    // Remove trailing blank lines from the result
-    while new_lines
-        .last()
-        .map(|l| l.trim().is_empty())
-        .unwrap_or(false)
-    {
-        new_lines.pop();
-    }
+    // Safety net: never write back something that no longer parses.
+    toml::from_str::<toml::Table>(&new_config)
+        .context("Refusing to write: the config would no longer be valid TOML")?;
 
-    let new_config = new_lines.join("\n") + "\n";
-
-    // The server config holds the server's private key → owner-only (H3).
+    // The server config holds the server's private key → owner-only (H3);
+    // written atomically via temp file + rename.
     write_secret_file(config_path, new_config.as_bytes())
         .with_context(|| format!("Failed to write config: {}", config_path.display()))?;
 
@@ -2091,9 +2037,7 @@ fn cmd_remove_peer(config_path: &Path, peer_identifier: &str, skip_confirm: bool
     println!("  Remaining peers: {}", remaining);
     println!();
     println!("To apply changes to a running tunnel:");
-    println!("  sudo kill -HUP $(cat /var/run/dybervpn/dvpn0.pid)");
-    println!("  — or —");
-    println!("  dybervpn reload dvpn0");
+    println!("  sudo dybervpn reload dvpn0");
 
     Ok(())
 }
@@ -2214,40 +2158,24 @@ fn cmd_list_peers(config_path: &Path, json: bool) -> Result<()> {
 
 /// Send SIGHUP to a running tunnel to reload config
 fn cmd_reload(interface: &str) -> Result<()> {
-    let pid_path = get_pid_path(interface);
+    pidfile::validate_interface_arg(interface)?;
 
-    // Also check fallback locations
-    let pid_file = if pid_path.exists() {
-        pid_path
-    } else {
-        let primary = PathBuf::from(format!("{}/{}.pid", PID_DIR_PRIMARY, interface));
-        let fallback = PathBuf::from(format!("{}/dybervpn-{}.pid", PID_DIR_FALLBACK, interface));
-        if primary.exists() {
-            primary
-        } else if fallback.exists() {
-            fallback
-        } else {
-            anyhow::bail!(
-                "No PID file found for '{}'. Is the tunnel running?",
-                interface
-            );
-        }
-    };
+    // Trusted runtime directories only — no /tmp fallback (BRK-13).
+    let pid_file = pidfile::find_pid_file(interface).ok_or_else(|| {
+        anyhow::anyhow!(
+            "No PID file found for '{}'. Is the tunnel running?",
+            interface
+        )
+    })?;
 
-    let pid_str = fs::read_to_string(&pid_file).context("Failed to read PID file")?;
-    let pid: i32 = pid_str.trim().parse().context("Invalid PID in file")?;
+    let pid = pidfile::read_pid_file(&pid_file)?;
 
     #[cfg(unix)]
     {
-        // Check process exists
-        if !is_process_running(pid) {
-            anyhow::bail!(
-                "Process {} is not running. The tunnel may have stopped.",
-                pid
-            );
-        }
+        // Only ever signal a verified dybervpn process (never pid <= 1).
+        pidfile::ensure_signalable(pid).context("The tunnel may have stopped (stale PID file)")?;
 
-        // Send SIGHUP
+        // SAFETY: pid > 1 and verified to be a dybervpn process above.
         let result = unsafe { libc::kill(pid, libc::SIGHUP) };
         if result != 0 {
             let err = std::io::Error::last_os_error();
@@ -2267,168 +2195,6 @@ fn cmd_reload(interface: &str) -> Result<()> {
     {
         anyhow::bail!("Config reload via signal is only supported on Unix.");
     }
-
-    Ok(())
-}
-
-/// Enroll with a DyberVPN server's enrollment API
-fn cmd_enroll(
-    server_url: &str,
-    token: &str,
-    name: &str,
-    mode: &str,
-    output: &Path,
-    insecure: bool,
-) -> Result<()> {
-    // H6: refuse plaintext transport unless explicitly opted in. The token and
-    // the issued client config (including its private key) would otherwise
-    // cross the network in the clear.
-    if !server_url.starts_with("https://") {
-        if insecure {
-            eprintln!(
-                "\x1b[1;33m⚠  Enrolling over plaintext HTTP — the token and issued config are \
-                 sent unencrypted. Use only on a trusted network.\x1b[0m"
-            );
-        } else {
-            anyhow::bail!(
-                "Refusing to enroll over plaintext HTTP ({}). Use an https:// URL (e.g. behind a \
-                 TLS-terminating proxy), or pass --insecure to allow cleartext on a trusted \
-                 network.",
-                server_url
-            );
-        }
-    }
-
-    let mode: OperatingMode = mode.parse().context("Invalid mode")?;
-    let backend = select_backend();
-
-    // Generate client keys
-    eprintln!("Generating client keys...");
-    let (x25519_pub, x25519_priv) = backend.x25519_keygen().context("X25519 keygen failed")?;
-
-    let mut pq_pub_b64: Option<String> = None;
-    let mut pq_priv_b64: Option<String> = None;
-
-    if mode.uses_pq_kex() {
-        let (pk, sk) = backend.mlkem_keygen().context("ML-KEM keygen failed")?;
-        pq_pub_b64 = Some(base64::encode(pk.as_bytes()));
-        pq_priv_b64 = Some(base64::encode(sk.as_bytes()));
-    }
-
-    let mut mldsa_pub_b64: Option<String> = None;
-    let mut _mldsa_priv_b64: Option<String> = None;
-
-    if mode.uses_pq_auth() {
-        let (pk, sk) = backend.mldsa_keygen().context("ML-DSA keygen failed")?;
-        mldsa_pub_b64 = Some(base64::encode(pk.as_bytes()));
-        _mldsa_priv_b64 = Some(base64::encode(sk.as_bytes()));
-    }
-
-    // Build enrollment request JSON
-    let mut request_body = format!(
-        r#"{{"name":"{}","public_key":"{}""#,
-        name,
-        base64::encode(&x25519_pub)
-    );
-    if let Some(ref pq_pk) = pq_pub_b64 {
-        request_body.push_str(&format!(r#","pq_public_key":"{}""#, pq_pk));
-    }
-    if let Some(ref mldsa_pk) = mldsa_pub_b64 {
-        request_body.push_str(&format!(r#","mldsa_public_key":"{}""#, mldsa_pk));
-    }
-    request_body.push('}');
-
-    // Parse server URL
-    let url = server_url.trim_end_matches('/');
-    let url = if url.starts_with("http://") || url.starts_with("https://") {
-        url.to_string()
-    } else {
-        format!("http://{}", url)
-    };
-
-    // Extract host:port
-    let host_port = url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .to_string();
-
-    eprintln!("Enrolling '{}' with server {}...", name, host_port);
-
-    // Connect and send HTTP request
-    use std::io::{Read, Write as IoWrite};
-    use std::net::TcpStream;
-
-    let mut stream = TcpStream::connect(&host_port)
-        .with_context(|| format!("Failed to connect to enrollment server at {}", host_port))?;
-
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .ok();
-
-    let http_request = format!(
-        "POST /enroll HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        host_port, token, request_body.len(), request_body
-    );
-
-    stream
-        .write_all(http_request.as_bytes())
-        .context("Failed to send enrollment request")?;
-    stream.flush().context("flush")?;
-
-    // Read response
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .context("Failed to read enrollment response")?;
-
-    // Parse HTTP response (find the JSON body after headers)
-    let body = response
-        .split("\r\n\r\n")
-        .nth(1)
-        .or_else(|| response.split("\n\n").nth(1))
-        .unwrap_or(&response);
-
-    let enroll_response: serde_json::Value = serde_json::from_str(body)
-        .with_context(|| format!("Invalid enrollment response: {}", body))?;
-
-    if !enroll_response["success"].as_bool().unwrap_or(false) {
-        let err = enroll_response["error"].as_str().unwrap_or("unknown error");
-        anyhow::bail!("Enrollment failed: {}", err);
-    }
-
-    let assigned_ip = enroll_response["assigned_ip"].as_str().unwrap_or("?");
-    let client_config_template = enroll_response["client_config"]
-        .as_str()
-        .context("Missing client_config in response")?;
-
-    // Insert our private keys into the config
-    let final_config = client_config_template
-        .replace(
-            "# IMPORTANT: Add your private keys below\n# private_key = \"YOUR_X25519_PRIVATE_KEY\"",
-            &format!("private_key = \"{}\"", base64::encode(&x25519_priv)),
-        )
-        .replace(
-            "# pq_private_key = \"YOUR_MLKEM_PRIVATE_KEY\"",
-            &match pq_priv_b64 {
-                Some(ref k) => format!("pq_private_key = \"{}\"", k),
-                None => String::new(),
-            },
-        );
-
-    // Write config (contains the client's private key → owner-only, H3)
-    let config_path = output.join(format!("{}.toml", name));
-    write_secret_file(&config_path, final_config.as_bytes())
-        .with_context(|| format!("Failed to write config: {}", config_path.display()))?;
-
-    println!("\x1b[1;32m\u{2713} Enrolled successfully!\x1b[0m");
-    println!();
-    println!("  Name:        {}", name);
-    println!("  Assigned IP: {}", assigned_ip);
-    println!("  Config:      {}", config_path.display());
-    println!("  Mode:        {:?}", mode);
-    println!();
-    println!("Next steps:");
-    println!("  sudo dybervpn up -c {} -f", config_path.display());
 
     Ok(())
 }
@@ -2613,16 +2379,10 @@ fn cmd_sign_keygen(output: &Path, name: &str) -> Result<()> {
     let sk_path = output.join(format!("{}.mldsa.key", name));
     let pk_path = output.join(format!("{}.mldsa.pub", name));
 
-    // Write private key (raw bytes)
-    fs::write(&sk_path, sk.as_bytes())
+    // Write private key (raw bytes) owner-only from the first byte: 0600 at
+    // creation on Unix, restricted ACL on Windows, atomic (BRK-12).
+    write_secret_file(&sk_path, sk.as_bytes())
         .with_context(|| format!("Failed to write private key to {}", sk_path.display()))?;
-
-    // Set restrictive permissions on private key
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600))?;
-    }
 
     // Write public key (raw bytes)
     fs::write(&pk_path, pk.as_bytes())
@@ -2934,8 +2694,17 @@ fn resolve_peer_from_config(config_path: &Path, identifier: &str) -> Result<([u8
         }
     }
 
+    let identifier = identifier.trim();
+    if identifier.is_empty() {
+        anyhow::bail!("Peer identifier must not be empty");
+    }
     let id_lower = identifier.to_lowercase();
-    let mut matches: Vec<([u8; 32], String)> = Vec::new();
+
+    // Exact matches (name, full public key, exact IP/CIDR) win; only if there
+    // are none, fall back to name substring / key prefix. IPs never match by
+    // substring, so "10.0.0.2" cannot select 10.0.0.20.
+    let mut exact: Vec<([u8; 32], String)> = Vec::new();
+    let mut fuzzy: Vec<([u8; 32], String)> = Vec::new();
 
     for (i, peer) in config.peer.iter().enumerate() {
         // Prefer the structured `name` field; fall back to comment-based name
@@ -2945,30 +2714,33 @@ fn resolve_peer_from_config(config_path: &Path, identifier: &str) -> Result<([u8
                 .and_then(|n| if n.is_empty() { None } else { Some(n.as_str()) })
         });
 
-        let pk_bytes = base64::decode(&peer.public_key)
+        let Some(pk) = base64::decode(&peer.public_key)
             .ok()
-            .filter(|b| b.len() == 32);
-        let pk_hex = pk_bytes
-            .as_ref()
-            .map(|b| hex::encode(&b[..4]))
-            .unwrap_or_default();
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        else {
+            continue;
+        };
+        let pk_hex = hex::encode(&pk[..4]);
+        let display = name.unwrap_or("unnamed").to_string();
 
-        let matches_name = name
+        let exact_hit = name
+            .map(|n| n.eq_ignore_ascii_case(identifier))
+            .unwrap_or(false)
+            || peer.public_key == identifier
+            || peers::allowed_ips_match(&peer.allowed_ips, identifier);
+        let fuzzy_hit = name
             .map(|n| n.to_lowercase().contains(&id_lower))
-            .unwrap_or(false);
-        let matches_key =
-            peer.public_key.to_lowercase().starts_with(&id_lower) || pk_hex.starts_with(&id_lower);
-        let matches_ip = peer.allowed_ips.contains(identifier);
+            .unwrap_or(false)
+            || peer.public_key.to_lowercase().starts_with(&id_lower)
+            || pk_hex.starts_with(&id_lower);
 
-        if matches_name || matches_key || matches_ip {
-            if let Some(ref bytes) = pk_bytes {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(bytes);
-                let display = name.unwrap_or("unnamed").to_string();
-                matches.push((arr, display));
-            }
+        if exact_hit {
+            exact.push((pk, display));
+        } else if fuzzy_hit {
+            fuzzy.push((pk, display));
         }
     }
+    let matches = if exact.is_empty() { fuzzy } else { exact };
 
     match matches.len() {
         0 => anyhow::bail!(
@@ -3005,19 +2777,45 @@ fn parse_revocation_reason(s: &str) -> dybervpn_tunnel::revocation::RevocationRe
     }
 }
 
-/// Get the CRL path from config, with a sensible default
-fn get_crl_path(config_path: &Path) -> Result<PathBuf> {
+/// The CRL path configured in `[security] crl_path`, if any.
+fn configured_crl_path(config_path: &Path) -> Result<Option<PathBuf>> {
     let config_str = fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
+    Ok(config
+        .security
+        .crl_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from))
+}
 
-    if let Some(ref crl) = config.security.crl_path {
-        Ok(PathBuf::from(crl))
-    } else {
-        // Default: same directory as the config file
-        let dir = config_path.parent().unwrap_or(Path::new("."));
-        Ok(dir.join("revoked-keys.json"))
+/// The CRL path the tunnel daemon actually enforces. There is deliberately no
+/// default: the daemon only reads `[security] crl_path`, so writing a
+/// revocation anywhere else would report success while never being enforced
+/// (security audit BRK-8).
+fn get_crl_path(config_path: &Path) -> Result<PathBuf> {
+    let Some(path) = configured_crl_path(config_path)? else {
+        anyhow::bail!(
+            "No CRL configured: `[security] crl_path` is not set in {}.\n\
+             The tunnel only enforces revocations listed in that file, so a revocation \
+             written anywhere else would never take effect. Add, for example:\n\n  \
+             [security]\n  crl_path = \"/etc/dybervpn/revoked-keys.json\"\n\n\
+             to the server config, reload the tunnel (`dybervpn reload <interface>`), \
+             and run this command again.",
+            config_path.display()
+        );
+    };
+    if path.is_relative() {
+        eprintln!(
+            "Warning: crl_path '{}' is relative. This command resolves it against the \
+             current directory, but the daemon resolves it against its own working \
+             directory ('/' when running in the background). Use an absolute path.",
+            path.display()
+        );
     }
+    Ok(path)
 }
 
 /// Revoke a peer's key — adds to CRL, optionally triggers live disconnect via reload
@@ -3030,8 +2828,8 @@ fn cmd_revoke_key(
 ) -> Result<()> {
     use dybervpn_tunnel::revocation::{RevocationEngine, SecurityConfig as RevSecConfig};
 
-    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
     let crl_path = get_crl_path(config_path)?;
+    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
     let reason_enum = parse_revocation_reason(reason);
 
     if !skip_confirm {
@@ -3050,8 +2848,7 @@ fn cmd_revoke_key(
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
+            anyhow::bail!("Revocation cancelled — no changes made");
         }
     }
 
@@ -3060,7 +2857,13 @@ fn cmd_revoke_key(
         crl_path: Some(crl_path.to_string_lossy().to_string()),
         ..RevSecConfig::default()
     };
-    let mut engine = RevocationEngine::new(rev_cfg);
+    let mut engine = RevocationEngine::try_new(rev_cfg).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot use the revocation list {}: {}",
+            crl_path.display(),
+            e
+        )
+    })?;
 
     engine
         .revoke_key(&peer_key, Some(&peer_name), reason_enum, revoked_by)
@@ -3075,8 +2878,9 @@ fn cmd_revoke_key(
     println!("  CRL file:    {}", crl_path.display());
     println!();
     println!("The revocation takes effect:");
-    println!("  • Immediately for new handshake attempts (if daemon has [security] crl_path set)");
-    println!("  • On next CRL check for existing sessions (default: every 5 minutes)");
+    println!(
+        "  • On the daemon's next CRL check ([security] check_interval_secs, default 5 minutes)"
+    );
     println!("  • Immediately if you send a config reload:");
     println!("      dybervpn reload dvpn0");
     println!();
@@ -3099,8 +2903,8 @@ fn cmd_suspend_key(
 ) -> Result<()> {
     use dybervpn_tunnel::revocation::{RevocationEngine, SecurityConfig as RevSecConfig};
 
-    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
     let crl_path = get_crl_path(config_path)?;
+    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
 
     // Parse expiry: accept RFC 3339 or durations like "24h", "7d", "1w"
     let expires_rfc3339 = expires.map(|e| {
@@ -3144,7 +2948,13 @@ fn cmd_suspend_key(
         crl_path: Some(crl_path.to_string_lossy().to_string()),
         ..RevSecConfig::default()
     };
-    let mut engine = RevocationEngine::new(rev_cfg);
+    let mut engine = RevocationEngine::try_new(rev_cfg).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot use the revocation list {}: {}",
+            crl_path.display(),
+            e
+        )
+    })?;
 
     engine
         .suspend_key(&peer_key, Some(&peer_name), expires_str, revoked_by)
@@ -3180,8 +2990,8 @@ fn cmd_suspend_key(
 fn cmd_reinstate_key(config_path: &Path, peer_identifier: &str, skip_confirm: bool) -> Result<()> {
     use dybervpn_tunnel::revocation::{RevocationEngine, SecurityConfig as RevSecConfig};
 
-    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
     let crl_path = get_crl_path(config_path)?;
+    let (peer_key, peer_name) = resolve_peer_from_config(config_path, peer_identifier)?;
 
     // M5: reinstating un-revokes a key (a revocation rollback). Require explicit
     // confirmation so it cannot happen silently.
@@ -3197,8 +3007,7 @@ fn cmd_reinstate_key(config_path: &Path, peer_identifier: &str, skip_confirm: bo
         let mut input = String::new();
         std::io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
+            anyhow::bail!("Reinstatement cancelled — no changes made");
         }
     }
 
@@ -3206,7 +3015,13 @@ fn cmd_reinstate_key(config_path: &Path, peer_identifier: &str, skip_confirm: bo
         crl_path: Some(crl_path.to_string_lossy().to_string()),
         ..RevSecConfig::default()
     };
-    let mut engine = RevocationEngine::new(rev_cfg);
+    let mut engine = RevocationEngine::try_new(rev_cfg).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot use the revocation list {}: {}",
+            crl_path.display(),
+            e
+        )
+    })?;
 
     if !engine.is_revoked(&peer_key) {
         println!(
@@ -3238,7 +3053,20 @@ fn cmd_reinstate_key(config_path: &Path, peer_identifier: &str, skip_confirm: bo
 fn cmd_list_revoked(config_path: &Path, json: bool) -> Result<()> {
     use dybervpn_tunnel::revocation::{RevocationEngine, SecurityConfig as RevSecConfig};
 
-    let crl_path = get_crl_path(config_path)?;
+    // Without `[security] crl_path` nothing is enforced, so there is nothing
+    // to list (and no default file is consulted — BRK-8).
+    let Some(crl_path) = configured_crl_path(config_path)? else {
+        if json {
+            println!("[]");
+        } else {
+            println!(
+                "No CRL configured (`[security] crl_path` is not set in {}).",
+                config_path.display()
+            );
+            println!("Key revocation is not enforced for this server.");
+        }
+        return Ok(());
+    };
 
     if !crl_path.exists() {
         if json {
@@ -3254,7 +3082,13 @@ fn cmd_list_revoked(config_path: &Path, json: bool) -> Result<()> {
         crl_path: Some(crl_path.to_string_lossy().to_string()),
         ..RevSecConfig::default()
     };
-    let engine = RevocationEngine::new(rev_cfg);
+    let engine = RevocationEngine::try_new(rev_cfg).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot use the revocation list {}: {}",
+            crl_path.display(),
+            e
+        )
+    })?;
     let revoked = engine.list_revoked();
 
     if json {
@@ -3509,73 +3343,34 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
     let config_file: BrokerConfigFile =
         toml::from_str(&config_str).context("Failed to parse broker config TOML")?;
 
-    let section = &config_file.broker;
-
-    // Decode private key
-    let pk_bytes =
-        base64::decode(&section.private_key).context("Invalid base64 in broker private_key")?;
-    if pk_bytes.len() != 32 {
-        anyhow::bail!("Broker private_key must be 32 bytes");
-    }
-    let mut private_key = [0u8; 32];
-    private_key.copy_from_slice(&pk_bytes);
-
-    let listen_udp: SocketAddr = section
-        .listen_udp
-        .parse()
-        .context("Invalid listen_udp address")?;
-    let listen_control: SocketAddr = section
-        .listen_control
-        .parse()
-        .context("Invalid listen_control address")?;
-
-    // Resolve the fail-closed connector allowlist (security audit C3/C4).
-    let authorized_connectors = section
-        .authorized_connector
-        .iter()
-        .map(|c| c.resolve())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Invalid [[authorized_connector]] entry: {}", e))?;
-    if authorized_connectors.is_empty() {
+    // The broker crate decodes and validates the section itself: strict key
+    // and address decoding, the client allowlist (or explicit
+    // `allow_any_client`), a policy file (or explicit `allow_all_traffic`) and
+    // the keys the operating mode needs (security audit BRK-1).
+    let mut section = config_file.broker;
+    section.policy_file = section
+        .policy_file
+        .take()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+    let broker_config = BrokerConfig::from_section(&section)
+        .map_err(|e| anyhow::anyhow!("Invalid broker config {}: {}", config_path.display(), e))?;
+    broker_config.validate().map_err(|e| {
+        anyhow::anyhow!(
+            "Broker config {} rejected: {}\n\nSet `policy_file = \"/etc/dybervpn/broker-policy.json\"` \
+             and list clients in `authorized_clients` / `[[broker.authorized_client]]`; \
+             `allow_all_traffic = true` and `allow_any_client = true` deliberately disable \
+             those checks.",
+            config_path.display(),
+            e
+        )
+    })?;
+    if broker_config.authorized_connectors.is_empty() {
         tracing::warn!(
             "No [[authorized_connector]] entries configured — the Broker will reject ALL \
              connector registrations (fail-closed). Add authorized connectors to enable ZTNA."
         );
     }
-
-    // Resolve the optional client allowlist (security audit M10).
-    let authorized_clients =
-        dybervpn_broker::config::resolve_authorized_clients(&section.authorized_clients)
-            .map_err(|e| anyhow::anyhow!("Invalid authorized_clients entry: {}", e))?;
-    if authorized_clients.is_empty() {
-        tracing::warn!(
-            "No authorized_clients configured — the Broker accepts any non-revoked client. \
-             Set authorized_clients to restrict which clients may connect."
-        );
-    }
-
-    let broker_config = BrokerConfig {
-        listen_udp,
-        listen_control,
-        private_key,
-        authorized_connectors,
-        authorized_clients,
-        pq_private_key: section
-            .pq_private_key
-            .as_ref()
-            .and_then(|s| base64::decode(s).ok()),
-        mldsa_private_key: section
-            .mldsa_private_key
-            .as_ref()
-            .and_then(|s| base64::decode(s).ok()),
-        mode: section.mode,
-        policy_file: section.policy_file.as_ref().map(PathBuf::from),
-        crl_file: section.crl_file.as_ref().map(PathBuf::from),
-        audit_dir: section.audit_dir.as_ref().map(PathBuf::from),
-        max_clients: section.max_clients,
-        session_timeout: std::time::Duration::from_secs(section.session_timeout),
-        heartbeat_timeout: std::time::Duration::from_secs(section.heartbeat_timeout),
-    };
 
     // Build enterprise subsystems
     let policy = if let Some(ref path) = broker_config.policy_file {
@@ -3592,10 +3387,11 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
 
     let revocation = if let Some(ref path) = broker_config.crl_file {
         use dybervpn_tunnel::revocation::SecurityConfig as RevSecConfig;
-        RevocationEngine::new(RevSecConfig {
+        RevocationEngine::try_new(RevSecConfig {
             crl_path: Some(path.to_string_lossy().to_string()),
             ..RevSecConfig::default()
         })
+        .map_err(|e| anyhow::anyhow!("Cannot use the revocation list {}: {}", path.display(), e))?
     } else {
         RevocationEngine::disabled()
     };
@@ -3636,36 +3432,172 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{token_fingerprint, write_secret_file};
+    use super::{cmd_add_peer, cmd_remove_peer, get_crl_path, Config};
+    use std::path::PathBuf;
 
-    #[test]
-    fn token_fingerprint_is_stable_and_hides_secret() {
-        let fp = token_fingerprint("super-secret-token");
-        assert_eq!(fp.len(), 16, "8-byte SHA-256 prefix as hex");
-        assert_eq!(fp, token_fingerprint("super-secret-token"));
-        assert_ne!(fp, token_fingerprint("different-token"));
-        assert!(!fp.contains("secret"));
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dybervpn-cli-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A valid hybrid-mode server config with one existing (multi-CIDR) peer
+    /// followed by [security] and [audit] sections. Returns (config text,
+    /// server ML-KEM public key b64).
+    fn hybrid_server_config() -> (String, String) {
+        let backend = dybervpn_protocol::select_backend();
+        let (_, x_priv) = backend.x25519_keygen().unwrap();
+        let (pq_pub, pq_priv) = backend.mlkem_keygen().unwrap();
+        let (peer_x_pub, _) = backend.x25519_keygen().unwrap();
+        let (peer_pq_pub, _) = backend.mlkem_keygen().unwrap();
+        let cfg = format!(
+            "[interface]\n\
+             name = \"dvpn0\"\n\
+             private_key = \"{}\"\n\
+             pq_private_key = \"{}\"\n\
+             listen_port = 51820\n\
+             address = \"10.0.0.1/24\"\n\
+             mode = \"hybrid\"\n\
+             \n\
+             # Peer: alice (added 2026-01-01 00:00)\n\
+             [[peer]]\n\
+             public_key = \"{}\"\n\
+             pq_public_key = \"{}\"\n\
+             allowed_ips = \"192.168.9.0/24, 10.0.0.2/32\"\n\
+             \n\
+             [security]\n\
+             crl_path = \"/etc/dybervpn/revoked-keys.json\"\n\
+             \n\
+             [audit]\n\
+             enabled = false\n",
+            base64::encode(x_priv),
+            base64::encode(pq_priv.as_bytes()),
+            base64::encode(peer_x_pub),
+            base64::encode(peer_pq_pub.as_bytes()),
+        );
+        (cfg, base64::encode(pq_pub.as_bytes()))
     }
 
     #[test]
-    fn write_secret_file_writes_contents_and_restricts_perms() {
-        let dir = std::env::temp_dir().join(format!("dybervpn-cli-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("secret.toml");
+    fn add_then_remove_peer_round_trip_keeps_other_sections() {
+        let dir = temp_dir("addrm");
+        let server = dir.join("server.toml");
+        let (cfg, server_pq_pub) = hybrid_server_config();
+        std::fs::write(&server, &cfg).unwrap();
 
-        write_secret_file(&path, b"private_key = \"x\"\n").unwrap();
+        cmd_add_peer(&server, "laptop", "203.0.113.5:51820", &dir).unwrap();
+
+        // Server config: still valid, new peer got the first free IP (.2 is
+        // taken via the second CIDR of alice's allowed_ips), sections kept.
+        let s = Config::from_file(&server).unwrap();
+        assert_eq!(s.peer.len(), 2);
+        assert_eq!(s.peer[1].allowed_ips, "10.0.0.3/32");
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "private_key = \"x\"\n"
+            s.security.crl_path.as_deref(),
+            Some("/etc/dybervpn/revoked-keys.json")
         );
 
-        // H3: the file must be owner-only on Unix.
+        // Client config: valid, and carries the server's real ML-KEM public key.
+        let client_path = dir.join("laptop.toml");
+        let c = Config::from_file(&client_path).unwrap();
+        assert_eq!(c.interface.address, "10.0.0.3/24");
+        assert_eq!(
+            c.peer[0].pq_public_key.as_deref(),
+            Some(server_pq_pub.as_str())
+        );
+        assert_eq!(c.peer[0].endpoint.as_deref(), Some("203.0.113.5:51820"));
+        assert_eq!(c.peer[0].allowed_ips, "10.0.0.0/24");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "secret file must be 0600");
+            let mode = std::fs::metadata(&client_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
+
+        // Duplicate names are refused.
+        assert!(cmd_add_peer(&server, "laptop", "203.0.113.5:51820", &dir).is_err());
+
+        // Remove the new peer (the last [[peer]] before EOF) and then alice
+        // (followed by [security]/[audit]): those sections must survive.
+        cmd_remove_peer(&server, "laptop", true).unwrap();
+        cmd_remove_peer(&server, "10.0.0.2", true).unwrap();
+        let s = Config::from_file(&server).unwrap();
+        assert!(s.peer.is_empty());
+        assert_eq!(
+            s.security.crl_path.as_deref(),
+            Some("/etc/dybervpn/revoked-keys.json")
+        );
+        let text = std::fs::read_to_string(&server).unwrap();
+        assert!(text.contains("[audit]"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&server).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "rewritten server config must be 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_peer_rejects_injection_and_traversal() {
+        let dir = temp_dir("addbad");
+        let server = dir.join("server.toml");
+        let (cfg, _) = hybrid_server_config();
+        std::fs::write(&server, &cfg).unwrap();
+
+        for name in [
+            "evil\n[[peer]]\npublic_key = \"x\"",
+            "../escape",
+            ".hidden",
+            "a b",
+        ] {
+            assert!(cmd_add_peer(&server, name, "203.0.113.5:51820", &dir).is_err());
+        }
+        for endpoint in [
+            "1.2.3.4:51820\"\nallowed_ips = \"0.0.0.0/0",
+            "vpn.example.com",
+            "1.2.3.4",
+        ] {
+            assert!(cmd_add_peer(&server, "ok-name", endpoint, &dir).is_err());
+        }
+        // Nothing was written.
+        assert_eq!(std::fs::read_to_string(&server).unwrap(), cfg);
+        assert!(!dir.join("ok-name.toml").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_lifecycle_requires_configured_crl_path() {
+        let dir = temp_dir("crl");
+        let with = dir.join("with.toml");
+        let without = dir.join("without.toml");
+        let (cfg, _) = hybrid_server_config();
+        std::fs::write(&with, &cfg).unwrap();
+        std::fs::write(
+            &without,
+            cfg.replace("crl_path = \"/etc/dybervpn/revoked-keys.json\"\n", ""),
+        )
+        .unwrap();
+
+        assert_eq!(
+            get_crl_path(&with).unwrap(),
+            PathBuf::from("/etc/dybervpn/revoked-keys.json")
+        );
+        let err = get_crl_path(&without).unwrap_err().to_string();
+        assert!(err.contains("crl_path"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,8 @@
 # DyberVPN Security Scanning
 # Copyright 2026 Dyber, Inc.
+#
+# Both jobs are blocking. The Semgrep image is pinned by tag + digest; bump
+# both together when updating it.
 
 name: Security Scan
 
@@ -11,16 +14,25 @@ on:
     - cron: '0 0 * * 1'  # Weekly on Monday
   workflow_dispatch: {}
 
+permissions:
+  contents: read # checkout only; jobs that need more ask for it
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   semgrep:
     name: Semgrep SAST
     runs-on: ubuntu-latest
     container:
-      image: semgrep/semgrep
+      image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     # Only run if token is configured, otherwise skip gracefully
     if: ${{ vars.SEMGREP_ENABLED == 'true' || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run Semgrep
         run: semgrep ci --config auto
         env:
@@ -30,11 +42,12 @@ jobs:
   semgrep-local:
     name: Semgrep (Local)
     runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     if: ${{ vars.SEMGREP_ENABLED != 'true' }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Semgrep
-        run: pip install semgrep
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run Semgrep (local rules)
         run: semgrep scan --config auto --error --exclude='boringtun/' .
-        continue-on-error: true

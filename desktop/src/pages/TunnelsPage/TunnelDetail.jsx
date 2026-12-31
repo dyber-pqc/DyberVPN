@@ -1,32 +1,27 @@
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "../../lib/tauri";
+import { invoke, isTauri } from "../../lib/tauri";
 import { ShieldIcon } from "../../components/ShieldIcon";
 import styles from "./TunnelDetail.module.css";
 
 export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnection, settings, uptime, traffic, logs, setLogs }) {
   const [tab, setTab] = useState("status");
   const [peers, setPeers] = useState([]);
+  const [peersError, setPeersError] = useState(null);
   const [peerLatency, setPeerLatency] = useState(null);
   const latencyTimer = useRef(null);
 
   // Fetch peers when tunnel changes
   useEffect(() => {
+    setPeersError(null);
     if (!tunnel?.configPath) { setPeers([]); return; }
     let cancelled = false;
     (async () => {
       try {
         const result = await invoke("get_peers", { configPath: tunnel.configPath });
-        if (!cancelled && Array.isArray(result)) setPeers(result);
-      } catch (_) {
-        // Demo fallback
-        if (!cancelled) setPeers([{
-          index: 0,
-          public_key: tunnel.endpoint?.split(":")[0] || "peer",
-          pq_public_key: null,
-          allowed_ips: "10.200.200.0/24",
-          endpoint: tunnel.endpoint,
-          keepalive: 25,
-        }]);
+        if (!cancelled) setPeers(Array.isArray(result) ? result : []);
+      } catch (e) {
+        // Never invent peers for a real tunnel: show why they could not be read.
+        if (!cancelled) { setPeers([]); setPeersError(String(e)); }
       }
     })();
     return () => { cancelled = true; };
@@ -41,8 +36,7 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
         const ms = await invoke("ping_endpoint", { host: tunnel.endpoint });
         if (!cancelled && ms != null) setPeerLatency(ms);
       } catch (_) {
-        // Demo fallback
-        if (!cancelled) setPeerLatency(Math.floor(Math.random() * 20 + 5));
+        if (!cancelled && !isTauri()) setPeerLatency(Math.floor(Math.random() * 20 + 5));
       }
     };
     pollLatency();
@@ -83,8 +77,7 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
           {connecting ? "Performing PQ handshake\u2026" : isConnected ? "Quantum-Secure Tunnel Active" : "Not Connected"}
         </div>
         <div className={styles.tunnelInfo}>
-          {tunnel.name} {"\u2022"} {tunnel.endpoint} {"\u2022"} {tunnel.mode.toUpperCase()}
-          {isConnected && settings.killSwitch && <span className={styles.killSwitchLabel}> {"\u2022"} KILL SWITCH</span>}
+          {tunnel.name} {"\u2022"} {tunnel.endpoint} {"\u2022"} {String(tunnel.mode || "").toUpperCase()}
         </div>
       </div>
 
@@ -114,7 +107,7 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
               <div className={styles.cryptoFields}>
                 {[
                   { label: "KEY EXCHANGE", value: tunnel.mode === "classic" ? "X25519" : "ML-KEM-768 + X25519" },
-                  { label: "AUTH", value: tunnel.mode === "pqonly" ? "ML-DSA-65" : "Ed25519" },
+                  { label: "AUTH", value: tunnel.mode === "pqonly" ? "ML-DSA-65" : "X25519 static (Noise IK)" },
                   { label: "CIPHER", value: "ChaCha20-Poly1305" },
                 ].map(c => (
                   <div key={c.label}>
@@ -128,26 +121,8 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
                   background: isConnected ? "rgba(52,211,153,0.1)" : "rgba(107,114,128,0.1)",
                   color: isConnected ? "#34d399" : "#6b7280",
                   border: `1px solid ${isConnected ? "rgba(52,211,153,0.2)" : "rgba(107,114,128,0.2)"}`,
-                }}>{isConnected ? "\u25CF" : "\u25CB"} FIPS 203/204</div>
-                {settings.killSwitch && <div className={styles.badge} style={{
-                  background: "rgba(245,158,11,0.1)", color: "#f59e0b",
-                  border: "1px solid rgba(245,158,11,0.2)",
-                }}>{"\uD83D\uDD12"} KILL SWITCH</div>}
+                }}>{isConnected ? "\u25CF" : "\u25CB"} {tunnel.mode === "classic" ? "CLASSICAL" : tunnel.mode === "pqonly" ? "FIPS 203/204 ALGORITHMS" : "FIPS 203 ALGORITHM"}</div>
               </div>
-            </div>
-            <div className={styles.featureTags}>
-              {[
-                settings.killSwitch && { label: "Kill Switch", color: "#f59e0b" },
-                settings.dnsLeakProtection && { label: "DNS Protection", color: "#38bdf8" },
-                settings.alwaysOn && { label: "Always-On", color: "#34d399" },
-                settings.splitTunnel && { label: "Split Tunnel", color: "#a78bfa" },
-                settings.lockdownMode && { label: "Lockdown", color: "#ef4444" },
-              ].filter(Boolean).map(f => (
-                <span key={f.label} className={styles.featureTag} style={{
-                  background: `${f.color}10`, color: f.color,
-                  border: `1px solid ${f.color}30`,
-                }}>{"\u2713"} {f.label}</span>
-              ))}
             </div>
           </div>
         )}
@@ -173,14 +148,17 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
         {tab === "peers" && (
           <div className={styles.peersAnim}>
             <div className={styles.peersHeader}>
-              <div className={styles.peersLabel}>CONFIGURED PEERS ({isConnected ? peers.length : 0} / {peers.length})</div>
+              <div className={styles.peersLabel}>CONFIGURED PEERS ({peers.length})</div>
               <div className={styles.peersBadge} style={{
                 background: isConnected ? "rgba(52,211,153,0.1)" : "rgba(107,114,128,0.1)",
                 color: isConnected ? "#34d399" : "#6b7280",
                 border: `1px solid ${isConnected ? "rgba(52,211,153,0.2)" : "rgba(107,114,128,0.2)"}`,
-              }}>{isConnected ? "\u25CF ALL HEALTHY" : "\u25CB OFFLINE"}</div>
+              }}>{isConnected ? "\u25CF TUNNEL UP" : "\u25CB OFFLINE"}</div>
             </div>
-            {peers.length === 0 && (
+            {peersError && (
+              <div className={styles.logsEmpty}>Could not read peers: {peersError}</div>
+            )}
+            {!peersError && peers.length === 0 && (
               <div className={styles.logsEmpty}>No peers configured.</div>
             )}
             {peers.map((peer, pi) => {
@@ -233,27 +211,24 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
 
         {tab === "config" && (
           <div className={styles.configBlock}>
-            <div><span className={styles.configComment}># {tunnel.name}</span></div>
+            <div><span className={styles.configComment}># {tunnel.name} (private keys are never shown)</span></div>
             <div style={{ height: 6 }} />
             <div><span className={styles.configSection}>[interface]</span></div>
-            <div>name = <span className={styles.configString}>"dvpn0"</span></div>
+            <div>name = <span className={styles.configString}>"{tunnel.interfaceName || "dvpn0"}"</span></div>
             <div>mode = <span className={styles.configString}>"{tunnel.mode}"</span></div>
-            <div>address = <span className={styles.configString}>"10.200.200.2/24"</span></div>
+            {tunnel.address && <div>address = <span className={styles.configString}>"{tunnel.address}"</span></div>}
             <div>private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>
-            <div>pq_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>
+            {tunnel.mode !== "classic" && <div>pq_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
             {tunnel.mode === "pqonly" && <div>mldsa_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
-            <div style={{ height: 6 }} />
-            <div><span className={styles.configSection}>[[peer]]</span></div>
-            <div>endpoint = <span className={styles.configString}>"{tunnel.endpoint}"</span></div>
-            <div>allowed_ips = <span className={styles.configString}>"10.200.200.0/24"</span></div>
-            <div>persistent_keepalive = <span className={styles.configNumber}>25</span></div>
-            {settings.splitTunnel && <>
-              <div style={{ height: 6 }} />
-              <div><span className={styles.configComment}># Split tunnel routes</span></div>
-              {settings.splitTunnelRules.split("\n").filter(Boolean).map((r, i) => (
-                <div key={i}>allowed_ips = <span className={styles.configString}>"{r.trim()}"</span></div>
-              ))}
-            </>}
+            {(peers.length > 0 ? peers : [{ index: 0, endpoint: tunnel.endpoint }]).map(p => (
+              <div key={p.index}>
+                <div style={{ height: 6 }} />
+                <div><span className={styles.configSection}>[[peer]]</span></div>
+                {p.endpoint && <div>endpoint = <span className={styles.configString}>"{p.endpoint}"</span></div>}
+                {p.allowed_ips && <div>allowed_ips = <span className={styles.configString}>"{p.allowed_ips}"</span></div>}
+                {p.keepalive != null && <div>persistent_keepalive = <span className={styles.configNumber}>{p.keepalive}</span></div>}
+              </div>
+            ))}
             {tunnel.configPath && (
               <div className={styles.configSource}>
                 <span className={styles.configComment}># Source: {tunnel.configPath}</span>

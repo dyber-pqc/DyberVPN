@@ -1,19 +1,24 @@
 // DyberVPN — Persistent store wrapper
 // Copyright 2026 Dyber, Inc.
 //
-// Uses @tauri-apps/plugin-store in Tauri, falls back to localStorage in browser.
+// In Tauri, settings live in a fixed file managed by the app's own
+// `settings_get` / `settings_set` commands (the store plugin let the webview
+// pick arbitrary file paths). In a plain browser it falls back to localStorage.
+
+import { invoke, isTauri } from "./tauri";
 
 let _store = null;
 
 async function getStore() {
   if (_store) return _store;
-  try {
-    if (window.__TAURI_INTERNALS__) {
-      const { load } = await import("@tauri-apps/plugin-store");
-      _store = await load("dybervpn-settings.json", { autoSave: true });
-      return _store;
-    }
-  } catch (_) {}
+  if (isTauri()) {
+    _store = {
+      get: async (key) => (await invoke("settings_get", { key })) ?? undefined,
+      set: async (key, value) => { await invoke("settings_set", { key, value }); },
+      save: async () => {},
+    };
+    return _store;
+  }
   // Fallback: localStorage wrapper with same API shape
   _store = {
     get: async (key) => {
@@ -31,9 +36,11 @@ async function getStore() {
 // ─── Settings ────────────────────────────────────────────
 
 const DEFAULT_SETTINGS = {
-  killSwitch: true, dnsLeakProtection: true, splitTunnel: false,
+  // Protections the client does not enforce yet default to off so the UI
+  // never implies they are active (see "NOT YET ENFORCED" in Settings).
+  killSwitch: false, dnsLeakProtection: false, splitTunnel: false,
   splitTunnelRules: "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16",
-  alwaysOn: true, autoConnect: false, lockdownMode: false,
+  alwaysOn: false, autoConnect: false, lockdownMode: false,
   mtu: "1420", listenPort: "51820", keepalive: "25",
   cryptoBackend: "auto", preferredMode: "hybrid", keyRotationInterval: "120",
   logLevel: "info", exportFormat: "syslog", autoUpdate: true,
@@ -64,22 +71,33 @@ export async function saveSettings(settings) {
 
 // ─── Tunnels ─────────────────────────────────────────────
 
-const DEFAULT_TUNNELS = [
+// Sample tunnels shown only in browser demo mode. A real installation starts
+// empty: these point at config files that do not exist on the user's machine.
+const DEMO_TUNNELS = [
   { id: "production-dc", name: "Production DC", endpoint: "10.200.200.1:51820", mode: "hybrid", status: "disconnected", configPath: "/etc/dybervpn/prod.toml" },
   { id: "dev-staging", name: "Dev Staging", endpoint: "10.200.201.1:51820", mode: "pqonly", status: "disconnected", configPath: "/etc/dybervpn/staging.toml" },
   { id: "office-gw", name: "Office Gateway", endpoint: "10.200.202.1:51820", mode: "hybrid", status: "disconnected", configPath: "/etc/dybervpn/office.toml" },
 ];
 
+const isDemoTunnel = (t) =>
+  DEMO_TUNNELS.some(d => d.id === t?.id && d.configPath === t?.configPath);
+
 export async function loadTunnels() {
+  const tauri = !!window.__TAURI_INTERNALS__;
   try {
     const store = await getStore();
     const saved = await store.get("tunnels");
-    if (Array.isArray(saved) && saved.length > 0) {
-      // Always reset status to disconnected on load (process isn't running after restart)
-      return saved.map(t => ({ ...t, status: "disconnected" }));
+    if (Array.isArray(saved)) {
+      // Earlier versions persisted the demo samples into real installs on first
+      // launch; drop them so users are not offered tunnels that cannot work.
+      const real = tauri ? saved.filter(t => t && typeof t === "object" && !isDemoTunnel(t)) : saved;
+      if (real.length > 0 || tauri) {
+        // Always reset status to disconnected on load (process isn't running after restart)
+        return real.map(t => ({ ...t, status: "disconnected" }));
+      }
     }
   } catch (_) {}
-  return DEFAULT_TUNNELS.map(t => ({ ...t }));
+  return tauri ? [] : DEMO_TUNNELS.map(t => ({ ...t }));
 }
 
 export async function saveTunnels(tunnels) {

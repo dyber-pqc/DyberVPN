@@ -59,7 +59,6 @@ pub struct HybridInitiatorState {
 }
 
 /// State for a hybrid handshake in progress (responder side)
-#[derive(Debug)]
 pub struct HybridResponderState {
     /// ML-KEM ciphertext we'll send
     pub pq_ciphertext: [u8; MLKEM_CIPHERTEXT_SIZE],
@@ -69,6 +68,18 @@ pub struct HybridResponderState {
     pub mldsa_signature: Option<Vec<u8>>,
     /// PQ state for transcript management
     pub pq_state: HybridHandshakeState,
+}
+
+// Hand-written so the ML-KEM shared secret never reaches logs (audit CRYPTO-8).
+impl std::fmt::Debug for HybridResponderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridResponderState")
+            .field("pq_ciphertext_len", &self.pq_ciphertext.len())
+            .field("pq_shared_secret", &"<redacted>")
+            .field("has_mldsa_signature", &self.mldsa_signature.is_some())
+            .field("pq_state", &self.pq_state)
+            .finish()
+    }
 }
 
 impl HybridInitiatorState {

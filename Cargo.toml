@@ -74,6 +74,10 @@ anyhow = "1.0"
 
 # Network
 socket2 = { version = "0.5", features = ["all"] }
+# TLS client for `dybervpn enroll` (security audit BRK-3/H6). `ring` provider
+# only — no aws-lc — so the musl / aarch64 cross builds keep working.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 ip_network = "0.4"
 ip_network_table = "0.2"
 

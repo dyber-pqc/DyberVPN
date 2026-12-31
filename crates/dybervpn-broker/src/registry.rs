@@ -16,6 +16,10 @@ struct RouteEntry {
     prefix: u8,
     /// Connector's X25519 public key
     connector_key: [u8; 32],
+    /// Control-plane connection that registered this route (None for routes
+    /// registered outside the control plane). Used so that only the owning
+    /// connection can unregister them (security audit BRK-2).
+    owner: Option<u64>,
 }
 
 /// Service registry: maps destination IPs to the Connector that serves them
@@ -32,9 +36,20 @@ impl ServiceRegistry {
         }
     }
 
-    /// Register routes for a Connector
+    /// Register routes for a Connector (not tied to a control connection)
     pub fn register(&self, connector_key: [u8; 32], routes: &[(IpAddr, u8)]) {
-        let mut table = self.routes.write().unwrap();
+        self.register_inner(connector_key, routes, None);
+    }
+
+    /// Register routes for a Connector on behalf of control connection
+    /// `owner`. Any existing routes for the key are replaced; the caller must
+    /// already have checked that `owner` is allowed to (re-)register the key.
+    pub fn register_owned(&self, connector_key: [u8; 32], routes: &[(IpAddr, u8)], owner: u64) {
+        self.register_inner(connector_key, routes, Some(owner));
+    }
+
+    fn register_inner(&self, connector_key: [u8; 32], routes: &[(IpAddr, u8)], owner: Option<u64>) {
+        let mut table = self.routes.write().unwrap_or_else(|p| p.into_inner());
 
         // Remove any existing routes for this connector first
         table.retain(|e| e.connector_key != connector_key);
@@ -45,6 +60,7 @@ impl ServiceRegistry {
                 network,
                 prefix,
                 connector_key,
+                owner,
             });
         }
 
@@ -59,9 +75,21 @@ impl ServiceRegistry {
         );
     }
 
-    /// Remove all routes for a Connector
+    /// Remove only the routes for `connector_key` that were registered by
+    /// control connection `owner` (security audit BRK-2: a connection that
+    /// does not own a registration can never tear it down). Returns the number
+    /// of routes removed.
+    pub fn unregister_owned(&self, connector_key: &[u8; 32], owner: u64) -> usize {
+        let mut table = self.routes.write().unwrap_or_else(|p| p.into_inner());
+        let before = table.len();
+        table.retain(|e| !(&e.connector_key == connector_key && e.owner == Some(owner)));
+        before - table.len()
+    }
+
+    /// Remove all routes for a Connector regardless of owner (used when the
+    /// peer itself is reaped or evicted).
     pub fn unregister(&self, connector_key: &[u8; 32]) {
-        let mut table = self.routes.write().unwrap();
+        let mut table = self.routes.write().unwrap_or_else(|p| p.into_inner());
         let before = table.len();
         table.retain(|e| &e.connector_key != connector_key);
         let removed = before - table.len();
@@ -76,7 +104,7 @@ impl ServiceRegistry {
 
     /// Find the Connector that serves a given destination IP (longest-prefix-match)
     pub fn lookup(&self, dst_ip: IpAddr) -> Option<[u8; 32]> {
-        let table = self.routes.read().unwrap();
+        let table = self.routes.read().unwrap_or_else(|p| p.into_inner());
         // Routes are already sorted by prefix length descending,
         // so the first match is the longest prefix match
         for entry in table.iter() {
@@ -89,12 +117,12 @@ impl ServiceRegistry {
 
     /// Number of registered routes
     pub fn route_count(&self) -> usize {
-        self.routes.read().unwrap().len()
+        self.routes.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Number of unique connectors
     pub fn connector_count(&self) -> usize {
-        let table = self.routes.read().unwrap();
+        let table = self.routes.read().unwrap_or_else(|p| p.into_inner());
         let mut keys: Vec<[u8; 32]> = table.iter().map(|e| e.connector_key).collect();
         keys.sort();
         keys.dedup();
@@ -223,5 +251,26 @@ mod tests {
             registry.lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             None,
         );
+    }
+
+    /// BRK-2: only the owning control connection can unregister its routes.
+    #[test]
+    fn test_unregister_owned_checks_owner() {
+        let registry = ServiceRegistry::new();
+        let key = [5u8; 32];
+        let net = (IpAddr::V4(Ipv4Addr::new(10, 7, 0, 0)), 16);
+        registry.register_owned(key, &[net], 1);
+
+        // A different connection cannot remove the routes.
+        assert_eq!(registry.unregister_owned(&key, 2), 0);
+        assert_eq!(registry.route_count(), 1);
+        assert_eq!(
+            registry.lookup(IpAddr::V4(Ipv4Addr::new(10, 7, 1, 1))),
+            Some(key)
+        );
+
+        // The owner can.
+        assert_eq!(registry.unregister_owned(&key, 1), 1);
+        assert_eq!(registry.route_count(), 0);
     }
 }

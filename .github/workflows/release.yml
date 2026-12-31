@@ -1,5 +1,20 @@
 # DyberVPN Release Pipeline
 # Copyright 2026 Dyber, Inc.
+#
+# Flow (each arrow is a `needs:` edge; nothing is published unless every
+# required job succeeds):
+#
+#   verify (tests + clippy) ─────────────────────────────────┐
+#   build-binaries (no secrets) ──┬─> sign (ML-DSA key only) ─┼─> publish (contents: write) ─> docker (packages: write)
+#   build-musl (best-effort) ─────┘                           │
+#
+# - Build jobs never see a secret.
+# - `sign` is the only job that receives MLDSA_SIGNING_KEY. It does not
+#   compile repository code: it runs the dybervpn binary produced by
+#   build-binaries, signs every tarball plus SHA256SUMS.txt, and verifies each
+#   signature against the committed release-signing.mldsa.pub.
+# - A missing key or any signing/verification error fails the release.
+# - No build caches are restored here (cache-poisoning hardening).
 
 name: Release
 
@@ -8,15 +23,49 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read # checkout only; jobs that need more ask for it
+
+# Never cancel a release that is already running for the same tag.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: write
-  packages: write
-
 jobs:
-  # Build binaries for each platform
+  # CI gate for the tagged commit
+  verify:
+    name: Verify (test + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate tag format
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # vX.Y.Z or vX.Y.Z.W (as used by earlier releases), optional -prerelease
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+(\.[0-9]+){2,3}(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag '$REF_NAME' is not of the form vX.Y.Z[.W][-pre]"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious -W clippy::style -W clippy::complexity -W clippy::perf
+
+      - name: Test
+        run: cargo test --workspace --release --locked
+
+  # Build binaries for each platform (no secrets)
   build-binaries:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -26,15 +75,16 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            artifact: dybervpn
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            artifact: dybervpn
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Install cross-compilation tools
@@ -43,224 +93,318 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} --bin dybervpn
         env:
+          TARGET: ${{ matrix.target }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "$TARGET" --bin dybervpn
 
       - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/${{ matrix.artifact }} dist/
-          cp README.md dist/
-          [ -f LICENSE ] && cp LICENSE dist/ || true
-          [ -f LICENSE.md ] && cp LICENSE.md dist/ || true
-          [ -f CHANGELOG.md ] && cp CHANGELOG.md dist/ || true
-          cd dist
-          tar -czf ../dybervpn-${VERSION}-${{ matrix.target }}.tar.gz *
+          cp "target/${TARGET}/release/dybervpn" dist/
+          cp README.md LICENSE LICENSE.md CHANGELOG.md dist/
+          (cd dist && tar -czf "../dybervpn-${VERSION}-${TARGET}.tar.gz" -- *)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dybervpn-${{ matrix.target }}
           path: dybervpn-*.tar.gz
+          if-no-files-found: error
 
-  # musl static build (best-effort — does not block release)
+  # musl static build. Best-effort: it is not an expected release artifact and
+  # does not block the release (it currently fails to compile, see the libc
+  # ioctl request type in crates/dybervpn-tunnel/src/linux.rs). When it does
+  # build, sign/publish pick it up because they wait for this job.
   build-musl:
     name: Build (x86_64-unknown-linux-musl)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
 
       - name: Install musl tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev pkg-config
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: x86_64-unknown-linux-musl
+          sudo apt-get install -y musl-tools musl-dev
 
       - name: Build
-        run: cargo build --release --target x86_64-unknown-linux-musl --bin dybervpn
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl --bin dybervpn
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           AR_x86_64_unknown_linux_musl: ar
 
       - name: Package
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/dybervpn dist/
-          cp README.md dist/
-          [ -f LICENSE ] && cp LICENSE dist/ || true
-          [ -f LICENSE.md ] && cp LICENSE.md dist/ || true
-          [ -f CHANGELOG.md ] && cp CHANGELOG.md dist/ || true
-          cd dist
-          tar -czf ../dybervpn-${VERSION}-x86_64-unknown-linux-musl.tar.gz *
+          cp README.md LICENSE LICENSE.md CHANGELOG.md dist/
+          (cd dist && tar -czf "../dybervpn-${VERSION}-x86_64-unknown-linux-musl.tar.gz" -- *)
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dybervpn-x86_64-unknown-linux-musl
           path: dybervpn-*.tar.gz
+          if-no-files-found: error
 
-  # Build and push Docker image (non-blocking — GHCR may not be configured)
+  # PQ-sign release artifacts with ML-DSA-65. The only job with the signing key.
+  sign:
+    name: PQ Sign Artifacts
+    needs: [build-binaries, build-musl]
+    if: ${{ !cancelled() && needs.build-binaries.result == 'success' }}
+    runs-on: ubuntu-latest
+    # Store MLDSA_SIGNING_KEY as a secret of this environment and restrict the
+    # environment to `v*` tags so no other ref can read the key.
+    environment: release-signing
+    steps:
+      # Only the public key is needed (to verify the signatures we produce).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: release-signing.mldsa.pub
+          sparse-checkout-cone-mode: false
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dybervpn-*
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Extract signing tool from the x86_64 build
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
+          mkdir -p "$RUNNER_TEMP/signer"
+          tar -xzf "artifacts/dybervpn-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/signer" dybervpn
+          "$RUNNER_TEMP/signer/dybervpn" version
+
+      - name: Generate checksums
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          sha256sum dybervpn-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: PQ-sign artifacts with ML-DSA-65
+        env:
+          MLDSA_SIGNING_KEY_B64: ${{ secrets.MLDSA_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MLDSA_SIGNING_KEY_B64}" ]; then
+            echo "::error::MLDSA_SIGNING_KEY secret is not configured; refusing to publish an unsigned release"
+            exit 1
+          fi
+          KEY="$RUNNER_TEMP/signing.mldsa.key"
+          trap 'shred -u "$KEY" 2>/dev/null || rm -f "$KEY"' EXIT
+          ( umask 077; printf '%s' "$MLDSA_SIGNING_KEY_B64" | base64 -d > "$KEY" )
+          SIGNER="$RUNNER_TEMP/signer/dybervpn"
+          for f in artifacts/dybervpn-*.tar.gz artifacts/SHA256SUMS.txt; do
+            echo "Signing: $f"
+            "$SIGNER" sign "$f" --key "$KEY"
+          done
+
+      - name: Verify signatures against the published public key
+        run: |
+          set -euo pipefail
+          SIGNER="$RUNNER_TEMP/signer/dybervpn"
+          for f in artifacts/dybervpn-*.tar.gz artifacts/SHA256SUMS.txt; do
+            test -s "$f.sig.mldsa"
+            "$SIGNER" verify "$f" --key release-signing.mldsa.pub
+          done
+
+      - name: Upload signatures and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signatures
+          path: |
+            artifacts/*.sig.mldsa
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+
+  # Create the GitHub Release with all artifacts
+  publish:
+    name: Publish Release
+    needs: [verify, build-binaries, build-musl, sign]
+    if: >-
+      ${{ !cancelled()
+      && needs.verify.result == 'success'
+      && needs.build-binaries.result == 'success'
+      && needs.sign.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release / upload assets
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts/
+          merge-multiple: true
+
+      - name: Check expected artifacts, checksums and signatures
+        working-directory: artifacts
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            f="dybervpn-${VERSION}-${target}.tar.gz"
+            test -s "$f" || { echo "::error::missing release artifact $f"; exit 1; }
+          done
+          test -s SHA256SUMS.txt || { echo "::error::missing SHA256SUMS.txt"; exit 1; }
+          sha256sum -c SHA256SUMS.txt
+          # Every tarball must be listed in SHA256SUMS.txt and be signed.
+          for f in dybervpn-*.tar.gz; do
+            grep -q "  ${f}\$" SHA256SUMS.txt || { echo "::error::$f is not in SHA256SUMS.txt"; exit 1; }
+            test -s "${f}.sig.mldsa" || { echo "::error::missing signature for $f"; exit 1; }
+          done
+          test -s SHA256SUMS.txt.sig.mldsa || { echo "::error::missing SHA256SUMS.txt signature"; exit 1; }
+          ls -la
+
+      - name: Write release notes
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
+          IMAGE="ghcr.io/${OWNER,,}/dybervpn"
+          # Quoted heredoc (no shell expansion); placeholders filled by sed.
+          # VERSION was validated by the verify job's tag check.
+          cat > release-notes.tmpl <<'EOF'
+          <!-- dybervpn:release-notes -->
+          ## DyberVPN v@VERSION@
+
+          ### Post-Quantum VPN & Zero Trust Network Access
+
+          ### Cryptographic Algorithms
+          - **Key Exchange**: ML-KEM-768 + X25519 (FIPS 203)
+          - **Authentication**: ML-DSA-65 (FIPS 204) / Ed25519
+          - **Encryption**: ChaCha20-Poly1305
+
+          ### Installation
+
+          ```bash
+          # Download, verify and extract
+          curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/@REPO@/releases/download/v@VERSION@/dybervpn-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
+          curl --proto '=https' --tlsv1.2 -fsSLO https://github.com/@REPO@/releases/download/v@VERSION@/SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt
+          tar -xzf dybervpn-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
+          sudo install -m 0755 dybervpn /usr/local/bin/
+
+          # Or use Docker
+          docker pull @IMAGE@:@VERSION@
+          ```
+
+          Every tarball and `SHA256SUMS.txt` has an ML-DSA-65 signature (`.sig.mldsa`).
+          Verify it with the public key committed in the repository:
+          `dybervpn verify SHA256SUMS.txt --key release-signing.mldsa.pub`
+          EOF
+          sed -e "s|@VERSION@|${VERSION}|g" -e "s|@REPO@|${REPO}|g" -e "s|@IMAGE@|${IMAGE}|g" \
+            release-notes.tmpl > release-notes.md
+          cat release-notes.md
+
+      # Uses the preinstalled gh CLI instead of a third-party release action.
+      # The Desktop Release workflow attaches to the same release; whichever
+      # finishes first creates it and the other merges its notes and uploads.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
+          prerelease=false
+          case "$REF_NAME" in *-*) prerelease=true ;; esac
+          files=(artifacts/*.tar.gz artifacts/*.sig.mldsa artifacts/SHA256SUMS.txt)
+          if gh release create "$REF_NAME" --repo "$REPO" --verify-tag \
+               --title "DyberVPN v${VERSION}" --notes-file release-notes.md \
+               --prerelease="$prerelease" "${files[@]}"; then
+            exit 0
+          fi
+          echo "Release ${REF_NAME} already exists; merging notes and uploading assets"
+          gh release view "$REF_NAME" --repo "$REPO" --json body --jq .body > existing-notes.md
+          if ! grep -q '<!-- dybervpn:release-notes -->' existing-notes.md; then
+            { cat release-notes.md; echo; cat existing-notes.md; } > merged-notes.md
+            gh release edit "$REF_NAME" --repo "$REPO" --title "DyberVPN v${VERSION}" \
+              --notes-file merged-notes.md --prerelease="$prerelease"
+          fi
+          gh release upload "$REF_NAME" --repo "$REPO" --clobber "${files[@]}"
+
+  # Build and push the Docker image, only after the release is published.
   docker:
     name: Docker
+    needs: [publish]
     runs-on: ubuntu-latest
-    continue-on-error: true
+    permissions:
+      contents: read # checkout
+      packages: write # push to ghcr.io
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Get version from tag
-        id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
+      # :latest only moves for final releases (tags without a '-' suffix).
+      - name: Compute image tags
+        id: tags
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${OWNER,,}/dybervpn"
+          version="${REF_NAME#v}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${version}"
+            case "$REF_NAME" in
+              *-*) ;;
+              *) echo "${image}:latest" ;;
+            esac
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./deploy/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/dybervpn:${{ steps.version.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/dybervpn:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # Create GitHub Release with all artifacts
-  release:
-    name: Create Release
-    needs: [build-binaries]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts/
-          merge-multiple: true
-
-      - name: Generate checksums
-        run: |
-          cd artifacts
-          sha256sum *.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Get version
-        id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: DyberVPN v${{ steps.version.outputs.version }}
-          body: |
-            ## DyberVPN v${{ steps.version.outputs.version }}
-
-            ### Post-Quantum VPN & Zero Trust Network Access
-
-            ### Cryptographic Algorithms
-            - **Key Exchange**: ML-KEM-768 + X25519 (FIPS 203)
-            - **Authentication**: ML-DSA-65 (FIPS 204) / Ed25519
-            - **Encryption**: ChaCha20-Poly1305
-
-            ### Installation
-
-            ```bash
-            # Download and extract
-            tar -xzf dybervpn-${{ steps.version.outputs.version }}-x86_64-unknown-linux-gnu.tar.gz
-            sudo mv dybervpn /usr/local/bin/
-
-            # Or use Docker
-            docker pull ghcr.io/${{ github.repository_owner }}/dybervpn:${{ steps.version.outputs.version }}
-            ```
-          files: |
-            artifacts/*.tar.gz
-            artifacts/SHA256SUMS.txt
-          draft: false
-          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
-
-  # PQ-sign release artifacts (optional — requires MLDSA_SIGNING_KEY secret)
-  sign:
-    name: PQ Sign Artifacts
-    needs: [build-binaries, release]
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check signing key
-        id: check_key
-        env:
-          SIGNING_KEY: ${{ secrets.MLDSA_SIGNING_KEY }}
-        run: |
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "skip=true" >> $GITHUB_OUTPUT
-            echo "No MLDSA_SIGNING_KEY configured, skipping PQ signing"
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
-          fi
-
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.check_key.outputs.skip != 'true'
-
-      - uses: Swatinem/rust-cache@v2
-        if: steps.check_key.outputs.skip != 'true'
-
-      - name: Build dybervpn CLI
-        if: steps.check_key.outputs.skip != 'true'
-        run: cargo build --release --bin dybervpn
-
-      - name: Download all artifacts
-        if: steps.check_key.outputs.skip != 'true'
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts/
-          merge-multiple: true
-
-      - name: PQ-sign artifacts with ML-DSA-65
-        if: steps.check_key.outputs.skip != 'true'
-        env:
-          MLDSA_SIGNING_KEY_B64: ${{ secrets.MLDSA_SIGNING_KEY }}
-        run: |
-          echo "$MLDSA_SIGNING_KEY_B64" | base64 -d > signing.mldsa.key
-
-          for f in artifacts/*.tar.gz; do
-            echo "Signing: $f"
-            ./target/release/dybervpn sign "$f" --key signing.mldsa.key
-          done
-
-          shred -u signing.mldsa.key 2>/dev/null || rm -f signing.mldsa.key
-
-      - name: Upload signatures to release
-        if: steps.check_key.outputs.skip != 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: artifacts/*.sig.mldsa
+          tags: ${{ steps.tags.outputs.tags }}

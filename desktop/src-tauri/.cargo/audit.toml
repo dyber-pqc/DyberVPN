@@ -1,0 +1,17 @@
+# cargo-audit configuration for the desktop app (desktop/src-tauri/Cargo.lock)
+# Copyright 2026 Dyber, Inc.
+#
+# CI runs `cargo audit` from this directory, so only this file applies here,
+# not the root .cargo/audit.toml. Every ignore needs a reason and a way out.
+
+[advisories]
+ignore = [
+    # zbus 5.14 stops reading a D-Bus connection after a message with an
+    # unknown header field (fixed in zbus >= 6.9). zbus is used only on Linux,
+    # only by tauri-plugin-single-instance, and only on the per-user session
+    # bus: just processes of the same user can send it messages, and those can
+    # already control the app. The effect is that the single-instance check
+    # stops answering. Pending: a tauri-plugin-single-instance release on
+    # zbus 6 (2.5.5 still uses zbus 5).
+    "RUSTSEC-2026-0724",
+]

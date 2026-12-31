@@ -1,4 +1,20 @@
-version: '3.8'
+# DyberVPN with Docker Compose
+#
+# The container runs as root (the data plane needs CAP_NET_ADMIN to configure
+# its TUN interface with `ip`), so it is locked down instead:
+#   - every capability dropped except NET_ADMIN,
+#   - only /dev/net/tun passed in,
+#   - read-only root filesystem with tmpfs for /run and /tmp and a volume for
+#     the audit log,
+#   - no privilege escalation.
+#
+# Because CAP_DAC_OVERRIDE is dropped, root in the container cannot read a
+# config file it does not own. Make deploy/server.toml readable by uid 0, e.g.
+#   sudo chown root:root deploy/server.toml && sudo chmod 0600 deploy/server.toml
+#
+# The config is mounted read-only, so features that write next to it
+# (enrollment, `dybervpn revoke-key`, the CRL first-seen sidecar) need a
+# writable volume for /etc/dybervpn instead.
 
 services:
   dybervpn-server:
@@ -6,13 +22,23 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     container_name: dybervpn-server
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     sysctls:
       - net.ipv4.ip_forward=1
     volumes:
       - ./server.toml:/etc/dybervpn/config.toml:ro
+      - dybervpn-server-logs:/var/log/dybervpn
     ports:
       - "51820:51820/udp"
     restart: unless-stopped
@@ -25,9 +51,18 @@ services:
   #     context: ..
   #     dockerfile: deploy/Dockerfile
   #   container_name: dybervpn-client
+  #   cap_drop:
+  #     - ALL
   #   cap_add:
   #     - NET_ADMIN
-  #     - NET_RAW
+  #   devices:
+  #     - /dev/net/tun:/dev/net/tun
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   read_only: true
+  #   tmpfs:
+  #     - /run
+  #     - /tmp
   #   volumes:
   #     - ./client.toml:/etc/dybervpn/config.toml:ro
   #   restart: unless-stopped
@@ -35,6 +70,9 @@ services:
   #     - dybervpn
   #   depends_on:
   #     - dybervpn-server
+
+volumes:
+  dybervpn-server-logs:
 
 networks:
   dybervpn:

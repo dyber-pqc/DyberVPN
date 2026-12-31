@@ -6,8 +6,10 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { usePage } from "./router/RouterContext";
-import { invoke } from "./lib/tauri";
+import { invoke, isTauri, listen } from "./lib/tauri";
 import { loadSettings, saveSettings, loadTunnels, saveTunnels } from "./lib/store";
+import { tunnelFromConfig } from "./lib/tunnels";
+import { APP_VERSION } from "./lib/version";
 import { useUptime } from "./hooks/useUptime";
 import { useTraffic } from "./hooks/useTraffic";
 import { Icon } from "./components/Icon";
@@ -21,6 +23,8 @@ import { KeyManagerPage } from "./pages/KeyManagerPage/KeyManagerPage";
 import { SettingsPage } from "./pages/SettingsPage/SettingsPage";
 import { AboutPage } from "./pages/AboutPage/AboutPage";
 import styles from "./App.module.css";
+
+const timeNow = () => new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
 // ═══════════════════════════════════════════════════════════
 // NAVIGATION ITEMS
@@ -42,12 +46,13 @@ export default function App() {
   const [tunnels, setTunnels] = useState([]);
   const [selected, setSelected] = useState(0);
   const [connecting, setConnecting] = useState(false);
-  const [logs, setLogs] = useState([{ time: "\u2014", level: "ok", msg: "DyberVPN v0.1.1 \u2014 crypto backend: software (ml-kem + ml-dsa)" }]);
+  const [logs, setLogs] = useState([{ time: "\u2014", level: "ok", msg: `DyberVPN v${APP_VERSION}${isTauri() ? "" : " \u2014 demo mode (simulated data, no backend)"}` }]);
   const [ctxMenu, setCtxMenu] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [renameTarget, setRenameTarget] = useState(null);
   const [toasts, setToasts] = useState([]);
   const [loaded, setLoaded] = useState(false);
+  const connectingRef = useRef(false);
 
   // ─── Settings state ──────────────────────────────────────
   const [settings, setSettings] = useState(null);
@@ -56,25 +61,21 @@ export default function App() {
   // ─── Persistence: load on mount ────────────────────────
   const tunnelsRef = useRef(tunnels);
   tunnelsRef.current = tunnels;
+  // Latest settings, so back-to-back updates never overwrite each other with
+  // a stale snapshot (enrollment writes several keys in one go).
+  const settingsRef = useRef(null);
 
   useEffect(() => {
     (async () => {
       const [savedSettings, savedTunnels] = await Promise.all([loadSettings(), loadTunnels()]);
+      settingsRef.current = savedSettings;
       setSettings(savedSettings);
       setTunnels(savedTunnels);
       setLoaded(true);
 
-      const ts = (offset = 0) => {
-        const d = new Date(Date.now() - offset);
-        return d.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      };
       setAuditLog([
-        { time: ts(3000), event: "app_start", detail: "DyberVPN v0.1.1 initialized", severity: "info" },
-        { time: ts(2000), event: "crypto_init", detail: "Software backend loaded (ml-kem, ml-dsa)", severity: "info" },
-        { time: ts(2000), event: "hw_scan", detail: "QUAC 100 not detected \u2014 using software crypto", severity: "warn" },
-        { time: ts(1000), event: "config_load", detail: `Loaded ${savedTunnels.length} tunnel configurations`, severity: "info" },
-        { time: ts(1000), event: "kill_switch", detail: savedSettings.killSwitch ? "Kill switch enabled \u2014 all non-VPN traffic blocked on connect" : "Kill switch disabled", severity: savedSettings.killSwitch ? "info" : "warn" },
-        { time: ts(0), event: "dns_protect", detail: savedSettings.dnsLeakProtection ? "DNS leak protection active" : "DNS leak protection disabled", severity: savedSettings.dnsLeakProtection ? "info" : "warn" },
+        { time: timeNow(), event: "app_start", detail: `DyberVPN v${APP_VERSION} initialized${isTauri() ? "" : " (demo mode)"}`, severity: "info" },
+        { time: timeNow(), event: "config_load", detail: `Loaded ${savedTunnels.length} tunnel configuration${savedTunnels.length === 1 ? "" : "s"}`, severity: "info" },
       ]);
     })();
   }, []);
@@ -85,15 +86,10 @@ export default function App() {
     if (!loaded || !settings || autoConnectDone.current) return;
     autoConnectDone.current = true;
     if (settings.autoConnect && tunnels.length > 0 && tunnels[0].status !== "connected") {
-      (async () => {
-        setConnecting(true);
-        addLog("info", `Auto-connecting to ${tunnels[0].name}...`);
-        try { await invoke("connect_tunnel", { tunnelId: tunnels[0].id, configPath: tunnels[0].configPath || "" }); } catch (_) { await new Promise(r => setTimeout(r, 1800)); }
-        addLog("ok", `Auto-connect: tunnel ${tunnels[0].name} established`);
-        setTunnels(prev => prev.map((t, i) => i === 0 ? { ...t, status: "connected" } : t));
-        setConnecting(false);
-      })();
+      addLog("info", `Auto-connecting to ${tunnels[0].name}...`);
+      connectTunnel(0);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, settings, tunnels.length]);
 
   // ─── Derived ─────────────────────────────────────────────
@@ -112,14 +108,19 @@ export default function App() {
   }, []);
 
   // ─── Helpers ─────────────────────────────────────────────
-  const updateSetting = async (key, value) => {
-    const next = { ...settings, [key]: value };
+  const updateSettings = useCallback(async (patch) => {
+    const next = { ...settingsRef.current, ...patch };
+    settingsRef.current = next;
     setSettings(next);
     try { await saveSettings(next); }
     catch (_) { addToast("error", "Failed to save settings"); }
-    const ts = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    setAuditLog(prev => [{ time: ts, event: "setting_change", detail: `${key} \u2192 ${JSON.stringify(value)}`, severity: "info" }, ...prev]);
-  };
+    const time = timeNow();
+    setAuditLog(prev => [
+      ...Object.entries(patch).map(([key, value]) => ({ time, event: "setting_change", detail: `${key} \u2192 ${JSON.stringify(value)}`, severity: "info" })),
+      ...prev,
+    ]);
+  }, [addToast]);
+  const updateSetting = useCallback((key, value) => updateSettings({ [key]: value }), [updateSettings]);
 
   // ─── Persist tunnels on any change ─────────────────────
   const prevTunnelsJson = useRef("");
@@ -138,37 +139,96 @@ export default function App() {
     setLogs(prev => [{ time, level, msg }, ...prev].slice(0, 500));
   }, []);
 
-  const toggleConnection = async () => {
-    if (connecting || !tunnel) return;
-    setConnecting(true);
-    if (isConnected) {
-      addLog("info", `Shutting down tunnel ${tunnel.name}...`);
-      try { await invoke("disconnect_tunnel", { tunnelId: tunnel.id }); } catch (e) { addToast("error", `Disconnect failed: ${e}`); }
-      addLog("info", "TUN interface dvpn0 destroyed");
-      addLog("info", `Tunnel ${tunnel.name} disconnected`);
-      setTunnels(prev => prev.map((t, i) => i === selected ? { ...t, status: "disconnected" } : t));
-      const ts = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      setAuditLog(prev => [{ time: ts, event: "tunnel_down", detail: `${tunnel.name} disconnected`, severity: "info" }, ...prev]);
-    } else {
-      addLog("info", `Loading configuration: ${tunnel.name}`);
-      addLog("info", `Creating TUN interface dvpn0 (10.200.200.2/24)`);
-      if (settings.killSwitch) addLog("info", "Kill switch engaged \u2014 blocking non-VPN traffic");
-      if (settings.dnsLeakProtection) addLog("info", "DNS leak protection active \u2014 routing queries through tunnel");
-      addLog("info", `Initiating PQ handshake with ${tunnel.endpoint}`);
-      try { await invoke("connect_tunnel", { tunnelId: tunnel.id, configPath: tunnel.configPath || "" }); } catch (_) { addToast("warn", "Backend unavailable \u2014 using simulated connection"); await new Promise(r => setTimeout(r, 1800)); }
-      addLog("info", `ML-KEM-768 encapsulation complete (1088 bytes)`);
-      addLog("info", `X25519 DH exchange complete`);
-      addLog("info", `Shared secrets combined via HKDF-SHA256`);
-      if (tunnel.mode === "pqonly") addLog("info", `ML-DSA-65 transcript signature verified (3309 bytes)`);
-      addLog("info", `Handshake complete \u2014 ${tunnel.mode === "pqonly" ? "ML-KEM-768 + ML-DSA-65" : "ML-KEM-768 + X25519 + Ed25519"} (${tunnel.mode})`);
-      addLog("ok", `Session keys derived \u2014 ChaCha20-Poly1305 active`);
-      addLog("ok", `Quantum-secure tunnel established \u2713`);
-      setTunnels(prev => prev.map((t, i) => i === selected ? { ...t, status: "connected" } : t));
-      const ts = new Date().toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-      setAuditLog(prev => [{ time: ts, event: "tunnel_up", detail: `${tunnel.name} connected (${tunnel.mode})`, severity: "info" }, ...prev]);
+  const setTunnelStatus = (id, status) =>
+    setTunnels(prev => prev.map(t => t.id === id ? { ...t, status } : t));
+  const pushAudit = (event, detail, severity = "info") =>
+    setAuditLog(prev => [{ time: timeNow(), event, detail, severity }, ...prev]);
+
+  // Connect the tunnel at `idx`. Only reports success when the backend does:
+  // a failed connect in the desktop app must never show as a secure tunnel.
+  const connectTunnel = async (idx) => {
+    const t = tunnelsRef.current[idx];
+    if (!t || connectingRef.current) return;
+    if (isTauri() && !t.configPath) {
+      addToast("error", `Tunnel "${t.name}" has no config file \u2014 re-import it`);
+      return;
     }
-    setConnecting(false);
+    connectingRef.current = true;
+    setConnecting(true);
+    addLog("info", `Starting tunnel ${t.name} (${t.configPath || "no config"})`);
+    try {
+      await invoke("connect_tunnel", { tunnelId: t.id, configPath: t.configPath || "" });
+      if (!isTauri()) {
+        // Demo mode: narrate a simulated handshake.
+        addLog("info", `[demo] Initiating PQ handshake with ${t.endpoint}`);
+        if (t.mode !== "classic") addLog("info", "[demo] ML-KEM-768 encapsulation complete");
+        addLog("ok", "[demo] Simulated tunnel established");
+      } else {
+        addLog("ok", `Tunnel ${t.name} started (${t.mode})`);
+      }
+      setTunnelStatus(t.id, "connected");
+      pushAudit("tunnel_up", `${t.name} connected (${t.mode})`);
+    } catch (e) {
+      addLog("error", `Failed to start ${t.name}: ${e}`);
+      addToast("error", `Connect failed: ${e}`);
+      setTunnelStatus(t.id, "disconnected");
+      pushAudit("tunnel_error", `${t.name}: ${e}`, "error");
+    } finally {
+      connectingRef.current = false;
+      setConnecting(false);
+    }
   };
+
+  const disconnectTunnel = async (idx) => {
+    const t = tunnelsRef.current[idx];
+    if (!t || connectingRef.current) return;
+    connectingRef.current = true;
+    setConnecting(true);
+    addLog("info", `Shutting down tunnel ${t.name}...`);
+    try {
+      await invoke("disconnect_tunnel", { tunnelId: t.id });
+      addLog("info", `Tunnel ${t.name} disconnected`);
+      setTunnelStatus(t.id, "disconnected");
+      pushAudit("tunnel_down", `${t.name} disconnected`);
+    } catch (e) {
+      // Keep the tunnel marked as up: we could not confirm it is down.
+      addLog("error", `Disconnect failed for ${t.name}: ${e}`);
+      addToast("error", `Disconnect failed: ${e}`);
+    } finally {
+      connectingRef.current = false;
+      setConnecting(false);
+    }
+  };
+
+  const toggleConnection = (idx = selected) => {
+    const t = tunnelsRef.current[idx];
+    if (!t) return;
+    return t.status === "connected" ? disconnectTunnel(idx) : connectTunnel(idx);
+  };
+
+  // Backend notifications: tunnel process output and unexpected exits.
+  useEffect(() => {
+    const subs = [
+      listen("tunnel-exited", (event) => {
+        const { tunnel_id: id, reason } = event?.payload || {};
+        const t = tunnelsRef.current.find(x => x.id === id);
+        if (!t || t.status !== "connected") return;
+        setTunnelStatus(id, "disconnected");
+        addLog("error", `Tunnel ${t.name} stopped unexpectedly: ${reason || "process exited"}`);
+        addToast("error", `Tunnel ${t.name} went down`);
+        pushAudit("tunnel_exit", `${t.name}: ${reason || "process exited"}`, "error");
+      }),
+      listen("tunnel-log", (event) => {
+        const { tunnel_id: id, line } = event?.payload || {};
+        if (!line) return;
+        const t = tunnelsRef.current.find(x => x.id === id);
+        const level = /\bERROR\b/i.test(line) ? "error" : /\bWARN(ING)?\b/i.test(line) ? "warn" : "info";
+        addLog(level, `${t ? `[${t.name}] ` : ""}${line}`);
+      }),
+    ];
+    return () => subs.forEach(p => p && p.then(unlisten => typeof unlisten === "function" && unlisten()));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const deleteTunnel = (idx) => {
     if (tunnels[idx].status === "connected") { addToast("warn", `Cannot delete active tunnel \u2014 disconnect first`); return; }
@@ -185,9 +245,15 @@ export default function App() {
   };
 
   const handleImport = async (path) => {
+    const existing = tunnelsRef.current.findIndex(t => t.configPath === path);
+    if (existing >= 0) {
+      setSelected(existing);
+      addToast("info", `Already imported as "${tunnelsRef.current[existing].name}"`);
+      return;
+    }
     try {
       const config = await invoke("import_config", { path });
-      setTunnels(prev => [...prev, { id: `tunnel-${Date.now()}`, name: config?.name || path.split(/[\\/]/).pop().replace(".toml", ""), endpoint: config?.endpoint || "\u2014", mode: config?.mode || "hybrid", status: "disconnected", configPath: path }]);
+      setTunnels(prev => [...prev, tunnelFromConfig(config, path)]);
       addLog("info", `Imported config: ${path}`);
       addToast("success", `Imported: ${path.split(/[\\/]/).pop()}`);
     } catch (e) { addLog("error", `Import failed: ${e}`); addToast("error", `Import failed: ${e}`); }
@@ -198,18 +264,30 @@ export default function App() {
   const handleTunnelContext = (e, idx) => { e.preventDefault(); e.stopPropagation(); setCtxMenu({ x: e.clientX, y: e.clientY, idx }); };
 
   const contextItems = ctxMenu ? [
-    { icon: tunnels[ctxMenu.idx]?.status === "connected" ? "\u23F9" : "\u25B6", label: tunnels[ctxMenu.idx]?.status === "connected" ? "Disconnect" : "Connect", action: () => { setSelected(ctxMenu.idx); setTimeout(toggleConnection, 50); } },
+    { icon: tunnels[ctxMenu.idx]?.status === "connected" ? "\u23F9" : "\u25B6", label: tunnels[ctxMenu.idx]?.status === "connected" ? "Disconnect" : "Connect", action: () => { setSelected(ctxMenu.idx); toggleConnection(ctxMenu.idx); } },
     { separator: true },
     { icon: "\u2750", label: "Duplicate", action: () => duplicateTunnel(ctxMenu.idx), shortcut: "Ctrl+D" },
     { icon: "\u270E", label: "Edit Name", action: () => setRenameTarget(ctxMenu.idx) },
-    { icon: "\u2192", label: "Open Config Location", action: () => addLog("info", `Config: ${tunnels[ctxMenu.idx].configPath || "No file path"}`) },
+    { icon: "\u2192", label: "Show Config Path", action: () => addLog("info", `Config: ${tunnels[ctxMenu.idx].configPath || "No file path"}`) },
     { separator: true },
     { icon: "\u2715", label: "Delete Tunnel", danger: true, action: () => setConfirmDelete(ctxMenu.idx), shortcut: "Del" },
   ] : [];
 
   // ─── Keyboard shortcuts ──────────────────────────────────
+  const shortcutState = useRef({});
+  shortcutState.current = { page, selected, duplicateTunnel };
   useEffect(() => {
-    const handler = (e) => { if (e.key === "Escape") { setCtxMenu(null); setConfirmDelete(null); setRenameTarget(null); } };
+    const handler = (e) => {
+      if (e.key === "Escape") { setCtxMenu(null); setConfirmDelete(null); setRenameTarget(null); return; }
+      // Ctrl+D / Del act on the selected tunnel, as shown in the context menu,
+      // but never while the user is typing or a dialog is open.
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
+      const { page: pg, selected: sel, duplicateTunnel: dup } = shortcutState.current;
+      if (pg !== "tunnels" || !tunnelsRef.current[sel] || document.querySelector("[role=dialog]")) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") { e.preventDefault(); dup(sel); }
+      else if (e.key === "Delete") { e.preventDefault(); setConfirmDelete(sel); }
+    };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, []);
@@ -260,14 +338,14 @@ export default function App() {
             tunnels={tunnels} selected={selected} setSelected={setSelected}
             onContextMenu={handleTunnelContext}
             tunnel={tunnel} isConnected={isConnected} connecting={connecting}
-            onToggleConnection={toggleConnection}
+            onToggleConnection={() => toggleConnection(selected)}
             onImport={handleImport} browseFile={browseFile}
             settings={settings} uptime={uptime} traffic={traffic}
             logs={logs} setLogs={setLogs}
           />
         )}
         {page === "keys" && <KeyManagerPage addLog={addLog} addToast={addToast} />}
-        {page === "settings" && <SettingsPage settings={settings} updateSetting={updateSetting} auditLog={auditLog} setAuditLog={setAuditLog} addToast={addToast} tunnels={tunnels} setTunnels={setTunnels} />}
+        {page === "settings" && <SettingsPage settings={settings} updateSetting={updateSetting} updateSettings={updateSettings} auditLog={auditLog} setAuditLog={setAuditLog} addToast={addToast} tunnels={tunnels} setTunnels={setTunnels} />}
         {page === "about" && <AboutPage />}
       </div>
 

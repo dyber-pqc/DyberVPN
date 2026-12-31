@@ -2,6 +2,8 @@
 # Copyright 2026 Dyber, Inc.
 #
 # Comprehensive security scanning: dependency audit, SAST, supply chain, and crypto validation.
+# Every job here is a blocking gate. Accepted advisories are listed, with a
+# justification each, in deny.toml and .cargo/audit.toml.
 
 name: Security Audit
 
@@ -16,8 +18,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  security-events: write
+  contents: read # checkout only; jobs that need more ask for it
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,64 +33,83 @@ jobs:
     name: Cargo Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-audit
 
+      # Uses .cargo/audit.toml: fails on vulnerabilities and on unmaintained
+      # or unsound crates that are not explicitly ignored there.
       - name: Audit backend dependencies
-        run: cargo audit --deny warnings
+        run: cargo audit
 
+      # Run from desktop/src-tauri so the root ignore list does NOT apply to
+      # the Tauri dependency tree. Fails on any vulnerability; unmaintained
+      # and unsound notices (mostly the GTK3 stack) are reported as warnings.
       - name: Audit desktop dependencies
         working-directory: desktop/src-tauri
-        run: cargo audit --deny warnings
-        continue-on-error: true
+        run: cargo audit
 
   # npm dependency audit for desktop frontend
   npm-audit:
     name: NPM Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
+          package-manager-cache: false
 
       - name: Install dependencies
         working-directory: desktop
-        run: npm ci || npm install
+        run: npm ci --ignore-scripts
 
       - name: Run npm audit
         working-directory: desktop
-        run: npm audit --audit-level=high || true
+        run: npm audit --audit-level=high
 
-  # Supply chain — check for typosquatting, yanked crates
+  # Supply chain: advisories, licenses, banned crates and sources (deny.toml)
   supply-chain:
     name: Supply Chain Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install cargo-deny
-        run: cargo install cargo-deny
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-deny
 
-      - name: Check licenses and advisories
-        run: cargo deny check advisories licenses 2>&1 || true
+      - name: Check advisories, bans, licenses and sources
+        run: cargo deny --locked check
 
   # Crypto validation — ensure PQ algorithms produce correct output
   crypto-validation:
     name: Crypto Validation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
-        run: cargo build --release --bin dybervpn
+        run: cargo build --release --locked --bin dybervpn
 
       - name: Validate ML-KEM-768 key generation
         run: |
@@ -115,51 +139,72 @@ jobs:
           echo "PASS: Classic key generation correct"
 
       - name: Run FIPS test vectors
-        run: cargo test --release -p dybervpn-protocol -- --nocapture
+        run: cargo test --release --locked -p dybervpn-protocol -- --nocapture
 
       - name: Validate config checking
         run: |
-          # Ensure invalid configs are rejected
-          echo "[interface]" > /tmp/bad.toml
-          echo "mode = \"invalid_mode\"" >> /tmp/bad.toml
-          ! ./target/release/dybervpn check -c /tmp/bad.toml 2>&1 || echo "Config validation working"
+          # An invalid config must be rejected (non-zero exit).
+          bad="$RUNNER_TEMP/bad.toml"
+          printf '[interface]\nmode = "invalid_mode"\n' > "$bad"
+          if ./target/release/dybervpn check -c "$bad"; then
+            echo "FAIL: invalid config was accepted"
+            exit 1
+          fi
+          echo "PASS: invalid config rejected"
 
   # SAST with CodeQL
   codeql:
     name: CodeQL Analysis
     runs-on: ubuntu-latest
     permissions:
-      security-events: write
+      contents: read # checkout
+      security-events: write # upload CodeQL SARIF results
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          languages: javascript
+          languages: ${{ matrix.language }}
           queries: security-extended
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
 
   # Summary
   audit-summary:
     name: Audit Summary
-    needs: [cargo-audit, npm-audit, supply-chain, crypto-validation]
+    needs: [cargo-audit, npm-audit, supply-chain, crypto-validation, codeql]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: Report
+        env:
+          CARGO_AUDIT: ${{ needs.cargo-audit.result }}
+          NPM_AUDIT: ${{ needs.npm-audit.result }}
+          SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
+          CRYPTO_VALIDATION: ${{ needs.crypto-validation.result }}
+          CODEQL: ${{ needs.codeql.result }}
         run: |
           echo "=== Security Audit Summary ==="
-          echo "Cargo Audit:       ${{ needs.cargo-audit.result }}"
-          echo "NPM Audit:         ${{ needs.npm-audit.result }}"
-          echo "Supply Chain:      ${{ needs.supply-chain.result }}"
-          echo "Crypto Validation: ${{ needs.crypto-validation.result }}"
+          echo "Cargo Audit:       ${CARGO_AUDIT}"
+          echo "NPM Audit:         ${NPM_AUDIT}"
+          echo "Supply Chain:      ${SUPPLY_CHAIN}"
+          echo "Crypto Validation: ${CRYPTO_VALIDATION}"
+          echo "CodeQL:            ${CODEQL}"
 
-          if [[ "${{ needs.cargo-audit.result }}" == "failure" ]] || \
-             [[ "${{ needs.crypto-validation.result }}" == "failure" ]]; then
-            echo "CRITICAL: Security audit has failures"
-            exit 1
-          fi
+          for r in "$CARGO_AUDIT" "$NPM_AUDIT" "$SUPPLY_CHAIN" "$CRYPTO_VALIDATION" "$CODEQL"; do
+            if [ "$r" != "success" ]; then
+              echo "::error::Security audit has failures"
+              exit 1
+            fi
+          done
           echo "Security audit passed"

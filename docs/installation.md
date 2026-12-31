@@ -54,8 +54,11 @@ docker pull ghcr.io/dyber-pqc/dybervpn:latest
 # Run with configuration
 docker run -d \
   --name dybervpn \
+  --cap-drop ALL \
   --cap-add NET_ADMIN \
-  --cap-add NET_RAW \
+  --device /dev/net/tun \
+  --security-opt no-new-privileges \
+  --read-only --tmpfs /run --tmpfs /tmp \
   -v /path/to/config.toml:/etc/dybervpn/config.toml:ro \
   -p 51820:51820/udp \
   ghcr.io/dyber-pqc/dybervpn:latest

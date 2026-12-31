@@ -1,10 +1,18 @@
 //! Broker configuration
 
+use crate::error::{BrokerError, BrokerResult};
 use dybervpn_protocol::OperatingMode;
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Default cap on concurrently registered Connectors (counted separately from
+/// `max_clients`, security audit BRK-1).
+pub const DEFAULT_MAX_CONNECTORS: usize = 100;
+
+/// Maximum length of a connector `service_name`.
+pub const MAX_SERVICE_NAME_LEN: usize = 64;
 
 /// Configuration for the ZTNA Broker
 #[derive(Debug, Clone)]
@@ -21,10 +29,13 @@ pub struct BrokerConfig {
     /// Broker's ML-KEM-768 private key (for hybrid/pq-only modes)
     pub pq_private_key: Option<Vec<u8>>,
 
-    /// Broker's ML-DSA-65 private key (for pq-only mode signing)
+    /// Broker's ML-DSA-65 private key (required in pq-only mode: it signs the
+    /// broker's handshake responses)
     pub mldsa_private_key: Option<Vec<u8>>,
 
-    /// Operating mode
+    /// Operating mode. The broker only accepts the handshake message types of
+    /// this mode (1/2 classic, 5/6 hybrid, 7/8 pq-only) — there is no
+    /// downgrade path.
     pub mode: OperatingMode,
 
     /// Path to access control policy file
@@ -36,8 +47,12 @@ pub struct BrokerConfig {
     /// Path to audit log directory
     pub audit_dir: Option<PathBuf>,
 
-    /// Maximum number of concurrent clients
+    /// Maximum number of concurrent **clients**. Connectors are counted
+    /// against `max_connectors` instead.
     pub max_clients: usize,
+
+    /// Maximum number of concurrently registered connectors.
+    pub max_connectors: usize,
 
     /// Session timeout (idle peers are removed)
     pub session_timeout: Duration,
@@ -54,11 +69,25 @@ pub struct BrokerConfig {
 
     /// Allowlist of client X25519 public keys permitted to establish a tunnel.
     ///
-    /// If non-empty, only these clients may complete a handshake; any other key
-    /// is rejected. If empty, any non-revoked client is accepted (the historic
-    /// behaviour) — configure this to stop the Broker acting as an open relay
-    /// (security audit M10).
+    /// Fail-closed (security audit BRK-1): if this list *and*
+    /// `authorized_client_entries` are both empty, the Broker refuses to start
+    /// unless `allow_any_client` is explicitly set.
     pub authorized_clients: Vec<[u8; 32]>,
+
+    /// Detailed client allowlist entries (`[[broker.authorized_client]]`).
+    /// Every key listed here is authorized exactly like `authorized_clients`;
+    /// the entry additionally carries the client's ML-DSA public key
+    /// (required in pq-only mode) and optional source-address restrictions.
+    pub authorized_client_entries: Vec<AuthorizedClient>,
+
+    /// Explicit opt-out of the client allowlist: accept *any* non-revoked
+    /// client key. Default `false` (fail-closed).
+    pub allow_any_client: bool,
+
+    /// Explicit opt-out of policy enforcement: if no access-control policy is
+    /// configured, forward all traffic. Default `false` — without a policy and
+    /// without this flag the Broker refuses to start and drops all traffic.
+    pub allow_all_traffic: bool,
 }
 
 /// A connector explicitly authorized to register with the Broker.
@@ -79,6 +108,22 @@ pub struct AuthorizedConnector {
     pub allowed_routes: Vec<(IpAddr, u8)>,
 }
 
+/// A client explicitly authorized to connect, with optional per-client
+/// parameters.
+#[derive(Debug, Clone)]
+pub struct AuthorizedClient {
+    /// Client's X25519 public key
+    pub public_key: [u8; 32],
+    /// Client's ML-DSA-65 public key. Required for the client to complete a
+    /// pq-only (type 7/8) handshake; ignored in other modes.
+    pub mldsa_public_key: Option<Vec<u8>>,
+    /// Tunnel source prefixes this client may use. When non-empty, a decrypted
+    /// packet from this client whose source IP is outside every prefix is
+    /// dropped (anti-spoofing, security audit BRK-4). When empty, any source
+    /// address may be bound (first-come, capped per client).
+    pub allowed_ips: Vec<(IpAddr, u8)>,
+}
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
@@ -92,12 +137,209 @@ impl Default for BrokerConfig {
             crl_file: None,
             audit_dir: None,
             max_clients: 1000,
+            max_connectors: DEFAULT_MAX_CONNECTORS,
             session_timeout: Duration::from_secs(300),
             heartbeat_timeout: Duration::from_secs(120),
             authorized_connectors: Vec::new(),
             authorized_clients: Vec::new(),
+            authorized_client_entries: Vec::new(),
+            allow_any_client: false,
+            allow_all_traffic: false,
         }
     }
+}
+
+impl BrokerConfig {
+    /// Full fail-closed startup validation (security audit BRK-1).
+    ///
+    /// Callers that build the Broker from a config file (the CLI) should call
+    /// this before constructing any subsystem. It checks:
+    /// - a client allowlist is configured, or `allow_any_client` is set;
+    /// - an access-control policy file is configured, or `allow_all_traffic`
+    ///   is set;
+    /// - the keys required by the operating mode are present and parse.
+    ///
+    /// [`crate::broker::Broker::new`] re-checks the client and key parts, and
+    /// [`crate::broker::Broker::run`] refuses to start with a disabled policy
+    /// engine unless `allow_all_traffic` is set.
+    pub fn validate(&self) -> BrokerResult<()> {
+        self.validate_client_access()?;
+        self.validate_policy_presence()?;
+        self.validate_mode_keys()?;
+        Ok(())
+    }
+
+    /// Fail closed unless a client allowlist is configured or the operator
+    /// explicitly opted into accepting any client.
+    pub fn validate_client_access(&self) -> BrokerResult<()> {
+        if self.allow_any_client {
+            tracing::warn!(
+                "allow_any_client = true — the Broker accepts ANY non-revoked client key \
+                 (open relay for authenticated WireGuard keys)"
+            );
+            return Ok(());
+        }
+        if self.authorized_clients.is_empty() && self.authorized_client_entries.is_empty() {
+            return Err(BrokerError::Config(
+                "no authorized clients configured: set `authorized_clients` or \
+                 `[[broker.authorized_client]]`, or explicitly set `allow_any_client = true`"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fail closed unless an access-control policy is configured or the
+    /// operator explicitly opted into forwarding all traffic.
+    pub fn validate_policy_presence(&self) -> BrokerResult<()> {
+        if self.policy_file.is_none() && !self.allow_all_traffic {
+            return Err(BrokerError::Config(
+                "no access-control policy configured: set `policy_file`, or explicitly set \
+                 `allow_all_traffic = true`"
+                    .into(),
+            ));
+        }
+        if self.policy_file.is_none() {
+            tracing::warn!(
+                "allow_all_traffic = true and no policy_file — the Broker forwards ALL traffic \
+                 between authenticated peers"
+            );
+        }
+        Ok(())
+    }
+
+    /// Check that the keys the operating mode needs are present and parse.
+    pub fn validate_mode_keys(&self) -> BrokerResult<()> {
+        if self.mode.uses_pq_auth() {
+            let sk = self.mldsa_private_key.as_ref().ok_or_else(|| {
+                BrokerError::Config("pq-only mode requires the broker's `mldsa_private_key`".into())
+            })?;
+            boringtun::noise::MlDsaKeyPair::from_secret_key_bytes(sk)
+                .map_err(|e| BrokerError::Config(format!("invalid mldsa_private_key: {}", e)))?;
+        }
+        for c in &self.authorized_client_entries {
+            if let Some(ref pk) = c.mldsa_public_key {
+                dybervpn_protocol::MlDsaPublicKey::from_bytes(pk).map_err(|e| {
+                    BrokerError::Config(format!(
+                        "authorized_client {} has an invalid mldsa_public_key: {}",
+                        hex::encode(&c.public_key[..4]),
+                        e
+                    ))
+                })?;
+            } else if self.mode.uses_pq_auth() {
+                tracing::warn!(
+                    "authorized_client {} has no mldsa_public_key — it cannot connect in \
+                     pq-only mode",
+                    hex::encode(&c.public_key[..4])
+                );
+            }
+        }
+        if self.mode.uses_pq_auth() && !self.authorized_clients.is_empty() {
+            tracing::warn!(
+                "pq-only mode: keys listed only in `authorized_clients` have no ML-DSA public \
+                 key and cannot connect; use `[[broker.authorized_client]]` with \
+                 `mldsa_public_key`"
+            );
+        }
+        Ok(())
+    }
+
+    /// Build a runtime config from a parsed `[broker]` section, decoding and
+    /// validating every key and address. Invalid base64 / key lengths are
+    /// errors (never silently ignored).
+    ///
+    /// This does **not** call [`BrokerConfig::validate`]; callers should do so
+    /// afterwards.
+    pub fn from_section(section: &BrokerSection) -> BrokerResult<Self> {
+        let private_key = decode_key32(&section.private_key, "private_key")?;
+
+        let listen_udp: SocketAddr = section
+            .listen_udp
+            .parse()
+            .map_err(|e| BrokerError::Config(format!("invalid listen_udp: {}", e)))?;
+        let listen_control: SocketAddr = section
+            .listen_control
+            .parse()
+            .map_err(|e| BrokerError::Config(format!("invalid listen_control: {}", e)))?;
+
+        let decode_opt = |v: &Option<String>, what: &str| -> BrokerResult<Option<Vec<u8>>> {
+            match v {
+                Some(s) => base64::decode(s)
+                    .map(Some)
+                    .map_err(|_| BrokerError::Config(format!("{} is not valid base64", what))),
+                None => Ok(None),
+            }
+        };
+
+        let authorized_connectors = section
+            .authorized_connector
+            .iter()
+            .map(|c| c.resolve())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                BrokerError::Config(format!("invalid [[authorized_connector]] entry: {}", e))
+            })?;
+
+        let authorized_clients = resolve_authorized_clients(&section.authorized_clients)
+            .map_err(|e| BrokerError::Config(format!("invalid authorized_clients entry: {}", e)))?;
+
+        let authorized_client_entries = section
+            .authorized_client
+            .iter()
+            .map(|c| c.resolve())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                BrokerError::Config(format!("invalid [[authorized_client]] entry: {}", e))
+            })?;
+
+        Ok(Self {
+            listen_udp,
+            listen_control,
+            private_key,
+            pq_private_key: decode_opt(&section.pq_private_key, "pq_private_key")?,
+            mldsa_private_key: decode_opt(&section.mldsa_private_key, "mldsa_private_key")?,
+            mode: section.mode,
+            policy_file: section.policy_file.as_ref().map(PathBuf::from),
+            crl_file: section.crl_file.as_ref().map(PathBuf::from),
+            audit_dir: section.audit_dir.as_ref().map(PathBuf::from),
+            max_clients: section.max_clients,
+            max_connectors: section.max_connectors,
+            session_timeout: Duration::from_secs(section.session_timeout),
+            heartbeat_timeout: Duration::from_secs(section.heartbeat_timeout),
+            authorized_connectors,
+            authorized_clients,
+            authorized_client_entries,
+            allow_any_client: section.allow_any_client,
+            allow_all_traffic: section.allow_all_traffic,
+        })
+    }
+}
+
+fn decode_key32(s: &str, what: &str) -> BrokerResult<[u8; 32]> {
+    let bytes = base64::decode(s)
+        .map_err(|_| BrokerError::Config(format!("{} is not valid base64", what)))?;
+    if bytes.len() != 32 {
+        return Err(BrokerError::Config(format!(
+            "{} must be 32 bytes, got {}",
+            what,
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+/// Validate a connector-supplied `service_name`: `[A-Za-z0-9._-]{1,64}`
+/// (security audit BRK-9). The name is attacker-influenced (chosen by the
+/// connector), so it is restricted to a safe charset before it is logged,
+/// audited or used as a (namespaced) policy identity.
+pub fn validate_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SERVICE_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 /// Parse a CIDR string like "10.1.0.0/16", validating the prefix length.
@@ -131,8 +373,7 @@ pub(crate) fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
                 return false;
             }
             let mask = !0u32 << (32 - prefix);
-            (u32::from_be_bytes(net.octets()) & mask)
-                == (u32::from_be_bytes(ip.octets()) & mask)
+            (u32::from_be_bytes(net.octets()) & mask) == (u32::from_be_bytes(ip.octets()) & mask)
         }
         (IpAddr::V6(net), IpAddr::V6(ip)) => {
             if prefix == 0 {
@@ -142,11 +383,17 @@ pub(crate) fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
                 return false;
             }
             let mask = !0u128 << (128 - prefix);
-            (u128::from_be_bytes(net.octets()) & mask)
-                == (u128::from_be_bytes(ip.octets()) & mask)
+            (u128::from_be_bytes(net.octets()) & mask) == (u128::from_be_bytes(ip.octets()) & mask)
         }
         _ => false,
     }
+}
+
+/// Returns true if `ip` is inside any of the given prefixes.
+pub(crate) fn ip_in_any(prefixes: &[(IpAddr, u8)], ip: IpAddr) -> bool {
+    prefixes
+        .iter()
+        .any(|&(net, prefix)| cidr_contains(net, prefix, ip))
 }
 
 impl AuthorizedConnectorFile {
@@ -184,6 +431,40 @@ impl AuthorizedConnectorFile {
     }
 }
 
+impl AuthorizedClientFile {
+    /// Resolve a config-file entry into a runtime [`AuthorizedClient`].
+    pub fn resolve(&self) -> Result<AuthorizedClient, String> {
+        let pk_bytes = base64::decode(&self.public_key)
+            .map_err(|_| "authorized_client.public_key is not valid base64".to_string())?;
+        if pk_bytes.len() != 32 {
+            return Err(format!(
+                "authorized_client.public_key must be 32 bytes, got {}",
+                pk_bytes.len()
+            ));
+        }
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(&pk_bytes);
+
+        let mldsa_public_key = match &self.mldsa_public_key {
+            Some(s) => Some(base64::decode(s).map_err(|_| {
+                "authorized_client.mldsa_public_key is not valid base64".to_string()
+            })?),
+            None => None,
+        };
+
+        let mut allowed_ips = Vec::with_capacity(self.allowed_ips.len());
+        for r in &self.allowed_ips {
+            allowed_ips.push(parse_cidr(r)?);
+        }
+
+        Ok(AuthorizedClient {
+            public_key,
+            mldsa_public_key,
+            allowed_ips,
+        })
+    }
+}
+
 /// TOML-deserializable broker configuration file format
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfigFile {
@@ -208,11 +489,11 @@ pub struct BrokerSection {
     #[serde(default)]
     pub pq_private_key: Option<String>,
 
-    /// ML-DSA-65 private key (base64, optional)
+    /// ML-DSA-65 private key (base64; required in pq-only mode)
     #[serde(default)]
     pub mldsa_private_key: Option<String>,
 
-    /// Operating mode (hybrid, pq-only, classic)
+    /// Operating mode (hybrid, pqonly, classic)
     #[serde(default)]
     pub mode: OperatingMode,
 
@@ -228,9 +509,13 @@ pub struct BrokerSection {
     #[serde(default)]
     pub audit_dir: Option<String>,
 
-    /// Max clients (default: 1000)
+    /// Max clients (default: 1000). Connectors do not count against this.
     #[serde(default = "default_max_clients")]
     pub max_clients: usize,
+
+    /// Max registered connectors (default: 100).
+    #[serde(default = "default_max_connectors")]
+    pub max_connectors: usize,
 
     /// Session timeout in seconds (default: 300)
     #[serde(default = "default_session_timeout")]
@@ -246,10 +531,26 @@ pub struct BrokerSection {
     #[serde(default)]
     pub authorized_connector: Vec<AuthorizedConnectorFile>,
 
-    /// Allowlist of client X25519 public keys (base64). If non-empty, only
-    /// these clients may establish a tunnel (security audit M10).
+    /// Allowlist of client X25519 public keys (base64). Fail-closed: if this
+    /// and `authorized_client` are empty, the broker refuses to start unless
+    /// `allow_any_client = true`.
     #[serde(default)]
     pub authorized_clients: Vec<String>,
+
+    /// Detailed client allowlist entries (`[[broker.authorized_client]]`),
+    /// carrying an optional ML-DSA public key (needed in pq-only mode) and
+    /// optional allowed tunnel source prefixes.
+    #[serde(default)]
+    pub authorized_client: Vec<AuthorizedClientFile>,
+
+    /// Explicitly accept any non-revoked client key (default: false).
+    #[serde(default)]
+    pub allow_any_client: bool,
+
+    /// Explicitly forward all traffic when no policy is configured
+    /// (default: false).
+    #[serde(default)]
+    pub allow_all_traffic: bool,
 }
 
 /// Decode a list of base64 X25519 public keys into 32-byte arrays.
@@ -287,6 +588,21 @@ pub struct AuthorizedConnectorFile {
     pub allowed_routes: Vec<String>,
 }
 
+/// A `[[authorized_client]]` entry in the broker config file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthorizedClientFile {
+    /// Client's X25519 public key (base64)
+    pub public_key: String,
+
+    /// Client's ML-DSA-65 public key (base64). Required for pq-only mode.
+    #[serde(default)]
+    pub mldsa_public_key: Option<String>,
+
+    /// Tunnel source prefixes (CIDR) this client may send from.
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+}
+
 fn default_udp_listen() -> String {
     "0.0.0.0:51820".to_string()
 }
@@ -295,6 +611,9 @@ fn default_control_listen() -> String {
 }
 fn default_max_clients() -> usize {
     1000
+}
+fn default_max_connectors() -> usize {
+    DEFAULT_MAX_CONNECTORS
 }
 fn default_session_timeout() -> u64 {
     300
@@ -305,7 +624,7 @@ fn default_heartbeat_timeout() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cidr_contains, parse_cidr};
+    use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -322,7 +641,6 @@ mod tests {
 
     #[test]
     fn resolve_authorized_clients_validates_keys() {
-        use super::resolve_authorized_clients;
         let good = base64::encode([7u8; 32]);
         assert_eq!(
             resolve_authorized_clients(&[good]).unwrap(),
@@ -331,20 +649,159 @@ mod tests {
         // Wrong length and bad base64 are rejected.
         assert!(resolve_authorized_clients(&[base64::encode([7u8; 16])]).is_err());
         assert!(resolve_authorized_clients(&["not base64!!".to_string()]).is_err());
-        // Empty list is fine (allowlist disabled).
+        // Empty list resolves fine (validation of emptiness is separate).
         assert!(resolve_authorized_clients(&[]).unwrap().is_empty());
     }
 
     #[test]
     fn cidr_contains_matches_subnets() {
         let net = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0));
-        assert!(cidr_contains(net, 16, IpAddr::V4(Ipv4Addr::new(10, 1, 5, 9))));
-        assert!(!cidr_contains(net, 16, IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))));
+        assert!(cidr_contains(
+            net,
+            16,
+            IpAddr::V4(Ipv4Addr::new(10, 1, 5, 9))
+        ));
+        assert!(!cidr_contains(
+            net,
+            16,
+            IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))
+        ));
         // prefix 0 matches everything
         assert!(cidr_contains(
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             0,
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))
         ));
+    }
+
+    /// BRK-9: connector service names are restricted to `[A-Za-z0-9._-]{1,64}`.
+    #[test]
+    fn service_name_validation() {
+        assert!(validate_service_name("db-primary.internal_1"));
+        assert!(validate_service_name(&"a".repeat(64)));
+        assert!(!validate_service_name(""));
+        assert!(!validate_service_name(&"a".repeat(65)));
+        assert!(!validate_service_name("connector:db"));
+        assert!(!validate_service_name("has space"));
+        assert!(!validate_service_name("new\nline"));
+        assert!(!validate_service_name("ünicode"));
+    }
+
+    /// BRK-1: the broker config is fail-closed — no client allowlist and no
+    /// policy are errors unless explicitly opted out of.
+    #[test]
+    fn validate_is_fail_closed() {
+        let cfg = BrokerConfig {
+            mode: OperatingMode::Classic,
+            ..BrokerConfig::default()
+        };
+        assert!(!cfg.allow_any_client && !cfg.allow_all_traffic);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("allow_any_client"), "{}", err);
+
+        // Allowlisted client but no policy → still an error.
+        let cfg = BrokerConfig {
+            authorized_clients: vec![[1u8; 32]],
+            ..cfg
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("allow_all_traffic"), "{}", err);
+
+        // Policy file configured → ok.
+        let ok = BrokerConfig {
+            policy_file: Some(PathBuf::from("/etc/dybervpn/policy.json")),
+            ..cfg.clone()
+        };
+        ok.validate().unwrap();
+
+        // Explicit opt-outs → ok.
+        let opt_out = BrokerConfig {
+            authorized_clients: Vec::new(),
+            allow_any_client: true,
+            allow_all_traffic: true,
+            ..cfg
+        };
+        opt_out.validate().unwrap();
+
+        // An [[authorized_client]] entry alone satisfies the allowlist.
+        let entries = BrokerConfig {
+            mode: OperatingMode::Classic,
+            allow_all_traffic: true,
+            authorized_client_entries: vec![AuthorizedClient {
+                public_key: [2u8; 32],
+                mldsa_public_key: None,
+                allowed_ips: Vec::new(),
+            }],
+            ..BrokerConfig::default()
+        };
+        entries.validate().unwrap();
+    }
+
+    /// pq-only mode requires the broker's ML-DSA private key.
+    #[test]
+    fn validate_pq_only_requires_mldsa_key() {
+        let cfg = BrokerConfig {
+            mode: OperatingMode::PqOnly,
+            allow_any_client: true,
+            allow_all_traffic: true,
+            ..BrokerConfig::default()
+        };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("mldsa_private_key"), "{}", err);
+
+        let kp = boringtun::noise::MlDsaKeyPair::generate().unwrap();
+        let cfg = BrokerConfig {
+            mldsa_private_key: Some(kp.secret_key.as_bytes().to_vec()),
+            ..cfg
+        };
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn from_section_decodes_new_fields() {
+        let toml_str = format!(
+            r#"
+[broker]
+private_key = "{pk}"
+mode = "classic"
+policy_file = "/etc/dybervpn/policy.json"
+max_clients = 10
+max_connectors = 3
+authorized_clients = ["{c1}"]
+
+[[broker.authorized_client]]
+public_key = "{c2}"
+allowed_ips = ["10.200.0.2/32"]
+
+[[broker.authorized_connector]]
+public_key = "{k1}"
+allowed_routes = ["10.1.0.0/16"]
+"#,
+            pk = base64::encode([9u8; 32]),
+            c1 = base64::encode([1u8; 32]),
+            c2 = base64::encode([2u8; 32]),
+            k1 = base64::encode([3u8; 32]),
+        );
+        let file: BrokerConfigFile = toml::from_str(&toml_str).unwrap();
+        assert!(!file.broker.allow_any_client);
+        assert!(!file.broker.allow_all_traffic);
+        let cfg = BrokerConfig::from_section(&file.broker).unwrap();
+        assert_eq!(cfg.private_key, [9u8; 32]);
+        assert_eq!(cfg.max_clients, 10);
+        assert_eq!(cfg.max_connectors, 3);
+        assert_eq!(cfg.authorized_clients, vec![[1u8; 32]]);
+        assert_eq!(cfg.authorized_client_entries.len(), 1);
+        assert_eq!(cfg.authorized_client_entries[0].public_key, [2u8; 32]);
+        assert_eq!(
+            cfg.authorized_client_entries[0].allowed_ips,
+            vec![(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 32)]
+        );
+        assert_eq!(cfg.authorized_connectors.len(), 1);
+        cfg.validate().unwrap();
+
+        // Bad base64 in an optional key is an error, not silently ignored.
+        let mut bad = file.broker.clone();
+        bad.mldsa_private_key = Some("not base64!!".into());
+        assert!(BrokerConfig::from_section(&bad).is_err());
     }
 }

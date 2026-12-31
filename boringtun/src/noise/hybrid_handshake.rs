@@ -127,16 +127,13 @@ impl MlDsaKeyPair {
         })
     }
 
-    /// Create from secret key bytes only (derives public key)
+    /// Create from secret key bytes only (derives the public key).
     ///
-    /// Note: ML-DSA secret keys contain the public key, so we can extract it.
-    /// The ml-dsa crate's SecretKey includes the public key bytes.
+    /// The expanded FIPS 204 secret key (rho, K, tr, s1, s2, t0) does not
+    /// contain the public key, so it is recomputed from the secret key. Taking
+    /// the trailing bytes of the secret key (the previous behaviour) produced a
+    /// wrong public key (security audit CRYPTO-5).
     pub fn from_secret_key_bytes(secret_key_bytes: &[u8]) -> Result<Self, String> {
-        let secret_key = MlDsaSecretKey::from_bytes(secret_key_bytes)
-            .map_err(|e| format!("Invalid ML-DSA secret key: {}", e))?;
-
-        // ML-DSA-65 secret key format includes the public key
-        // The public key is the last 1952 bytes of the 4032-byte secret key
         if secret_key_bytes.len() != MLDSA_SECRET_KEY_SIZE {
             return Err(format!(
                 "Invalid secret key size: {} (expected {})",
@@ -144,15 +141,15 @@ impl MlDsaKeyPair {
                 MLDSA_SECRET_KEY_SIZE
             ));
         }
+        let secret_key = MlDsaSecretKey::from_bytes(secret_key_bytes)
+            .map_err(|e| format!("Invalid ML-DSA secret key: {}", e))?;
 
-        // Extract public key from the end of the secret key
-        // In ML-DSA, the secret key structure embeds the public key
-        // The ml-dsa crate's SecretKey includes the public key bytes at the end
-        let pk_offset = MLDSA_SECRET_KEY_SIZE - MLDSA_PUBLIC_KEY_SIZE;
-        let pk_bytes = &secret_key_bytes[pk_offset..];
-
-        let public_key = MlDsaPublicKey::from_bytes(pk_bytes)
-            .map_err(|e| format!("Failed to extract ML-DSA public key from secret key: {}", e))?;
+        let public_key = select_backend()
+            .mldsa_public_from_secret(&secret_key)
+            .map_err(|e| format!("Failed to derive ML-DSA public key: {}", e))?;
+        if public_key.as_bytes().len() != MLDSA_PUBLIC_KEY_SIZE {
+            return Err("Derived ML-DSA public key has the wrong size".to_string());
+        }
 
         Ok(Self {
             public_key,
@@ -209,7 +206,6 @@ pub fn mldsa_verify(
 }
 
 /// Hybrid handshake state extension for PQ
-#[derive(Debug)]
 pub struct HybridHandshakeState {
     /// Operating mode
     pub mode: OperatingMode,
@@ -231,6 +227,29 @@ pub struct HybridHandshakeState {
     pub peer_mldsa_public_key: Option<MlDsaPublicKey>,
     /// Handshake transcript for signing (accumulates handshake messages)
     pub handshake_transcript: Vec<u8>,
+}
+
+// Hand-written so the ML-KEM shared secret never reaches logs (audit CRYPTO-8).
+impl std::fmt::Debug for HybridHandshakeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridHandshakeState")
+            .field("mode", &self.mode)
+            .field("static_pq_keypair", &self.static_pq_keypair)
+            .field("has_peer_pq_public_key", &self.peer_pq_public_key.is_some())
+            .field("ephemeral_pq_keypair", &self.ephemeral_pq_keypair)
+            .field("has_pq_ciphertext", &self.pq_ciphertext.is_some())
+            .field(
+                "pq_shared_secret",
+                &self.pq_shared_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("mldsa_keypair", &self.mldsa_keypair)
+            .field(
+                "has_peer_mldsa_public_key",
+                &self.peer_mldsa_public_key.is_some(),
+            )
+            .field("handshake_transcript_len", &self.handshake_transcript.len())
+            .finish()
+    }
 }
 
 impl HybridHandshakeState {
@@ -828,6 +847,21 @@ mod tests {
         let keypair = MlDsaKeyPair::generate().unwrap();
         assert_eq!(keypair.public_key.as_bytes().len(), MLDSA_PUBLIC_KEY_SIZE);
         assert_eq!(keypair.secret_key.as_bytes().len(), MLDSA_SECRET_KEY_SIZE);
+    }
+
+    #[test]
+    fn test_mldsa_public_key_derived_from_secret_key() {
+        // CRYPTO-5: the derived public key must be the real one, and signatures
+        // made with the reloaded key must verify under it.
+        let keypair = MlDsaKeyPair::generate().unwrap();
+        let reloaded = MlDsaKeyPair::from_secret_key_bytes(keypair.secret_key.as_bytes()).unwrap();
+        assert_eq!(
+            reloaded.public_key.as_bytes(),
+            keypair.public_key.as_bytes()
+        );
+        let sig = reloaded.sign(b"transcript").unwrap();
+        assert!(mldsa_verify(&keypair.public_key, b"transcript", &sig).unwrap());
+        assert!(MlDsaKeyPair::from_secret_key_bytes(&[0u8; 10]).is_err());
     }
 
     #[test]

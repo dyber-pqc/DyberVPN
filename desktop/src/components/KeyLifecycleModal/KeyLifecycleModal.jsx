@@ -50,7 +50,7 @@ export function KeyLifecycleModal({ action, onConfirm, onCancel }) {
 
   return (
     <div className={styles.overlay} onClick={onCancel}>
-      <form className={styles.dialog} onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
+      <form className={styles.dialog} role="dialog" aria-modal="true" onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className={isRevoke ? styles.titleRevoke : styles.titleSuspend}>
           {isRevoke ? "Revoke Peer Key" : "Suspend Peer Key"}
         </div>

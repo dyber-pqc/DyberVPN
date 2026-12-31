@@ -2,19 +2,23 @@ import { useState, useEffect, useRef } from "react";
 import { Select } from "../Select/Select";
 import styles from "./EnrollModal.module.css";
 
-export function EnrollModal({ onConfirm, onCancel }) {
+export function EnrollModal({ onConfirm, onCancel, defaultMode = "hybrid" }) {
   const [server, setServer] = useState("");
   const [token, setToken] = useState("");
   const [name, setName] = useState("");
-  const [mode, setMode] = useState("hybrid");
+  const [mode, setMode] = useState(["hybrid", "pqonly", "classic"].includes(defaultMode) ? defaultMode : "hybrid");
   const [showToken, setShowToken] = useState(false);
+  const [allowPlaintext, setAllowPlaintext] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
   const [error, setError] = useState(null);
   const serverRef = useRef(null);
 
   useEffect(() => { serverRef.current?.focus(); }, []);
 
-  const valid = server.trim() && token.trim() && name.trim();
+  const scheme = server.trim().toLowerCase();
+  const isPlaintext = scheme.startsWith("http://");
+  const schemeOk = scheme.startsWith("https://") || (isPlaintext && allowPlaintext);
+  const valid = server.trim() && token.trim() && name.trim() && schemeOk;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -22,7 +26,13 @@ export function EnrollModal({ onConfirm, onCancel }) {
     setEnrolling(true);
     setError(null);
     try {
-      await onConfirm({ server: server.trim(), token: token.trim(), name: name.trim(), mode });
+      await onConfirm({
+        server: server.trim(),
+        token: token.trim(),
+        name: name.trim(),
+        mode,
+        insecure: isPlaintext && allowPlaintext,
+      });
     } catch (err) {
       setError(String(err));
       setEnrolling(false);
@@ -31,7 +41,7 @@ export function EnrollModal({ onConfirm, onCancel }) {
 
   return (
     <div className={styles.overlay} onClick={onCancel}>
-      <form className={styles.dialog} onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
+      <form className={styles.dialog} role="dialog" aria-modal="true" onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className={styles.title}>Enroll Device</div>
         <p className={styles.desc}>Connect to a DyberVPN Management Server for centralized policy distribution and fleet monitoring.</p>
 
@@ -42,10 +52,30 @@ export function EnrollModal({ onConfirm, onCancel }) {
           value={server}
           onChange={e => setServer(e.target.value)}
           className={styles.input}
-          placeholder="http://10.200.200.1:8443"
+          placeholder="https://vpn.example.com:8443"
           spellCheck={false}
           disabled={enrolling}
         />
+        {isPlaintext && (
+          <div className={styles.warning}>
+            <p>
+              http:// sends your enrollment token and the issued configuration unencrypted.
+              Put the enrollment server behind TLS and use https:// if you can.
+            </p>
+            <label className={styles.checkRow}>
+              <input
+                type="checkbox"
+                checked={allowPlaintext}
+                onChange={e => setAllowPlaintext(e.target.checked)}
+                disabled={enrolling}
+              />
+              Allow plaintext HTTP (trusted network only)
+            </label>
+          </div>
+        )}
+        {server.trim() && !isPlaintext && !scheme.startsWith("https://") && (
+          <div className={styles.hint}>The server URL must start with https://</div>
+        )}
 
         <label className={styles.label}>Enrollment Token</label>
         <div className={styles.tokenRow}>

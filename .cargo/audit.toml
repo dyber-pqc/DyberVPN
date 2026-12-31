@@ -1,0 +1,39 @@
+# cargo-audit configuration for the DyberVPN root workspace
+# Copyright 2026 Dyber, Inc.
+#
+# cargo-audit only reads ./.cargo/audit.toml from the directory it is run in,
+# so these ignores apply to `cargo audit` run from the repository root (the
+# root Cargo.lock). The desktop app is audited from desktop/src-tauri without
+# them on purpose: several of these justifications (e.g. serde_json without the
+# raw_value feature) are not true for the Tauri dependency tree.
+#
+# Keep this list in sync with the [advisories] ignore list in deny.toml. Each
+# entry must say why it is not exploitable here or which upgrade is pending.
+
+[advisories]
+ignore = [
+    # dev-dependency only (criterion 0.3.6 -> boringtun benches), never shipped.
+    # Pending: move boringtun to criterion 0.5+.
+    "RUSTSEC-2024-0375", # atty unmaintained
+    "RUSTSEC-2021-0145", # atty unaligned read (Windows + custom global allocator only)
+    "RUSTSEC-2021-0127", # serde_cbor unmaintained
+
+    # curve25519-dalek 4.1.3 AVX-512 bug: the 4.x AVX-512 backend is only built
+    # on a nightly toolchain; every build here uses stable, and x25519 (x-only)
+    # is unaffected. Pending: curve25519-dalek 5.1 via the dalek crates.
+    "RUSTSEC-2026-0620",
+
+    # Unmaintained, no known vulnerability. Pending: migrate chrono/humantime
+    # to jiff or time; pin-utils comes from hyper 1.x via axum 0.7.
+    "RUSTSEC-2026-0543", # chrono
+    "RUSTSEC-2026-0542", # humantime
+    "RUSTSEC-2026-0441", # pin-utils
+]
+informational_warnings = ["unmaintained", "unsound"]
+
+[output]
+# Fail on unmaintained/unsound notices that are not ignored above (same policy
+# as deny.toml). Yanked crates stay warnings: they cannot be ignored per crate
+# and are fixed with `cargo update`.
+deny = ["unmaintained", "unsound"]
+quiet = false

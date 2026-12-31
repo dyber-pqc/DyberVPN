@@ -16,6 +16,12 @@
 //! newline-delimited JSON / NDJSON format) for safe concurrent reads and
 //! SIEM ingestion.
 //!
+//! The log file is created with mode 0600 on Unix. Repetitive records that a
+//! single peer can trigger at packet rate (policy denials, spoofed sources,
+//! handshake rejections, endpoint changes) are rate-limited per peer: at most
+//! [`THROTTLE_MAX_PER_WINDOW`] per [`THROTTLE_WINDOW`], followed by one
+//! `audit_records_suppressed` record that counts what was dropped.
+//!
 //! # Configuration
 //!
 //! ```toml
@@ -29,12 +35,23 @@
 //! ```
 
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Length of the window over which repetitive per-peer records are counted.
+pub const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Repetitive records of one kind written per peer per [`THROTTLE_WINDOW`];
+/// further ones are counted and reported in one summary record.
+pub const THROTTLE_MAX_PER_WINDOW: u32 = 10;
+
+/// Upper bound on the number of (kind, peer) pairs tracked for throttling.
+const THROTTLE_MAX_KEYS: usize = 4096;
 
 // ─── Event Types ─────────────────────────────────────────────────────────────
 
@@ -116,6 +133,8 @@ pub enum EventType {
     PeerAdded,
     /// A peer was removed from the configuration
     PeerRemoved,
+    /// A configured peer's settings were changed (config reload)
+    PeerUpdated,
     /// The daemon configuration was reloaded (SIGHUP)
     ConfigReloaded,
     /// The DyberVPN daemon started
@@ -137,6 +156,9 @@ pub enum EventType {
     SystemError,
     /// A system-level warning was raised
     SystemWarning,
+
+    /// Repetitive audit records were rate-limited; the record counts them
+    AuditRecordsSuppressed,
 }
 
 /// Outcome of the event
@@ -259,6 +281,78 @@ struct AuditLoggerInner {
     file: Mutex<Option<File>>,
     event_counter: std::sync::atomic::AtomicU64,
     hostname: String,
+    /// Per (kind, peer) counters for rate-limited records
+    throttle: Mutex<HashMap<String, ThrottleState>>,
+}
+
+/// Rate-limit state of one kind of record for one peer.
+struct ThrottleState {
+    window_start: Instant,
+    emitted: u32,
+    suppressed: u64,
+    category: EventCategory,
+    event_type: EventType,
+    outcome: EventOutcome,
+    peer_id: Option<String>,
+    peer_name: Option<String>,
+}
+
+/// What a throttled record is about (used for its throttle key and summary).
+struct ThrottleSubject<'a> {
+    kind: &'static str,
+    category: EventCategory,
+    event_type: EventType,
+    outcome: EventOutcome,
+    peer_key: &'a [u8; 32],
+    peer_name: Option<&'a str>,
+}
+
+/// A summary of suppressed records, written once their window ends.
+struct SuppressedSummary {
+    count: u64,
+    category: EventCategory,
+    event_type: EventType,
+    outcome: EventOutcome,
+    peer_id: Option<String>,
+    peer_name: Option<String>,
+}
+
+/// Create the audit log directory (0750 on Unix when it is created here).
+fn create_audit_dir(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o750);
+    }
+    let _ = builder.create(dir);
+}
+
+/// Open the audit log for appending. On Unix the file is created with mode
+/// 0600, and an existing file readable by group or others is tightened to
+/// 0600 (security audit TUN-12).
+fn open_audit_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
 }
 
 impl AuditLogger {
@@ -271,14 +365,10 @@ impl AuditLogger {
         let file = if config.enabled {
             // Ensure parent directory exists
             if let Some(parent) = config.path.parent() {
-                let _ = fs::create_dir_all(parent);
+                create_audit_dir(parent);
             }
 
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&config.path)
-            {
+            match open_audit_file(&config.path) {
                 Ok(f) => {
                     tracing::info!("Audit log opened: {}", config.path.display());
                     Some(f)
@@ -302,7 +392,154 @@ impl AuditLogger {
                 file: Mutex::new(file),
                 event_counter: std::sync::atomic::AtomicU64::new(1),
                 hostname,
+                throttle: Mutex::new(HashMap::new()),
             }),
+        }
+    }
+
+    /// Whether a record of this category would be written at all.
+    fn would_log(&self, category: EventCategory) -> bool {
+        let config = &self.inner.config;
+        config.enabled
+            && (config.categories.is_empty() || config.categories.contains(&category))
+            && (category != EventCategory::DataPlane || config.log_data_packets)
+    }
+
+    /// Decide whether a rate-limited record may be written now.
+    ///
+    /// Call this *before* building the event, so suppressed records do not
+    /// consume event IDs. Summaries of windows that have ended are written
+    /// from here and from [`flush_suppressed`](Self::flush_suppressed).
+    fn admit(&self, subject: ThrottleSubject<'_>) -> bool {
+        if !self.would_log(subject.category) {
+            return false;
+        }
+
+        let now = Instant::now();
+        let peer_id = hex::encode(&subject.peer_key[..8]);
+        let mut key = format!("{}:{}", subject.kind, peer_id);
+        let mut summaries = Vec::new();
+
+        let admitted = {
+            let mut map = match self.inner.throttle.lock() {
+                Ok(m) => m,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+
+            if !map.contains_key(&key) && map.len() >= THROTTLE_MAX_KEYS {
+                Self::drain_expired(&mut map, now, &mut summaries);
+                if map.len() >= THROTTLE_MAX_KEYS {
+                    // Still full: account this record to one shared bucket.
+                    key = format!("{}:overflow", subject.kind);
+                }
+            }
+
+            let state = map.entry(key).or_insert_with(|| ThrottleState {
+                window_start: now,
+                emitted: 0,
+                suppressed: 0,
+                category: subject.category,
+                event_type: subject.event_type,
+                outcome: subject.outcome,
+                peer_id: Some(peer_id),
+                peer_name: subject.peer_name.map(String::from),
+            });
+
+            if now.duration_since(state.window_start) >= THROTTLE_WINDOW {
+                if state.suppressed > 0 {
+                    summaries.push(Self::summary_parts(state));
+                }
+                state.window_start = now;
+                state.emitted = 0;
+                state.suppressed = 0;
+            }
+
+            if state.emitted < THROTTLE_MAX_PER_WINDOW {
+                state.emitted += 1;
+                true
+            } else {
+                state.suppressed += 1;
+                false
+            }
+        };
+
+        for summary in summaries {
+            self.log_summary(summary);
+        }
+        admitted
+    }
+
+    /// Remove throttle entries whose window has ended, collecting a summary
+    /// for each one that suppressed records.
+    fn drain_expired(
+        map: &mut HashMap<String, ThrottleState>,
+        now: Instant,
+        summaries: &mut Vec<SuppressedSummary>,
+    ) {
+        map.retain(|_, state| {
+            if now.duration_since(state.window_start) < THROTTLE_WINDOW {
+                return true;
+            }
+            if state.suppressed > 0 {
+                summaries.push(Self::summary_parts(state));
+            }
+            false
+        });
+    }
+
+    fn summary_parts(state: &ThrottleState) -> SuppressedSummary {
+        SuppressedSummary {
+            count: state.suppressed,
+            category: state.category,
+            event_type: state.event_type,
+            outcome: state.outcome,
+            peer_id: state.peer_id.clone(),
+            peer_name: state.peer_name.clone(),
+        }
+    }
+
+    fn log_summary(&self, summary: SuppressedSummary) {
+        let mut ev = self.build_event(
+            summary.category,
+            EventType::AuditRecordsSuppressed,
+            summary.outcome,
+            format!(
+                "Suppressed {} repetitive {:?} audit records for peer {} in the last {}s",
+                summary.count,
+                summary.event_type,
+                summary
+                    .peer_name
+                    .as_deref()
+                    .or(summary.peer_id.as_deref())
+                    .unwrap_or("unknown"),
+                THROTTLE_WINDOW.as_secs(),
+            ),
+        );
+        ev.peer_id = summary.peer_id;
+        ev.peer_name = summary.peer_name;
+        ev.reason = Some(format!(
+            "rate_limited: {} x {:?}",
+            summary.count, summary.event_type
+        ));
+        self.log(ev);
+    }
+
+    /// Write "suppressed N records" summaries for rate-limit windows that have
+    /// ended, and forget idle peers. The daemon calls this periodically.
+    pub fn flush_suppressed(&self) {
+        if !self.inner.config.enabled {
+            return;
+        }
+        let mut summaries = Vec::new();
+        {
+            let mut map = match self.inner.throttle.lock() {
+                Ok(m) => m,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            Self::drain_expired(&mut map, Instant::now(), &mut summaries);
+        }
+        for summary in summaries {
+            self.log_summary(summary);
         }
     }
 
@@ -509,6 +746,22 @@ impl AuditLogger {
         outcome: EventOutcome,
         detail: &str,
     ) {
+        if !self.would_log(EventCategory::Handshake) {
+            return;
+        }
+        if matches!(
+            event_type,
+            EventType::HandshakeRejected | EventType::HandshakeFailed
+        ) && !self.admit(ThrottleSubject {
+            kind: "handshake-rejected",
+            category: EventCategory::Handshake,
+            event_type,
+            outcome,
+            peer_key,
+            peer_name,
+        }) {
+            return;
+        }
         let mut ev = self.build_event(
             EventCategory::Handshake,
             event_type,
@@ -546,6 +799,9 @@ impl AuditLogger {
         allowed: bool,
         rule_name: &str,
     ) {
+        if !self.would_log(EventCategory::Policy) {
+            return;
+        }
         let outcome = if allowed {
             EventOutcome::Success
         } else {
@@ -556,6 +812,19 @@ impl AuditLogger {
         } else {
             EventType::PacketDenied
         };
+        // A peer can trigger denials at packet rate: rate-limit them.
+        if !allowed
+            && !self.admit(ThrottleSubject {
+                kind: "policy-deny",
+                category: EventCategory::Policy,
+                event_type,
+                outcome,
+                peer_key,
+                peer_name,
+            })
+        {
+            return;
+        }
 
         let proto_str = match protocol {
             Some(6) => "TCP",
@@ -623,6 +892,50 @@ impl AuditLogger {
         ev.peer_id = Some(hex::encode(&peer_key[..8]));
         ev.peer_name = peer_name.map(String::from);
         ev.reason = Some(reason.to_string());
+        self.log(ev);
+    }
+
+    /// Log a peer removed because its key exceeded the maximum key age
+    pub fn log_key_expired(&self, peer_key: &[u8; 32], peer_name: Option<&str>, detail: &str) {
+        let mut ev = self.build_event(
+            EventCategory::KeyManagement,
+            EventType::KeyExpired,
+            EventOutcome::Success,
+            format!(
+                "Key expired for peer {}: {}",
+                peer_name.unwrap_or(&hex::encode(&peer_key[..4])),
+                detail,
+            ),
+        );
+        ev.peer_id = Some(hex::encode(&peer_key[..8]));
+        ev.peer_name = peer_name.map(String::from);
+        ev.reason = Some(detail.to_string());
+        self.log(ev);
+    }
+
+    /// Log a (re)load of the certificate revocation list
+    pub fn log_crl_loaded(&self, entries: usize, trigger: &str) {
+        let ev = self.build_event(
+            EventCategory::KeyManagement,
+            EventType::RevocationListLoaded,
+            EventOutcome::Success,
+            format!("Revocation list loaded ({}): {} entries", trigger, entries),
+        );
+        self.log(ev);
+    }
+
+    /// Log a failed reload of the certificate revocation list
+    pub fn log_crl_load_failed(&self, trigger: &str, error: &str) {
+        let mut ev = self.build_event(
+            EventCategory::KeyManagement,
+            EventType::RevocationListLoaded,
+            EventOutcome::Error,
+            format!(
+                "Revocation list reload failed ({}); previous list kept: {}",
+                trigger, error
+            ),
+        );
+        ev.reason = Some(error.to_string());
         self.log(ev);
     }
 
@@ -713,6 +1026,41 @@ impl AuditLogger {
         self.log(ev);
     }
 
+    /// Log a config reload with per-peer change counts
+    pub fn log_config_reload_changes(
+        &self,
+        added: usize,
+        removed: usize,
+        updated: usize,
+        total: usize,
+    ) {
+        let ev = self.build_event(
+            EventCategory::Admin,
+            EventType::ConfigReloaded,
+            EventOutcome::Success,
+            format!(
+                "Configuration reloaded: {} added, {} removed, {} updated, {} total peers",
+                added, removed, updated, total
+            ),
+        );
+        self.log(ev);
+    }
+
+    /// Log a config reload that was rejected (the running config is kept)
+    pub fn log_config_reload_rejected(&self, error: &str) {
+        let mut ev = self.build_event(
+            EventCategory::Admin,
+            EventType::ConfigReloaded,
+            EventOutcome::Failure,
+            format!(
+                "Configuration reload rejected; running configuration kept: {}",
+                error
+            ),
+        );
+        ev.reason = Some(error.to_string());
+        self.log(ev);
+    }
+
     /// Log session expiry / forced re-key
     pub fn log_session_expired(
         &self,
@@ -744,6 +1092,16 @@ impl AuditLogger {
         old_endpoint: Option<SocketAddr>,
         new_endpoint: SocketAddr,
     ) {
+        if !self.admit(ThrottleSubject {
+            kind: "endpoint-changed",
+            category: EventCategory::Connection,
+            event_type: EventType::EndpointChanged,
+            outcome: EventOutcome::Success,
+            peer_key,
+            peer_name,
+        }) {
+            return;
+        }
         let mut ev = self.build_event(
             EventCategory::Connection,
             EventType::EndpointChanged,
@@ -778,8 +1136,11 @@ impl AuditLogger {
         let _ = fs::rename(path, &rotated);
 
         // Re-open
-        let mut guard = self.inner.file.lock().unwrap();
-        *guard = OpenOptions::new().create(true).append(true).open(path).ok();
+        let mut guard = match self.inner.file.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = open_audit_file(path).ok();
 
         tracing::info!("Audit log rotated: {} -> {}", path.display(), rotated);
     }
@@ -867,6 +1228,116 @@ mod tests {
         assert!(contents.contains("employee departed"));
 
         // Cleanup
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_logger(name: &str) -> (AuditLogger, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("dybervpn-audit-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log_path = dir.join("audit.jsonl");
+        let logger = AuditLogger::new(AuditConfig {
+            enabled: true,
+            path: log_path.clone(),
+            max_size_bytes: 10 * 1024 * 1024,
+            rotate_count: 3,
+            log_data_packets: false,
+            categories: vec![],
+            interface_name: "dvpn-test".to_string(),
+        });
+        (logger, dir)
+    }
+
+    #[test]
+    fn repetitive_denials_are_rate_limited_per_peer() {
+        let (logger, dir) = temp_logger("throttle");
+        let deny = |key: [u8; 32]| {
+            logger.log_policy_decision(
+                &key,
+                None,
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
+                Some(22),
+                Some(6),
+                false,
+                "deny-ssh",
+            )
+        };
+        for _ in 0..1000 {
+            deny([0xAA; 32]);
+        }
+        // A different peer has its own budget.
+        deny([0xBB; 32]);
+
+        let contents = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let lines = contents.lines().count() as u32;
+        assert_eq!(lines, THROTTLE_MAX_PER_WINDOW + 1);
+
+        // Pretend the window ended: the summary record reports the rest.
+        {
+            let mut map = logger.inner.throttle.lock().unwrap();
+            for state in map.values_mut() {
+                state.window_start = state
+                    .window_start
+                    .checked_sub(THROTTLE_WINDOW)
+                    .expect("monotonic clock is older than the throttle window");
+            }
+        }
+        logger.flush_suppressed();
+        let contents = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let summary = contents
+            .lines()
+            .find(|l| l.contains("audit_records_suppressed"))
+            .expect("summary record");
+        let suppressed = 1000 - THROTTLE_MAX_PER_WINDOW;
+        assert!(summary.contains(&format!("Suppressed {} ", suppressed)));
+        assert!(logger.inner.throttle.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suppressed_records_do_not_consume_event_ids() {
+        let (logger, dir) = temp_logger("ids");
+        for _ in 0..50 {
+            logger.log_endpoint_changed(
+                &[0xCC; 32],
+                None,
+                None,
+                "192.0.2.1:51820".parse().unwrap(),
+            );
+        }
+        logger.log_daemon_started("hybrid", 1);
+        let contents = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        let last: serde_json::Value =
+            serde_json::from_str(contents.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            last["event_id"].as_u64().unwrap(),
+            u64::from(THROTTLE_MAX_PER_WINDOW) + 1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (logger, dir) = temp_logger("perms");
+        logger.log_daemon_started("hybrid", 1);
+        let path = dir.join("audit.jsonl");
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // An existing world-readable log is tightened when reopened.
+        drop(logger);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = AuditLogger::new(AuditConfig {
+            enabled: true,
+            path: path.clone(),
+            ..AuditConfig::default()
+        });
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

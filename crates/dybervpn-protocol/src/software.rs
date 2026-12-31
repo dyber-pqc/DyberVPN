@@ -272,6 +272,23 @@ impl CryptoBackend for SoftwareBackend {
         Ok(MlDsaSignature(sig_bytes.to_vec()))
     }
 
+    fn mldsa_public_from_secret(
+        &self,
+        secret_key: &MlDsaSecretKey,
+    ) -> CryptoResult<MlDsaPublicKey> {
+        let sk_bytes = secret_key.as_bytes();
+        if sk_bytes.len() != mldsa65::SECRET_KEY_SIZE {
+            return Err(CryptoError::KeyGeneration("Invalid secret key size".into()));
+        }
+        let sk_array: ml_dsa::ExpandedSigningKey<MlDsa65> = sk_bytes
+            .try_into()
+            .map_err(|_| CryptoError::KeyGeneration("Failed to convert secret key".into()))?;
+        #[allow(deprecated)]
+        let signing_key = ml_dsa::SigningKey::<MlDsa65>::from_expanded(&sk_array);
+        let pk_encoded = signing_key.verifying_key().encode();
+        Ok(MlDsaPublicKey(AsRef::<[u8]>::as_ref(&pk_encoded).to_vec()))
+    }
+
     fn mldsa_verify(
         &self,
         public_key: &MlDsaPublicKey,

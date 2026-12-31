@@ -268,7 +268,10 @@ impl std::fmt::Debug for NoiseParams {
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
             .field("sending_mac1_key", &self.sending_mac1_key)
-            .field("preshared_key", &self.preshared_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -279,23 +282,20 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
-    /// Store the init message we sent (for PQ-auth transcript reconstruction)
-    sent_init: Option<[u8; 148]>,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HandshakeInitSentState")
             .field("local_index", &self.local_index)
-            .field("hash", &self.hash)
-            .field("chaining_key", &self.chaining_key)
+            .field("hash", &"<redacted>")
+            .field("chaining_key", &"<redacted>")
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
             .finish()
     }
 }
 
-#[derive(Debug)]
 enum HandshakeState {
     /// No handshake in process
     None,
@@ -310,6 +310,28 @@ enum HandshakeState {
     },
     /// Handshake was established too long ago (implies no handshake is in progress)
     Expired,
+}
+
+// Hand-written so the chaining key and hash never reach logs (audit CRYPTO-8).
+impl std::fmt::Debug for HandshakeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HandshakeState::None => f.write_str("None"),
+            HandshakeState::InitSent(s) => f.debug_tuple("InitSent").field(s).finish(),
+            HandshakeState::InitReceived {
+                peer_ephemeral_public,
+                peer_index,
+                ..
+            } => f
+                .debug_struct("InitReceived")
+                .field("hash", &"<redacted>")
+                .field("chaining_key", &"<redacted>")
+                .field("peer_ephemeral_public", peer_ephemeral_public)
+                .field("peer_index", peer_index)
+                .finish(),
+            HandshakeState::Expired => f.write_str("Expired"),
+        }
+    }
 }
 
 pub struct Handshake {
@@ -485,16 +507,12 @@ impl Handshake {
         self.cookies.write_cookie = None;
     }
 
-    /// Get the init message we sent (for PQ-auth transcript reconstruction)
-    /// Returns None if we're not in InitSent state or if the init wasn't stored
-    pub(crate) fn get_sent_init(&self) -> Option<&[u8; 148]> {
-        match &self.state {
-            HandshakeState::InitSent(state) => state.sent_init.as_ref(),
-            _ => match &self.previous {
-                HandshakeState::InitSent(state) => state.sent_init.as_ref(),
-                _ => None,
-            },
-        }
+    /// True if an initiation with this sender index is still awaiting a
+    /// response (it is the current or the previous initiation we sent).
+    pub(crate) fn is_awaiting_response(&self, local_index: u32) -> bool {
+        [&self.state, &self.previous]
+            .into_iter()
+            .any(|s| matches!(s, HandshakeState::InitSent(s) if s.local_index == local_index))
     }
 
     // The index used is 24 bits for peer index, allowing for 16M active peers per server and 8 bits for cyclic session index
@@ -678,7 +696,13 @@ impl Handshake {
         } else {
             self.state = HandshakeState::None;
         }
-        Ok(Session::new(local_index, peer_index, temp3, temp2, chaining_key))
+        Ok(Session::new(
+            local_index,
+            peer_index,
+            temp3,
+            temp2,
+            chaining_key,
+        ))
     }
 
     pub(super) fn receive_cookie_reply(
@@ -810,10 +834,6 @@ impl Handshake {
 
         let time_now = Instant::now();
 
-        // Store a copy of the init message for PQ-auth transcript reconstruction
-        let mut sent_init = [0u8; 148];
-        sent_init.copy_from_slice(&dst[..148]);
-
         self.previous = std::mem::replace(
             &mut self.state,
             HandshakeState::InitSent(HandshakeInitSentState {
@@ -822,7 +842,6 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
-                sent_init: Some(sent_init),
             }),
         );
 
@@ -919,7 +938,10 @@ impl Handshake {
 
         let dst = self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_RESP_SZ])?;
 
-        Ok((dst, Session::new(local_index, peer_index, temp2, temp3, chaining_key)))
+        Ok((
+            dst,
+            Session::new(local_index, peer_index, temp2, temp3, chaining_key),
+        ))
     }
 }
 

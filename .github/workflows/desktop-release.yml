@@ -1,7 +1,25 @@
 # DyberVPN Desktop App Release
 # Copyright 2026 Dyber, Inc.
 #
-# Builds signed Tauri installers for Windows, macOS, and Linux on tag push.
+# Builds Tauri installers for Windows, macOS, and Linux on tag push and
+# attaches them, with SHA256SUMS-desktop.txt, to the GitHub release.
+#
+#   verify (tests + clippy) ──────────────┐
+#   build-desktop (matrix, contents: read) ┴─> attach-to-release (contents: write)
+#
+# Code signing of the installers is optional and switched on by secrets:
+#   Windows Authenticode : WINDOWS_CERTIFICATE (base64 .pfx),
+#                          WINDOWS_CERTIFICATE_PASSWORD
+#                          (optional repo variable WINDOWS_TIMESTAMP_URL)
+#   macOS codesign       : APPLE_CERTIFICATE (base64 .p12),
+#                          APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY
+#   macOS notarization   : APPLE_ID, APPLE_PASSWORD (app-specific), APPLE_TEAM_ID
+#   Tauri updater        : TAURI_SIGNING_PRIVATE_KEY(_PASSWORD), only used if
+#                          the updater is enabled in tauri.conf.json
+# When a certificate secret is configured, the produced installers are
+# verified and the job fails if they are not signed. When it is absent, the
+# release notes say that the installers for that platform are UNSIGNED.
+# No build caches are restored here (cache-poisoning hardening).
 
 name: Desktop Release
 
@@ -11,16 +29,80 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read # checkout only; jobs that need more ask for it
+
+# Never cancel a release that is already running for the same tag.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
-permissions:
-  contents: write
-
 jobs:
+  # CI gate for the tagged commit: desktop backend lint + CLI sidecar tests.
+  verify:
+    name: Verify (test + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: desktop
+        run: npx --no vite build
+
+      - name: Test CLI sidecar
+        run: cargo test --workspace --release --locked
+
+      - name: Create sidecar placeholder
+        shell: bash
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p desktop/src-tauri/binaries
+          touch "desktop/src-tauri/binaries/dybervpn-${triple}"
+
+      - name: Check formatting
+        working-directory: desktop/src-tauri
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        working-directory: desktop/src-tauri
+        run: cargo clippy --locked -- -D warnings
+
   build-desktop:
     name: Desktop (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
+    # Store the Windows/Apple/Tauri signing secrets in this environment and
+    # restrict it to `v*` tags so no other ref can read them.
+    environment: desktop-signing
     strategy:
       fail-fast: false
       matrix:
@@ -35,18 +117,19 @@ jobs:
             runner: macos-latest
             bundles: dmg,app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
+          package-manager-cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          workspaces: desktop/src-tauri -> target
+          toolchain: stable
 
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
@@ -61,77 +144,253 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: desktop
-        run: npm ci || npm install
-
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli@^2
+        run: npm ci
 
       # Build the DyberVPN CLI and stage it as the Tauri externalBin sidecar
       # for this platform (the desktop app shells out to it).
       - name: Build CLI sidecar
         shell: bash
         run: |
+          set -euo pipefail
           triple=$(rustc -vV | sed -n 's/^host: //p')
           ext=""; case "$triple" in *windows*) ext=".exe";; esac
-          cargo build --release -p dybervpn-cli
+          cargo build --release --locked -p dybervpn-cli
           mkdir -p desktop/src-tauri/binaries
           cp "target/release/dybervpn${ext}" "desktop/src-tauri/binaries/dybervpn-${triple}${ext}"
 
+      # Windows Authenticode: import the certificate into the user store and
+      # point Tauri at its thumbprint through a --config overlay.
+      - name: Import Windows code-signing certificate
+        id: wincert
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:WINDOWS_CERTIFICATE) {
+            Write-Output '::warning::WINDOWS_CERTIFICATE is not configured: Windows installers will be UNSIGNED'
+            'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          try {
+            $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          } finally {
+            Remove-Item -Force $pfx
+          }
+          $config = Join-Path $env:RUNNER_TEMP 'tauri.windows-signing.json'
+          @{ bundle = @{ windows = @{
+              certificateThumbprint = $cert.Thumbprint
+              digestAlgorithm = 'sha256'
+              timestampUrl = $env:TIMESTAMP_URL
+          } } } | ConvertTo-Json -Depth 5 | Out-File -FilePath $config -Encoding utf8
+          "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "config=$config" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build Tauri app
         working-directory: desktop
-        run: cargo tauri build --bundles ${{ matrix.bundles }}
+        shell: bash
         env:
+          BUNDLES: ${{ matrix.bundles }}
+          TAURI_EXTRA_CONFIG: ${{ steps.wincert.outputs.config }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-
-      - name: Collect artifacts (Linux)
-        if: matrix.platform == 'linux'
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          mkdir -p dist
-          cp desktop/src-tauri/target/release/bundle/deb/*.deb dist/ 2>/dev/null || true
-          cp desktop/src-tauri/target/release/bundle/appimage/*.AppImage dist/ 2>/dev/null || true
+          set -euo pipefail
+          # Tauri treats a set-but-empty variable as configured; unset the
+          # ones whose secret is missing so unsigned builds still work.
+          for v in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+                   APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                   APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!v:-}" ]; then unset "$v"; fi
+          done
+          # Notarization only makes sense for a signed app.
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              echo "::warning::APPLE_CERTIFICATE is not configured: macOS app/dmg will be UNSIGNED and not notarized"
+            fi
+          fi
+          args=(build --bundles "$BUNDLES")
+          if [ -n "${TAURI_EXTRA_CONFIG:-}" ]; then
+            args+=(--config "$TAURI_EXTRA_CONFIG")
+          fi
+          npx --no tauri "${args[@]}"
 
-      - name: Collect artifacts (Windows)
-        if: matrix.platform == 'windows'
-        shell: bash
+      - name: Verify Authenticode signatures (Windows)
+        if: matrix.platform == 'windows' && steps.wincert.outputs.signed == 'true'
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cp desktop/src-tauri/target/release/bundle/nsis/*.exe dist/ 2>/dev/null || true
-          cp desktop/src-tauri/target/release/bundle/msi/*.msi dist/ 2>/dev/null || true
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe, desktop/src-tauri/target/release/bundle/msi/*.msi)
+          if ($files.Count -eq 0) { throw 'no Windows installers found' }
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            Write-Output "$($f.Name): $($sig.Status) $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') { throw "$($f.Name) is not validly signed ($($sig.Status))" }
+          }
 
-      - name: Collect artifacts (macOS)
+      - name: Verify code signature (macOS)
         if: matrix.platform == 'macos'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
         run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE}" ]; then
+            echo "Unsigned build (no APPLE_CERTIFICATE); skipping signature verification"
+            exit 0
+          fi
+          shopt -s nullglob
+          apps=(desktop/src-tauri/target/release/bundle/macos/*.app)
+          [ ${#apps[@]} -gt 0 ] || { echo "::error::no .app bundle found"; exit 1; }
+          for app in "${apps[@]}"; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+          done
+
+      # Records whether this platform's installers were signed, for the
+      # release notes. Only booleans are derived from the secrets.
+      - name: Collect artifacts
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          WINDOWS_SIGNED: ${{ steps.wincert.outputs.signed == 'true' }}
+          MACOS_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          MACOS_NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_ID != '' && secrets.APPLE_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle=desktop/src-tauri/target/release/bundle
           mkdir -p dist
-          cp -r desktop/src-tauri/target/release/bundle/dmg/*.dmg dist/ 2>/dev/null || true
+          # copy_required <bundle subdir> <extension>: fail if nothing matches.
+          copy_required() {
+            set -- "$bundle/$1"/*."$2"
+            if [ $# -eq 0 ]; then
+              echo "::error::expected installer missing: $bundle/$1/*.$2"
+              exit 1
+            fi
+            cp -- "$@" dist/
+          }
+          case "$PLATFORM" in
+            linux)   copy_required deb deb; copy_required appimage AppImage ;;
+            windows) copy_required nsis exe; copy_required msi msi ;;
+            macos)   copy_required dmg dmg ;;
+            *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
+          esac
+          case "$PLATFORM" in
+            windows) signed="$WINDOWS_SIGNED"; notarized=false ;;
+            macos)   signed="$MACOS_SIGNED"; notarized="$MACOS_NOTARIZED" ;;
+            *)       signed=false; notarized=false ;;
+          esac
+          printf 'signed=%s\nnotarized=%s\n' "$signed" "$notarized" > "dist/signing-status-${PLATFORM}.txt"
+          ls -la dist
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ matrix.platform }}
           path: dist/*
+          if-no-files-found: error
 
   # Attach desktop installers to the GitHub release
   attach-to-release:
     name: Attach to Release
-    needs: [build-desktop]
+    needs: [verify, build-desktop]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the release / upload installers
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: desktop-*
           path: artifacts/
           merge-multiple: true
 
-      - name: Generate checksums
+      - name: Check artifacts and generate checksums
+        working-directory: artifacts
         run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS-desktop.txt 2>/dev/null || true
+          set -euo pipefail
+          shopt -s nullglob
+          for ext in deb AppImage exe msi dmg; do
+            set -- *."$ext"
+            [ $# -gt 0 ] || { echo "::error::no .$ext installer in artifacts"; exit 1; }
+          done
+          sha256sum -- *.deb *.AppImage *.exe *.msi *.dmg > SHA256SUMS-desktop.txt
           cat SHA256SUMS-desktop.txt
 
+      # Signing status comes from the build jobs (signing-status-*.txt), so
+      # this job needs no access to the signing secrets.
+      - name: Write signing status to the release notes
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          status() {
+            local v
+            v=$(sed -n "s/^$2=//p" "signing-status-$1.txt")
+            [ -n "$v" ] || { echo "::error::no $2 status for $1"; exit 1; }
+            printf '%s' "$v"
+          }
+          WINDOWS_SIGNED=$(status windows signed)
+          MACOS_SIGNED=$(status macos signed)
+          MACOS_NOTARIZED=$(status macos notarized)
+          {
+            echo "<!-- dybervpn:desktop-notes -->"
+            echo "### Desktop installers"
+            echo
+            echo "Checksums: \`SHA256SUMS-desktop.txt\`."
+            echo
+            if [ "$WINDOWS_SIGNED" = "true" ]; then
+              echo "- **Windows** (.exe, .msi): Authenticode-signed."
+            else
+              echo "- **Windows** (.exe, .msi): **UNSIGNED**. Windows SmartScreen will warn; verify the SHA-256 checksum before installing."
+            fi
+            if [ "$MACOS_SIGNED" = "true" ] && [ "$MACOS_NOTARIZED" = "true" ]; then
+              echo "- **macOS** (.dmg): signed and notarized."
+            elif [ "$MACOS_SIGNED" = "true" ]; then
+              echo "- **macOS** (.dmg): signed, **NOT notarized**. Gatekeeper will warn."
+            else
+              echo "- **macOS** (.dmg): **UNSIGNED** and not notarized. Gatekeeper will block it by default; verify the SHA-256 checksum before installing."
+            fi
+            echo "- **Linux** (.deb, .AppImage): not code-signed; verify the SHA-256 checksum."
+          } > ../desktop-notes.md
+          cat ../desktop-notes.md
+
+      # Uses the preinstalled gh CLI instead of a third-party release action.
+      # The Release workflow publishes to the same release; whichever finishes
+      # first creates it and the other merges its notes and uploads.
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${REF_NAME#v}"
+          prerelease=false
+          case "$REF_NAME" in *-*) prerelease=true ;; esac
+          files=(artifacts/*.deb artifacts/*.AppImage artifacts/*.exe artifacts/*.msi \
+                 artifacts/*.dmg artifacts/SHA256SUMS-desktop.txt)
+          if gh release create "$REF_NAME" --repo "$REPO" --verify-tag \
+               --title "DyberVPN v${VERSION}" --notes-file desktop-notes.md \
+               --prerelease="$prerelease" "${files[@]}"; then
+            exit 0
+          fi
+          echo "Release ${REF_NAME} already exists; appending desktop notes and uploading installers"
+          gh release view "$REF_NAME" --repo "$REPO" --json body --jq .body > existing-notes.md
+          if ! grep -q '<!-- dybervpn:desktop-notes -->' existing-notes.md; then
+            { cat existing-notes.md; echo; cat desktop-notes.md; } > merged-notes.md
+            gh release edit "$REF_NAME" --repo "$REPO" --notes-file merged-notes.md
+          fi
+          gh release upload "$REF_NAME" --repo "$REPO" --clobber "${files[@]}"

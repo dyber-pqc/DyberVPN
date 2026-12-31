@@ -1,0 +1,106 @@
+# cargo-deny configuration for the DyberVPN workspace
+# Copyright 2026 Dyber, Inc.
+#
+# Run locally with:   cargo deny --locked check
+# CI runs the same command in .github/workflows/security-audit.yml and fails
+# on any error.
+#
+# Scope: the root workspace (boringtun + crates/dybervpn-*). The Tauri desktop
+# app (desktop/src-tauri) has its own Cargo.lock and is audited separately with
+# cargo-audit; these ignores deliberately do NOT apply to it.
+
+[graph]
+# Empty = evaluate every target, so Windows/macOS-only dependencies are
+# license- and advisory-checked too.
+targets = []
+all-features = true
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# ---------------------------------------------------------------------------
+# Advisories (RustSec)
+# ---------------------------------------------------------------------------
+# Vulnerabilities are always errors. Unmaintained and unsound notices are
+# errors for the whole graph; yanked crates are warnings (fix with
+# `cargo update`, they cannot be ignored per advisory).
+#
+# Every ignore below MUST state why it is not exploitable in this workspace
+# or which dependency change is pending. Keep this list in sync with
+# .cargo/audit.toml. cargo-deny warns ("advisory-not-detected") when an
+# ignore no longer matches anything: delete the entry when that happens.
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+ignore = [
+    # --- dev-dependency only (criterion 0.3 -> boringtun benches) -----------
+    { id = "RUSTSEC-2024-0375", reason = "atty (unmaintained): dev-dependency only via criterion 0.3.6 in boringtun benches; never shipped. Pending: move boringtun to criterion 0.5+." },
+    { id = "RUSTSEC-2021-0145", reason = "atty unaligned read: Windows-only and only with a custom global allocator; dev-dependency only via criterion 0.3.6. Pending: criterion 0.5+." },
+    { id = "RUSTSEC-2021-0127", reason = "serde_cbor (unmaintained): dev-dependency only via criterion 0.3.6 in boringtun benches. Pending: criterion 0.5+." },
+
+    # --- runtime dependencies, not reachable / not exploitable ---------------
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 AVX-512 bug: in 4.x the AVX-512 backend is only compiled on a nightly toolchain; all builds use stable. x25519 (x-only) is unaffected. Pending: curve25519-dalek 5.1 via x25519-dalek/ed25519-dalek upgrade." },
+
+    # --- unmaintained notices, no known vulnerability ------------------------
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (no vulnerability): direct dependency of dybervpn-cli/-metrics/-tunnel. Pending: migrate to jiff or time." },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained (no vulnerability): direct dependency of dybervpn-tunnel. Pending: migrate to jiff." },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils unmaintained (no vulnerability): transitive via hyper 1.x -> axum 0.7 (dybervpn-metrics). Pending: upstream hyper/axum upgrade." },
+]
+
+# ---------------------------------------------------------------------------
+# Licenses
+# ---------------------------------------------------------------------------
+# Permissive licenses present in the current dependency tree (see
+# `cargo deny list`). Adding a license here is a legal decision: get review.
+[licenses]
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    # webpki-roots (Mozilla CA bundle data), pulled in with rustls for
+    # `dybervpn enroll` by the pending dybervpn-cli change.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+# ---------------------------------------------------------------------------
+# Bans
+# ---------------------------------------------------------------------------
+[bans]
+multiple-versions = "warn"
+# The workspace crates depend on each other by path without a version
+# requirement. cargo-deny treats that as a wildcard because the crates are not
+# marked `publish = false`; allow it until that metadata is added.
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+# ---------------------------------------------------------------------------
+# Sources: crates.io only
+# ---------------------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

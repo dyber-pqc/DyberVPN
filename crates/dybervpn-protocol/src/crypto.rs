@@ -124,6 +124,21 @@ pub trait CryptoBackend: Send + Sync {
         signature: &MlDsaSignature,
     ) -> CryptoResult<bool>;
 
+    /// Derive the ML-DSA-65 public key that belongs to a secret key.
+    ///
+    /// The expanded FIPS 204 secret key (rho, K, tr, s1, s2, t0) does not
+    /// contain the public key, so it has to be recomputed (audit CRYPTO-5).
+    fn mldsa_public_from_secret(
+        &self,
+        secret_key: &MlDsaSecretKey,
+    ) -> CryptoResult<MlDsaPublicKey> {
+        let _ = secret_key;
+        Err(CryptoError::KeyGeneration(format!(
+            "{} cannot derive an ML-DSA public key from a secret key",
+            self.name()
+        )))
+    }
+
     // ========================================================================
     // Entropy
     // ========================================================================

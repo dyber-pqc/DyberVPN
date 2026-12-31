@@ -1,13 +1,18 @@
 # Dependency Updates
 # Copyright 2026 Dyber, Inc.
+#
+# `cooldown` delays version updates until a release has been public for a few
+# days (supply-chain hardening). Security updates are not delayed.
 
 version: 2
 updates:
-  # Rust dependencies
+  # Rust dependencies (root workspace)
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     labels:
       - "dependencies"
@@ -36,22 +41,81 @@ updates:
           - "blake2"
           - "sha2"
 
-  # GitHub Actions
+  # Rust dependencies (Tauri desktop backend, separate Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/desktop/src-tauri"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "rust"
+      - "desktop"
+    commit-message:
+      prefix: "deps(desktop)"
+    groups:
+      tauri:
+        patterns:
+          - "tauri"
+          - "tauri-*"
+      desktop-rust-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "tauri"
+          - "tauri-*"
+
+  # npm dependencies (desktop frontend)
+  - package-ecosystem: "npm"
+    directory: "/desktop"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "javascript"
+      - "desktop"
+    commit-message:
+      prefix: "deps(desktop)"
+    groups:
+      tauri-js:
+        patterns:
+          - "@tauri-apps/*"
+      npm-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "@tauri-apps/*"
+
+  # GitHub Actions (workflows pin full commit SHAs with a `# vX.Y.Z`
+  # comment; Dependabot updates both)
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "dependencies"
       - "ci"
     commit-message:
       prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
-  # Docker
+  # Docker base images (deploy/Dockerfile, pinned by digest)
   - package-ecosystem: "docker"
     directory: "/deploy"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     labels:
       - "dependencies"
       - "docker"

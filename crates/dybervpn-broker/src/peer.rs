@@ -50,6 +50,15 @@ pub struct BrokerPeer {
 
     /// Packets stitched through this peer
     pub stitched_packets: u64,
+
+    /// Control-plane connection that owns this registration (Connectors
+    /// only). Cleanup and re-registration are restricted to the owning
+    /// connection (security audit BRK-2).
+    pub control_conn_id: Option<u64>,
+
+    /// Tunnel source IPs bound to this peer in the reverse-routing map
+    /// (Clients only, capped per peer — security audit BRK-4).
+    pub bound_ips: Vec<IpAddr>,
 }
 
 impl BrokerPeer {
@@ -67,6 +76,8 @@ impl BrokerPeer {
             tx_bytes: 0,
             rx_bytes: 0,
             stitched_packets: 0,
+            control_conn_id: None,
+            bound_ips: Vec::new(),
         }
     }
 

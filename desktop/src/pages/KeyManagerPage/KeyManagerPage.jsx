@@ -5,30 +5,37 @@ import { ModeTag } from "../../components/ModeTag/ModeTag";
 import styles from "./KeyManagerPage.module.css";
 
 const MODES = [
-  { mode: "hybrid", label: "Hybrid", desc: "ML-KEM-768 + X25519 + Ed25519 + ML-DSA-65", color: "#a78bfa", icon: "\u2B21", detail: "Recommended for production. Defense-in-depth with classical and post-quantum." },
-  { mode: "pqonly", label: "PQ-Only", desc: "ML-KEM-768 + ML-DSA-65", color: "#34d399", icon: "\u25C8", detail: "Maximum quantum resistance. CNSA 2.0 strict compliance." },
-  { mode: "classic", label: "Classic", desc: "X25519 + Ed25519 (WireGuard compatible)", color: "#9ca3af", icon: "\u25CB", detail: "Standard WireGuard keys. Not quantum-resistant." },
+  { mode: "hybrid", label: "Hybrid", desc: "ML-KEM-768 + X25519 key exchange", color: "#a78bfa", icon: "\u2B21", detail: "Recommended for production. Defense-in-depth with classical and post-quantum." },
+  { mode: "pqonly", label: "PQ-Only", desc: "ML-KEM-768 + X25519, ML-DSA-65 authentication", color: "#34d399", icon: "\u25C8", detail: "Post-quantum key exchange and authentication." },
+  { mode: "classic", label: "Classic", desc: "X25519 (WireGuard compatible)", color: "#9ca3af", icon: "\u25CB", detail: "Standard WireGuard keys. Not quantum-resistant." },
 ];
+
+// Parse `dybervpn genkey -f toml` output into display sections. Public keys are
+// printed as TOML comments (`# public_key = "..."`) so they can be pasted into a
+// config without being active; comment headers ("# Signing Keys") start sections.
+const KEY_LINE = /^(#\s*)?([A-Za-z0-9_-]+)\s*=\s*"?([^"]*)"?\s*$/;
+const PREAMBLE = /^#\s*(DyberVPN Key Pair|Mode:|Generated:)/;
 
 function parseKeyOutput(output) {
   const sections = [];
   let current = null;
-  for (const line of output.split("\n")) {
+  const start = (header) => {
+    if (current && current.lines.length) sections.push(current);
+    current = { header, lines: [] };
+  };
+  for (const line of String(output).split("\n")) {
     const t = line.trim();
     if (!t) continue;
-    if (t.startsWith("[") && t.endsWith("]")) {
-      if (current) sections.push(current);
-      current = { header: t.slice(1, -1), lines: [] };
-    } else if (current) {
-      const eq = t.indexOf("=");
-      if (eq > 0) {
-        const key = t.slice(0, eq).trim();
-        const value = t.slice(eq + 1).trim();
-        current.lines.push({ key, value, isPrivate: key.toLowerCase().includes("private") || key.toLowerCase().includes("secret") });
-      }
+    if (t.startsWith("[") && t.endsWith("]")) { start(t.slice(1, -1)); continue; }
+    const m = t.match(KEY_LINE);
+    if (m) {
+      if (!current) start("keys");
+      current.lines.push({ key: m[2], value: m[3], isPrivate: /private|secret/i.test(m[2]) });
+      continue;
     }
+    if (t.startsWith("#") && current && !PREAMBLE.test(t)) start(t.replace(/^#\s*/, ""));
   }
-  if (current) sections.push(current);
+  if (current && current.lines.length) sections.push(current);
   return sections;
 }
 

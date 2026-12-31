@@ -92,6 +92,20 @@ fn default_interface_name() -> String {
     "dvpn0".to_string()
 }
 
+/// Returns true if `name` is an acceptable network interface name:
+/// 1–15 characters of `[A-Za-z0-9_-]` (the Linux `IFNAMSIZ` limit).
+///
+/// The name ends up in PID-file paths, `ip`/`netsh` arguments and log
+/// lines, so anything else (path separators, `..`, spaces, control
+/// characters) is rejected (security audit BRK-16).
+pub fn is_valid_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Hardware acceleration configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HardwareConfig {
@@ -430,6 +444,14 @@ impl Config {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), ConfigError> {
+        // Interface name is used in file paths and command arguments.
+        if !is_valid_interface_name(&self.interface.name) {
+            return Err(ConfigError::ValidationError(format!(
+                "interface name {:?} is invalid: must be 1-15 characters of [A-Za-z0-9_-]",
+                self.interface.name
+            )));
+        }
+
         // Check that private key is valid base64 and correct length
         let private_bytes = base64::decode(&self.interface.private_key)
             .map_err(|_| ConfigError::InvalidKey("private_key is not valid base64".into()))?;
@@ -646,6 +668,46 @@ mode = "hybrid"
 
         let err = result.unwrap_err();
         assert!(matches!(err, ConfigError::MissingField(_)));
+    }
+
+    #[test]
+    fn test_interface_name_validation() {
+        for ok in ["dvpn0", "wg-0", "a", "tun_1", "abcdefghijklmno"] {
+            assert!(is_valid_interface_name(ok), "{} should be valid", ok);
+        }
+        for bad in [
+            "",
+            "abcdefghijklmnop", // 16 chars
+            "../etc",
+            "dvpn/0",
+            "dvpn 0",
+            "dvpn0\n",
+            "dvpn.0",
+            "dvpn0;rm",
+            "ünï",
+        ] {
+            assert!(!is_valid_interface_name(bad), "{:?} should be invalid", bad);
+        }
+
+        let good = format!(
+            "[interface]\nname = \"wg-test_1\"\nprivate_key = \"{}\"\naddress = \"10.0.0.1/24\"\nmode = \"classic\"\n",
+            TEST_PRIVATE_KEY
+        );
+        assert!(Config::from_str(&good).is_ok());
+
+        for name in ["../../tmp/x", "a b", "this-name-is-too-long", ""] {
+            let cfg = format!(
+                "[interface]\nname = \"{}\"\nprivate_key = \"{}\"\naddress = \"10.0.0.1/24\"\nmode = \"classic\"\n",
+                name, TEST_PRIVATE_KEY
+            );
+            let err = Config::from_str(&cfg).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::ValidationError(_)),
+                "{:?}: {:?}",
+                name,
+                err
+            );
+        }
     }
 
     #[test]

@@ -45,6 +45,25 @@ const MAX_QUEUE_DEPTH: usize = 256;
 /// number of sessions in the ring, better keep a PoT
 const N_SESSIONS: usize = 8;
 
+/// Offset of MAC1 in a classic handshake initiation (everything before the MACs).
+const HANDSHAKE_INIT_MAC1_OFF: usize = 116;
+/// The classic handshake keeps at most two initiations in flight (current and
+/// previous); keep the matching post-quantum state for the same two.
+const MAX_PENDING_PQ_INITS: usize = 2;
+
+/// Post-quantum state for one handshake initiation we sent.
+///
+/// It is keyed by the sender index of that initiation so a delayed response to
+/// an earlier initiation is decapsulated with the ML-KEM key that was actually
+/// sent with it (security audit CRYPTO-4), and the ML-DSA transcript is rebuilt
+/// from the matching initiation.
+struct PendingPqInit {
+    local_index: u32,
+    state: hybrid_integration::HybridInitiatorState,
+    /// Bytes 0..116 of the classic initiation (message type 1, before MAC1/MAC2).
+    init_prefix: [u8; HANDSHAKE_INIT_MAC1_OFF],
+}
+
 // Re-export hybrid handshake types
 pub use hybrid_handshake::{
     HybridHandshakeState,
@@ -89,8 +108,8 @@ pub struct Tunn {
     handshake: handshake::Handshake,
     /// Operating mode (Classic, Hybrid, PqOnly)
     mode: OperatingMode,
-    /// PQ initiator state (when we initiate handshake)
-    pq_initiator_state: Option<hybrid_integration::HybridInitiatorState>,
+    /// PQ initiator state for the handshake initiations still awaiting a response
+    pq_pending: VecDeque<PendingPqInit>,
     /// ML-DSA signing keypair (for pq-only mode authentication)
     mldsa_keypair: Option<MlDsaKeyPair>,
     /// Peer's ML-DSA public key (for verifying peer in pq-only mode)
@@ -194,7 +213,7 @@ impl Tunn {
                 nonce: &src[8..32],
                 encrypted_cookie: &src[32..64],
             }),
-            (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+            (DATA, DATA_OVERHEAD_SZ..=usize::MAX) => Packet::PacketData(PacketData {
                 receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
                 counter: u64::from_le_bytes(src[8..16].try_into().unwrap()),
                 encrypted_encapsulated_packet: &src[16..],
@@ -269,7 +288,7 @@ impl Tunn {
                 preshared_key,
             ),
             mode: OperatingMode::Classic,
-            pq_initiator_state: None,
+            pq_pending: VecDeque::new(),
             mldsa_keypair: None,
             peer_mldsa_public_key: None,
             sessions: Default::default(),
@@ -421,11 +440,44 @@ impl Tunn {
         self.handle_verified_packet(packet, dst)
     }
 
-    pub(crate) fn handle_verified_packet<'a>(
+    /// Returns true if a handshake message of this kind may be processed by a
+    /// tunnel in the configured operating mode.
+    ///
+    /// Each mode accepts exactly one handshake family: Classic 1/2, Hybrid 5/6,
+    /// PQ-only 7/8. Anything else is rejected *before* any state changes, so an
+    /// on-path attacker cannot strip the ML-KEM / ML-DSA material and downgrade
+    /// the handshake (security audit CRYPTO-1 / CRYPTO-2 / TUN-1).
+    fn handshake_allowed(&self, packet: &Packet) -> bool {
+        match packet {
+            Packet::PacketData(_) | Packet::PacketCookieReply(_) => true,
+            Packet::HandshakeInit(_) | Packet::HandshakeResponse(_) => {
+                self.mode == OperatingMode::Classic
+            }
+            Packet::HandshakeInitPq(_) | Packet::HandshakeResponsePq(_) => {
+                self.mode == OperatingMode::Hybrid
+            }
+            Packet::HandshakeInitPqAuth(_) | Packet::HandshakeResponsePqAuth(_) => {
+                self.mode == OperatingMode::PqOnly
+            }
+        }
+    }
+
+    /// Process a packet that already passed [`RateLimiter::verify_packet`].
+    ///
+    /// Use this when one shared rate limiter verifies MAC1/MAC2 for many
+    /// tunnels, so each datagram is verified once before it is routed.
+    pub fn handle_verified_packet<'a>(
         &mut self,
         packet: Packet,
         dst: &'a mut [u8],
     ) -> TunnResult<'a> {
+        if !self.handshake_allowed(&packet) {
+            tracing::warn!(
+                message = "Rejected handshake message not allowed in this mode (possible downgrade attempt)",
+                mode = ?self.mode
+            );
+            return TunnResult::Err(WireGuardError::WrongPacketType);
+        }
         match packet {
             Packet::HandshakeInit(p) => self.handle_handshake_init(p, dst),
             Packet::HandshakeResponse(p) => self.handle_handshake_response(p, dst),
@@ -570,7 +622,11 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        // First, process the classical part
+        // Find the PQ state of the initiation this response answers *before*
+        // consuming the classic handshake state.
+        let pending_pos = self.pending_pq_position(p.receiver_idx)?;
+
+        // Process the classical part (authenticates the response)
         let classic_resp = HandshakeResponse {
             sender_idx: p.sender_idx,
             receiver_idx: p.receiver_idx,
@@ -580,12 +636,14 @@ impl Tunn {
 
         let mut session = self.handshake.receive_handshake_response(classic_resp)?;
 
-        // Now handle PQ part: decapsulate using our ephemeral secret key
-        let pq_shared_secret = if let Some(ref mut pq_state) = self.pq_initiator_state {
-            pq_state.process_response(p.pq_ciphertext)?
-        } else {
-            return Err(WireGuardError::UnexpectedPacket);
-        };
+        // Now handle PQ part: decapsulate with the ML-KEM key sent in that initiation
+        let mut pending = self
+            .pq_pending
+            .remove(pending_pos)
+            .ok_or(WireGuardError::UnexpectedPacket)?;
+        let pq_shared_secret = pending.state.process_response(p.pq_ciphertext)?;
+        drop(pending);
+        self.prune_pending_pq();
 
         // Derive hybrid session keys
         let (sending_key, receiving_key) = hybrid_integration::derive_hybrid_session_keys(
@@ -595,9 +653,6 @@ impl Tunn {
 
         // Update session with hybrid keys
         session.set_hybrid_keys(sending_key, receiving_key);
-
-        // Clear PQ initiator state
-        self.pq_initiator_state = None;
 
         let keepalive_packet = session.format_packet_data(&[], dst);
 
@@ -634,21 +689,15 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        // Check if we have ML-DSA keys configured for verification
-        if !self.is_pq_auth_ready() {
-            tracing::warn!(
-                "Received PQ-auth init but ML-DSA keys not configured - falling back to hybrid"
-            );
-            // Fall back to treating it like a regular PQ init (without auth verification)
-            let pq_init = hybrid_handshake::HandshakeInitPq {
-                sender_idx: p.sender_idx,
-                unencrypted_ephemeral: p.unencrypted_ephemeral,
-                encrypted_static: p.encrypted_static,
-                encrypted_timestamp: p.encrypted_timestamp,
-                pq_ephemeral_public: p.pq_ephemeral_public,
-            };
-            return self.handle_handshake_init_pq(pq_init, dst);
-        }
+        // PQ-only mode never accepts an unauthenticated handshake: without both
+        // ML-DSA keys the signature cannot be checked, so reject (CRYPTO-2).
+        let (Some(our_mldsa), Some(peer_mldsa_pk)) = (
+            self.mldsa_keypair.clone(),
+            self.peer_mldsa_public_key.clone(),
+        ) else {
+            tracing::error!("Received PQ-auth init but ML-DSA keys are not configured - rejecting");
+            return Err(WireGuardError::WrongKey);
+        };
 
         // Step 1: Build the transcript that was signed by the initiator
         // The initiator signed: classic_init (148 bytes, with type=1 and actual MACs) + pq_ephemeral_pk
@@ -686,14 +735,13 @@ impl Tunn {
         init_transcript.extend_from_slice(p.pq_ephemeral_public);
 
         // Step 2: Verify the initiator's ML-DSA signature
-        let peer_mldsa_pk = self.peer_mldsa_public_key.as_ref().unwrap();
         let signature =
             dybervpn_protocol::MlDsaSignature::from_bytes(p.mldsa_signature).map_err(|_| {
                 tracing::error!("Invalid ML-DSA signature format in PQ-auth init");
                 WireGuardError::InvalidPacket
             })?;
 
-        let valid = hybrid_handshake::mldsa_verify(peer_mldsa_pk, &init_transcript, &signature)
+        let valid = hybrid_handshake::mldsa_verify(&peer_mldsa_pk, &init_transcript, &signature)
             .map_err(|e| {
                 tracing::error!("ML-DSA verification failed: {}", e);
                 WireGuardError::InvalidPacket
@@ -740,15 +788,10 @@ impl Tunn {
         response_transcript.extend_from_slice(&[0u8; 32]); // Zero MACs
         response_transcript.extend_from_slice(&pq_responder.pq_ciphertext);
 
-        let our_signature = self
-            .mldsa_keypair
-            .as_ref()
-            .unwrap()
-            .sign(&response_transcript)
-            .map_err(|e| {
-                tracing::error!("Failed to sign PQ-auth response: {}", e);
-                WireGuardError::InvalidPacket
-            })?;
+        let our_signature = our_mldsa.sign(&response_transcript).map_err(|e| {
+            tracing::error!("Failed to sign PQ-auth response: {}", e);
+            WireGuardError::InvalidPacket
+        })?;
 
         // Step 6: Format PQ-auth response: classic response + ML-KEM ciphertext + ML-DSA signature
         let response_len = hybrid_handshake::format_handshake_response_pq_auth(
@@ -792,43 +835,28 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        // Check if we have ML-DSA keys configured for verification
-        if !self.is_pq_auth_ready() {
-            tracing::warn!(
-                "Received PQ-auth response but ML-DSA keys not configured - falling back to hybrid"
+        // PQ-only mode never accepts an unauthenticated response (CRYPTO-2).
+        let Some(peer_mldsa_pk) = self.peer_mldsa_public_key.clone() else {
+            tracing::error!(
+                "Received PQ-auth response but the peer ML-DSA key is not configured - rejecting"
             );
-            let pq_resp = hybrid_handshake::HandshakeResponsePq {
-                sender_idx: p.sender_idx,
-                receiver_idx: p.receiver_idx,
-                unencrypted_ephemeral: p.unencrypted_ephemeral,
-                encrypted_nothing: p.encrypted_nothing,
-                pq_ciphertext: p.pq_ciphertext,
-            };
-            return self.handle_handshake_response_pq(pq_resp, dst);
-        }
+            return Err(WireGuardError::WrongKey);
+        };
 
-        // We need access to our original init to build the transcript
-        // The responder signed: init_transcript + classic_response + pq_ciphertext
-        let pq_state = self
-            .pq_initiator_state
-            .as_ref()
-            .ok_or(WireGuardError::UnexpectedPacket)?;
-
-        // Get the init message we sent from handshake state
-        let sent_init = self.handshake.get_sent_init().ok_or_else(|| {
-            tracing::error!("No sent init message stored for PQ-auth transcript");
-            WireGuardError::UnexpectedPacket
-        })?;
+        // The responder signed: init_transcript + classic_response + pq_ciphertext.
+        // Rebuild the transcript from the initiation this response answers.
+        let pending_pos = self.pending_pq_position(p.receiver_idx)?;
+        let pending = &self.pq_pending[pending_pos];
 
         // Build init_transcript = classic_init (148 bytes, with zeros for MACs) + pq_ephemeral_pk
         // IMPORTANT: Both sides use zeros for MAC bytes (116-148) in the transcript
-        let mut init_transcript = Vec::with_capacity(148 + MLKEM_PUBLIC_KEY_SIZE);
-        // Copy first 116 bytes (everything before MACs)
-        init_transcript.extend_from_slice(&sent_init[..116]);
+        let mut init_transcript = Vec::with_capacity(HANDSHAKE_INIT_SZ + MLKEM_PUBLIC_KEY_SIZE);
+        // First 116 bytes (everything before MACs)
+        init_transcript.extend_from_slice(&pending.init_prefix);
         // Use zeros for MAC1 + MAC2 (32 bytes) - matching what we signed
         init_transcript.extend_from_slice(&[0u8; 32]);
         // Add PQ ephemeral public key
-        init_transcript.extend_from_slice(&pq_state.pq_ephemeral_pk);
+        init_transcript.extend_from_slice(&pending.state.pq_ephemeral_pk);
 
         // Build full response transcript
         // response_transcript = init_transcript + classic_response (60 bytes before MACs + 32 zero MACs) + pq_ciphertext
@@ -845,18 +873,18 @@ impl Tunn {
         response_transcript.extend_from_slice(p.pq_ciphertext);
 
         // Verify responder's signature
-        let peer_mldsa_pk = self.peer_mldsa_public_key.as_ref().unwrap();
         let signature =
             dybervpn_protocol::MlDsaSignature::from_bytes(p.mldsa_signature).map_err(|_| {
                 tracing::error!("Invalid ML-DSA signature format in PQ-auth response");
                 WireGuardError::InvalidPacket
             })?;
 
-        let valid = hybrid_handshake::mldsa_verify(peer_mldsa_pk, &response_transcript, &signature)
-            .map_err(|e| {
-                tracing::error!("ML-DSA verification failed: {}", e);
-                WireGuardError::InvalidPacket
-            })?;
+        let valid =
+            hybrid_handshake::mldsa_verify(&peer_mldsa_pk, &response_transcript, &signature)
+                .map_err(|e| {
+                    tracing::error!("ML-DSA verification failed: {}", e);
+                    WireGuardError::InvalidPacket
+                })?;
 
         if !valid {
             tracing::error!("ML-DSA signature verification failed - rejecting PQ-auth response");
@@ -875,12 +903,14 @@ impl Tunn {
 
         let mut session = self.handshake.receive_handshake_response(classic_resp)?;
 
-        // Handle PQ part: decapsulate using our ephemeral secret key
-        let pq_shared_secret = if let Some(ref mut pq_state) = self.pq_initiator_state {
-            pq_state.process_response(p.pq_ciphertext)?
-        } else {
-            return Err(WireGuardError::UnexpectedPacket);
-        };
+        // Handle PQ part: decapsulate with the ML-KEM key sent in that initiation
+        let mut pending = self
+            .pq_pending
+            .remove(pending_pos)
+            .ok_or(WireGuardError::UnexpectedPacket)?;
+        let pq_shared_secret = pending.state.process_response(p.pq_ciphertext)?;
+        drop(pending);
+        self.prune_pending_pq();
 
         // Derive hybrid session keys
         let (sending_key, receiving_key) = hybrid_integration::derive_hybrid_session_keys(
@@ -888,9 +918,6 @@ impl Tunn {
             Some(&pq_shared_secret),
         );
         session.set_hybrid_keys(sending_key, receiving_key);
-
-        // Clear PQ initiator state
-        self.pq_initiator_state = None;
 
         let keepalive_packet = session.format_packet_data(&[], dst);
 
@@ -911,6 +938,30 @@ impl Tunn {
         );
 
         Ok(TunnResult::WriteToNetwork(keepalive_packet))
+    }
+
+    /// Position in `pq_pending` of the initiation with this sender index.
+    fn pending_pq_position(&self, receiver_idx: u32) -> Result<usize, WireGuardError> {
+        self.pq_pending
+            .iter()
+            .position(|p| p.local_index == receiver_idx)
+            .ok_or_else(|| {
+                tracing::debug!(
+                    message = "PQ response does not match a pending initiation",
+                    local_idx = receiver_idx
+                );
+                WireGuardError::UnexpectedPacket
+            })
+    }
+
+    /// Drop PQ state for initiations the classic handshake no longer awaits.
+    fn prune_pending_pq(&mut self) {
+        let handshake = &self.handshake;
+        self.pq_pending
+            .retain(|p| handshake.is_awaiting_response(p.local_index));
+        while self.pq_pending.len() > MAX_PENDING_PQ_INITS {
+            self.pq_pending.pop_front();
+        }
     }
 
     fn handle_cookie_reply<'a>(
@@ -975,6 +1026,10 @@ impl Tunn {
 
     /// Formats a new handshake initiation message and store it in dst. If force_resend is true will send
     /// a new handshake, even if a handshake is already in progress (for example when a handshake times out)
+    ///
+    /// The message type always matches the operating mode: Classic sends type 1,
+    /// Hybrid type 5 and PQ-only type 7. A PQ-only tunnel without both ML-DSA keys
+    /// refuses to handshake instead of sending a weaker message.
     pub fn format_handshake_initiation<'a>(
         &mut self,
         dst: &'a mut [u8],
@@ -984,106 +1039,112 @@ impl Tunn {
             return TunnResult::Done;
         }
 
+        if self.mode.uses_pq_auth() && !self.is_pq_auth_ready() {
+            tracing::error!(
+                "pq-only mode needs our ML-DSA key pair and the peer's ML-DSA public key; refusing to send an unauthenticated handshake"
+            );
+            return TunnResult::Err(WireGuardError::WrongKey);
+        }
+
+        let required_len = match self.mode {
+            OperatingMode::Classic => HANDSHAKE_INIT_SZ,
+            OperatingMode::Hybrid => HANDSHAKE_INIT_PQ_SZ,
+            OperatingMode::PqOnly => HANDSHAKE_INIT_PQ_AUTH_SZ,
+        };
+        if dst.len() < required_len {
+            return TunnResult::Err(WireGuardError::DestinationBufferTooSmall);
+        }
+
         if self.handshake.is_expired() {
             self.timers.clear();
         }
 
         let starting_new_handshake = !self.handshake.is_in_progress();
 
-        // For hybrid/pq-only mode, generate PQ ephemeral keypair
-        if self.is_hybrid() {
+        // For hybrid/pq-only mode, generate the PQ ephemeral keypair first so a
+        // failure leaves the classic handshake state untouched.
+        let pq_state = if self.mode.uses_pq_kex() {
             match hybrid_integration::HybridInitiatorState::new(self.mode) {
-                Ok(pq_state) => {
-                    self.pq_initiator_state = Some(pq_state);
-                }
+                Ok(pq_state) => Some(pq_state),
                 Err(e) => {
                     tracing::error!("Failed to generate PQ ephemeral key: {:?}", e);
                     return TunnResult::Err(e);
                 }
             }
-        }
+        } else {
+            None
+        };
 
-        match self.handshake.format_handshake_initiation(dst) {
-            Ok(classic_packet) => {
-                // Get the length of classic packet before any borrowing issues
-                let classic_len = classic_packet.len();
+        let classic_len = match self.handshake.format_handshake_initiation(dst) {
+            Ok(classic_packet) => classic_packet.len(),
+            Err(e) => return TunnResult::Err(e),
+        };
 
-                // If hybrid/pq-only mode, append PQ public key (and signature for pq-only)
-                let final_len = if self.is_hybrid() {
-                    if let Some(ref pq_state) = self.pq_initiator_state {
-                        let pq_pk_bytes = &pq_state.pq_ephemeral_pk;
+        let final_len = match pq_state {
+            None => {
+                tracing::debug!("Sending handshake_initiation");
+                classic_len
+            }
+            Some(pq_state) => {
+                let local_index = u32::from_le_bytes(dst[4..8].try_into().unwrap());
+                let mut init_prefix = [0u8; HANDSHAKE_INIT_MAC1_OFF];
+                init_prefix.copy_from_slice(&dst[..HANDSHAKE_INIT_MAC1_OFF]);
 
-                        // Check if we're in PQ-only mode with ML-DSA keys configured
-                        if self.is_pq_auth_ready() {
-                            // PQ-only mode: include ML-DSA signature
-                            // Build transcript: classic init (148 bytes, with zeros for MACs) + PQ public key
-                            //
-                            // IMPORTANT: We sign with zeros for MAC bytes (116-148) so both sides can
-                            // reconstruct the same transcript. The responder doesn't have access to
-                            // our computed MACs, so both sides agree to use zeros in the transcript.
-                            let mut transcript =
-                                Vec::with_capacity(classic_len + pq_pk_bytes.len());
-                            // Copy first 116 bytes (everything before MACs)
-                            transcript.extend_from_slice(&dst[..116]);
-                            // Use zeros for MAC1 + MAC2 (32 bytes)
-                            transcript.extend_from_slice(&[0u8; 32]);
-                            // Add PQ public key
-                            transcript.extend_from_slice(pq_pk_bytes);
+                let pq_pk_bytes = &pq_state.pq_ephemeral_pk;
+                let pq_end = classic_len + pq_pk_bytes.len();
+                dst[classic_len..pq_end].copy_from_slice(pq_pk_bytes);
 
-                            // Sign the transcript
-                            let signature =
-                                match self.mldsa_keypair.as_ref().unwrap().sign(&transcript) {
-                                    Ok(sig) => sig,
-                                    Err(e) => {
-                                        tracing::error!("Failed to sign handshake init: {}", e);
-                                        return TunnResult::Err(WireGuardError::InvalidPacket);
-                                    }
-                                };
+                let total_len = if self.mode.uses_pq_auth() {
+                    // PQ-only mode: sign classic init (MACs zeroed) + PQ public key.
+                    // Both sides use zeros for the MAC bytes (116-148) so the
+                    // responder can rebuild the same transcript.
+                    let mut transcript = Vec::with_capacity(HANDSHAKE_INIT_SZ + pq_pk_bytes.len());
+                    transcript.extend_from_slice(&init_prefix);
+                    transcript.extend_from_slice(&[0u8; 32]);
+                    transcript.extend_from_slice(pq_pk_bytes);
 
-                            // Format PQ-auth init: classic + PQ public key + ML-DSA signature
-                            dst[0..4].copy_from_slice(&HANDSHAKE_INIT_PQ_AUTH.to_le_bytes());
-                            dst[classic_len..classic_len + pq_pk_bytes.len()]
-                                .copy_from_slice(pq_pk_bytes);
-                            let sig_start = classic_len + pq_pk_bytes.len();
-                            dst[sig_start..sig_start + MLDSA_SIGNATURE_SIZE]
-                                .copy_from_slice(signature.as_bytes());
-
-                            let total_len = HANDSHAKE_INIT_PQ_AUTH_SZ;
-                            tracing::info!(
-                                message = "Sending PQ-auth handshake_initiation",
-                                pq_mode = ?self.mode,
-                                with_mldsa_signature = true
-                            );
-                            total_len
-                        } else {
-                            // Hybrid mode (or pq-only without keys): no ML-DSA signature
-                            dst[0..4].copy_from_slice(&HANDSHAKE_INIT_PQ.to_le_bytes());
-                            dst[classic_len..classic_len + pq_pk_bytes.len()]
-                                .copy_from_slice(pq_pk_bytes);
-
-                            let total_len = classic_len + pq_pk_bytes.len();
-                            tracing::info!(
-                                message = "Sending PQ handshake_initiation",
-                                pq_mode = ?self.mode
-                            );
-                            total_len
+                    let signature = match self.mldsa_keypair.as_ref().map(|k| k.sign(&transcript)) {
+                        Some(Ok(sig)) => sig,
+                        Some(Err(e)) => {
+                            tracing::error!("Failed to sign handshake init: {}", e);
+                            return TunnResult::Err(WireGuardError::InvalidPacket);
                         }
-                    } else {
-                        classic_len
-                    }
+                        None => return TunnResult::Err(WireGuardError::WrongKey),
+                    };
+
+                    dst[0..4].copy_from_slice(&HANDSHAKE_INIT_PQ_AUTH.to_le_bytes());
+                    dst[pq_end..pq_end + MLDSA_SIGNATURE_SIZE]
+                        .copy_from_slice(signature.as_bytes());
+                    tracing::info!(
+                        message = "Sending PQ-auth handshake_initiation",
+                        pq_mode = ?self.mode,
+                        with_mldsa_signature = true
+                    );
+                    HANDSHAKE_INIT_PQ_AUTH_SZ
                 } else {
-                    tracing::debug!("Sending handshake_initiation");
-                    classic_len
+                    dst[0..4].copy_from_slice(&HANDSHAKE_INIT_PQ.to_le_bytes());
+                    tracing::info!(
+                        message = "Sending PQ handshake_initiation",
+                        pq_mode = ?self.mode
+                    );
+                    pq_end
                 };
 
-                if starting_new_handshake {
-                    self.timer_tick(TimerName::TimeLastHandshakeStarted);
-                }
-                self.timer_tick(TimerName::TimeLastPacketSent);
-                TunnResult::WriteToNetwork(&mut dst[..final_len])
+                self.pq_pending.push_back(PendingPqInit {
+                    local_index,
+                    state: pq_state,
+                    init_prefix,
+                });
+                self.prune_pending_pq();
+                total_len
             }
-            Err(e) => TunnResult::Err(e),
+        };
+
+        if starting_new_handshake {
+            self.timer_tick(TimerName::TimeLastHandshakeStarted);
         }
+        self.timer_tick(TimerName::TimeLastPacketSent);
+        TunnResult::WriteToNetwork(&mut dst[..final_len])
     }
 
     /// Check if an IP packet is v4 or v6, truncate to the length indicated by the length field
@@ -1813,5 +1874,288 @@ mod tests {
             "Expected InvalidPacket error for wrong signature, got {:?}",
             result
         );
+    }
+
+    // ===================== Downgrade / handshake-state regression tests =====================
+    // Security audit CRYPTO-1/2/4 and TUN-1: each mode accepts only its own
+    // handshake family, PQ-only never runs without ML-DSA, and a delayed
+    // response is decapsulated with the ML-KEM key of the initiation it answers.
+
+    const AUDIT_BUF: usize = 8192;
+
+    fn audit_pair(
+        mode: OperatingMode,
+        with_mldsa: bool,
+    ) -> (
+        Tunn,
+        Tunn,
+        x25519_dalek::StaticSecret,
+        x25519_dalek::PublicKey,
+    ) {
+        let i_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let i_pk = x25519_dalek::PublicKey::from(&i_sk);
+        let r_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let r_pk = x25519_dalek::PublicKey::from(&r_sk);
+        let mut i_hs = HybridHandshakeState::new(mode);
+        let mut r_hs = HybridHandshakeState::new(mode);
+        if with_mldsa {
+            let ki = MlDsaKeyPair::generate().unwrap();
+            let kr = MlDsaKeyPair::generate().unwrap();
+            i_hs.mldsa_keypair = Some(ki.clone());
+            i_hs.peer_mldsa_public_key = Some(kr.public_key().clone());
+            r_hs.mldsa_keypair = Some(kr);
+            r_hs.peer_mldsa_public_key = Some(ki.public_key().clone());
+        }
+        let i = Tunn::new_hybrid(i_sk.clone(), r_pk, None, None, 1, None, i_hs);
+        let r = Tunn::new_hybrid(r_sk, i_pk, None, None, 2, None, r_hs);
+        (i, r, i_sk, r_pk)
+    }
+
+    fn audit_init(tun: &mut Tunn, force: bool) -> Vec<u8> {
+        let mut dst = vec![0u8; AUDIT_BUF];
+        match tun.format_handshake_initiation(&mut dst, force) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected handshake init, got {:?}", other),
+        }
+    }
+
+    fn audit_respond(tun: &mut Tunn, msg: &[u8]) -> Vec<u8> {
+        let mut dst = vec![0u8; AUDIT_BUF];
+        match tun.decapsulate(None, msg, &mut dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected a reply, got {:?}", other),
+        }
+    }
+
+    fn audit_expect_err(tun: &mut Tunn, msg: &[u8]) -> WireGuardError {
+        let mut dst = vec![0u8; AUDIT_BUF];
+        match tun.decapsulate(None, msg, &mut dst) {
+            TunnResult::Err(e) => e,
+            other => panic!("expected rejection, got {:?}", other),
+        }
+    }
+
+    fn audit_send_data(from: &mut Tunn, to: &mut Tunn) -> bool {
+        let mut a = [0u8; 2048];
+        let mut b = [0u8; 2048];
+        let pkt = create_ipv4_udp_packet();
+        let enc = match from.encapsulate(&pkt, &mut a) {
+            TunnResult::WriteToNetwork(d) => d.to_vec(),
+            other => panic!("encapsulate: {:?}", other),
+        };
+        matches!(
+            to.decapsulate(None, &enc, &mut b),
+            TunnResult::WriteToTunnelV4(..)
+        )
+    }
+
+    #[test]
+    fn hybrid_responder_rejects_init_stripped_to_classic() {
+        let (mut i, mut r, _, _) = audit_pair(OperatingMode::Hybrid, false);
+        let init = audit_init(&mut i, false);
+        assert_eq!(init.len(), HANDSHAKE_INIT_PQ_SZ);
+        // On-path attacker drops the ML-KEM key and restores message type 1.
+        // MAC1 still verifies, so only the mode check can stop it.
+        let mut stripped = init[..HANDSHAKE_INIT_SZ].to_vec();
+        stripped[0..4].copy_from_slice(&HANDSHAKE_INIT.to_le_bytes());
+        assert!(matches!(
+            audit_expect_err(&mut r, &stripped),
+            WireGuardError::WrongPacketType
+        ));
+        // The genuine PQ init still completes afterwards.
+        let resp = audit_respond(&mut r, &init);
+        assert_eq!(resp.len(), HANDSHAKE_RESP_PQ_SZ);
+        let ka = audit_respond(&mut i, &resp);
+        parse_keepalive(&mut r, &ka);
+        assert!(audit_send_data(&mut i, &mut r));
+    }
+
+    #[test]
+    fn hybrid_initiator_rejects_classic_response() {
+        // A classic responder holding the right static key answers the stripped init.
+        let i_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let i_pk = x25519_dalek::PublicKey::from(&i_sk);
+        let r_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let r_pk = x25519_dalek::PublicKey::from(&r_sk);
+        let mut i = Tunn::new_hybrid(
+            i_sk,
+            r_pk,
+            None,
+            None,
+            1,
+            None,
+            HybridHandshakeState::new(OperatingMode::Hybrid),
+        );
+        let mut classic_r = Tunn::new(r_sk, i_pk, None, None, 2, None);
+        let init = audit_init(&mut i, false);
+        let mut stripped = init[..HANDSHAKE_INIT_SZ].to_vec();
+        stripped[0..4].copy_from_slice(&HANDSHAKE_INIT.to_le_bytes());
+        let classic_resp = audit_respond(&mut classic_r, &stripped);
+        assert_eq!(classic_resp.len(), HANDSHAKE_RESP_SZ);
+        assert!(matches!(
+            audit_expect_err(&mut i, &classic_resp),
+            WireGuardError::WrongPacketType
+        ));
+    }
+
+    #[test]
+    fn classic_responder_rejects_pq_init() {
+        let i_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let i_pk = x25519_dalek::PublicKey::from(&i_sk);
+        let r_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let r_pk = x25519_dalek::PublicKey::from(&r_sk);
+        let mut i = Tunn::new_hybrid(
+            i_sk,
+            r_pk,
+            None,
+            None,
+            1,
+            None,
+            HybridHandshakeState::new(OperatingMode::Hybrid),
+        );
+        let mut classic_r = Tunn::new(r_sk, i_pk, None, None, 2, None);
+        let init = audit_init(&mut i, false);
+        // MAC1 is valid for this responder; only the mode check rejects it.
+        assert!(matches!(
+            audit_expect_err(&mut classic_r, &init),
+            WireGuardError::WrongPacketType
+        ));
+    }
+
+    #[test]
+    fn pqonly_responder_rejects_init_with_mldsa_stripped() {
+        let (mut i, mut r, _, _) = audit_pair(OperatingMode::PqOnly, true);
+        let init = audit_init(&mut i, false);
+        assert_eq!(init.len(), HANDSHAKE_INIT_PQ_AUTH_SZ);
+        let mut stripped = init[..HANDSHAKE_INIT_PQ_SZ].to_vec();
+        stripped[0..4].copy_from_slice(&HANDSHAKE_INIT_PQ.to_le_bytes());
+        assert!(matches!(
+            audit_expect_err(&mut r, &stripped),
+            WireGuardError::WrongPacketType
+        ));
+    }
+
+    #[test]
+    fn pqonly_responder_rejects_classic_impersonation() {
+        // An attacker who recovered the initiator's X25519 static key (e.g. with a
+        // quantum computer) must still be stopped by the missing ML-DSA signature.
+        let (_i, mut r, i_sk, r_pk) = audit_pair(OperatingMode::PqOnly, true);
+        let mut attacker = Tunn::new(i_sk, r_pk, None, None, 99, None);
+        let init = audit_init(&mut attacker, false);
+        assert_eq!(init.len(), HANDSHAKE_INIT_SZ);
+        assert!(matches!(
+            audit_expect_err(&mut r, &init),
+            WireGuardError::WrongPacketType
+        ));
+    }
+
+    #[test]
+    fn pqonly_responder_without_peer_mldsa_key_rejects_auth_init() {
+        let i_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let i_pk = x25519_dalek::PublicKey::from(&i_sk);
+        let r_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let r_pk = x25519_dalek::PublicKey::from(&r_sk);
+        let mut i_hs = HybridHandshakeState::new(OperatingMode::PqOnly);
+        i_hs.mldsa_keypair = Some(MlDsaKeyPair::generate().unwrap());
+        i_hs.peer_mldsa_public_key = Some(MlDsaKeyPair::generate().unwrap().public_key().clone());
+        let mut i = Tunn::new_hybrid(i_sk, r_pk, None, None, 1, None, i_hs);
+        // Responder has no ML-DSA keys: it used to fall back to unauthenticated hybrid.
+        let mut r = Tunn::new_hybrid(
+            r_sk,
+            i_pk,
+            None,
+            None,
+            2,
+            None,
+            HybridHandshakeState::new(OperatingMode::PqOnly),
+        );
+        let mut init = audit_init(&mut i, false);
+        for b in init[HANDSHAKE_INIT_PQ_SZ..].iter_mut() {
+            *b = 0x41; // garbage signature
+        }
+        assert!(matches!(
+            audit_expect_err(&mut r, &init),
+            WireGuardError::WrongKey
+        ));
+    }
+
+    #[test]
+    fn pqonly_without_mldsa_keys_refuses_to_initiate() {
+        let (mut i, _r, _, _) = audit_pair(OperatingMode::PqOnly, false);
+        assert!(!i.is_pq_auth_ready());
+        let mut dst = vec![0u8; AUDIT_BUF];
+        assert!(matches!(
+            i.format_handshake_initiation(&mut dst, false),
+            TunnResult::Err(WireGuardError::WrongKey)
+        ));
+    }
+
+    #[test]
+    fn handshake_init_rejects_short_buffer() {
+        let (mut i, _r, _, _) = audit_pair(OperatingMode::Hybrid, false);
+        let mut dst = vec![0u8; HANDSHAKE_INIT_SZ];
+        assert!(matches!(
+            i.format_handshake_initiation(&mut dst, false),
+            TunnResult::Err(WireGuardError::DestinationBufferTooSmall)
+        ));
+    }
+
+    fn delayed_response_to_previous_init(mode: OperatingMode, with_mldsa: bool) {
+        let (mut i, mut r, _, _) = audit_pair(mode, with_mldsa);
+        let init1 = audit_init(&mut i, false);
+        let resp1 = audit_respond(&mut r, &init1);
+        // Initiator retransmits (REKEY_TIMEOUT) before resp1 arrives.
+        let init2 = audit_init(&mut i, true);
+        // resp1 arrives late: it must use init1's ML-KEM key and work.
+        let ka = audit_respond(&mut i, &resp1);
+        parse_keepalive(&mut r, &ka);
+        assert!(
+            audit_send_data(&mut i, &mut r),
+            "session from delayed response works"
+        );
+        assert!(audit_send_data(&mut r, &mut i));
+        // The answer to init2 still completes too.
+        let resp2 = audit_respond(&mut r, &init2);
+        let ka2 = audit_respond(&mut i, &resp2);
+        parse_keepalive(&mut r, &ka2);
+        assert!(audit_send_data(&mut i, &mut r));
+        assert!(audit_send_data(&mut r, &mut i));
+    }
+
+    #[test]
+    fn hybrid_delayed_response_to_previous_init_completes() {
+        delayed_response_to_previous_init(OperatingMode::Hybrid, false);
+    }
+
+    #[test]
+    fn pqonly_delayed_response_to_previous_init_completes() {
+        delayed_response_to_previous_init(OperatingMode::PqOnly, true);
+    }
+
+    #[test]
+    fn forged_pq_response_does_not_consume_pending_state() {
+        let (mut i, mut r, _, _) = audit_pair(OperatingMode::Hybrid, false);
+        let init = audit_init(&mut i, false);
+        let resp = audit_respond(&mut r, &init);
+        // Flip a bit in the encrypted part: the classic AEAD check fails.
+        let mut forged = resp.clone();
+        forged[50] ^= 0x01;
+        let mut dst = vec![0u8; AUDIT_BUF];
+        assert!(matches!(
+            i.decapsulate(None, &forged, &mut dst),
+            TunnResult::Err(_)
+        ));
+        // The genuine response still completes the handshake.
+        let ka = audit_respond(&mut i, &resp);
+        parse_keepalive(&mut r, &ka);
+        assert!(audit_send_data(&mut i, &mut r));
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let mut hs = HybridHandshakeState::new(OperatingMode::Hybrid);
+        hs.pq_shared_secret = Some([0xAB; 32]);
+        let dbg = format!("{:?}", hs);
+        assert!(!dbg.contains("171"), "shared secret bytes leaked: {dbg}");
     }
 }

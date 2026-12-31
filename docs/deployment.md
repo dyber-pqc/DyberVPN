@@ -34,6 +34,21 @@ sudo systemctl start dybervpn
 
 ### Service File
 
+Install the hardened unit shipped in [`deploy/dybervpn.service`](../deploy/dybervpn.service)
+(`deploy/dybervpn@.service` for several interfaces). It sandboxes the daemon
+(`ProtectSystem=strict`, `ProtectKernelTunables`, a system-call filter, access
+to `/dev/net/tun` only) and gives it the directories it writes to: the audit
+log, the CRL and its first-seen file, and the server config that enrollment
+appends to. The daemon cannot change kernel settings under this unit, so set
+IP forwarding on a server persistently instead:
+
+```bash
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-dybervpn.conf
+sudo sysctl --system
+```
+
+A shortened version of the unit:
+
 ```ini
 # /etc/systemd/system/dybervpn.service
 
@@ -46,19 +61,32 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/local/bin/dybervpn up -c /etc/dybervpn/config.toml -f
 ExecStop=/usr/local/bin/dybervpn down dvpn0
-Restart=always
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
 RestartSec=5
 
-# Security hardening
+# Directories the daemon writes to
+RuntimeDirectory=dybervpn
+LogsDirectory=dybervpn
+StateDirectory=dybervpn
+ConfigurationDirectory=dybervpn
+ReadWritePaths=/etc/dybervpn
+UMask=0077
+
+# Capabilities
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+
+# Sandboxing (see deploy/dybervpn.service for the full list)
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/run/dybervpn
-
-# Capabilities
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
@@ -93,14 +121,22 @@ docker pull ghcr.io/dyber-pqc/dybervpn:latest
 ```bash
 docker run -d \
   --name dybervpn \
+  --cap-drop ALL \
   --cap-add NET_ADMIN \
-  --cap-add NET_RAW \
+  --device /dev/net/tun \
+  --security-opt no-new-privileges \
+  --read-only --tmpfs /run --tmpfs /tmp \
   --sysctl net.ipv4.ip_forward=1 \
   -v /path/to/config.toml:/etc/dybervpn/config.toml:ro \
   -p 51820:51820/udp \
   --restart unless-stopped \
   ghcr.io/dyber-pqc/dybervpn:latest
 ```
+
+The root filesystem is read-only. The daemon keeps revocation and key-age state
+next to its CRL, so to keep that state across restarts mount a writable volume
+(for example `-v dybervpn-state:/var/lib/dybervpn`) and set
+`crl_path = "/var/lib/dybervpn/revoked-keys.json"` under `[security]`.
 
 ### Custom Commands
 
@@ -134,15 +170,22 @@ docker build -t my-dybervpn:latest -f deploy/Dockerfile .
 
 ```yaml
 # docker-compose.yml
-version: '3.8'
-
 services:
   dybervpn:
     image: ghcr.io/dyber-pqc/dybervpn:latest
     container_name: dybervpn
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     sysctls:
       - net.ipv4.ip_forward=1
     volumes:
@@ -161,15 +204,22 @@ docker-compose up -d
 ### With Multiple Interfaces
 
 ```yaml
-version: '3.8'
-
 services:
   dybervpn-site1:
     image: ghcr.io/dyber-pqc/dybervpn:latest
     container_name: dybervpn-site1
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     sysctls:
       - net.ipv4.ip_forward=1
     volumes:
@@ -181,9 +231,18 @@ services:
   dybervpn-site2:
     image: ghcr.io/dyber-pqc/dybervpn:latest
     container_name: dybervpn-site2
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
-      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
     sysctls:
       - net.ipv4.ip_forward=1
     volumes:
@@ -256,9 +315,10 @@ spec:
           protocol: UDP
         securityContext:
           capabilities:
+            drop:
+            - ALL
             add:
             - NET_ADMIN
-            - NET_RAW
         volumeMounts:
         - name: config
           mountPath: /etc/dybervpn

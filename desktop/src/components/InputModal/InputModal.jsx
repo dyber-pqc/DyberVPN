@@ -17,7 +17,7 @@ export function InputModal({ title, label, defaultValue = "", confirmLabel = "Sa
 
   return (
     <div className={styles.overlay} onClick={onCancel}>
-      <form className={styles.dialog} onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
+      <form className={styles.dialog} role="dialog" aria-modal="true" onClick={e => e.stopPropagation()} onSubmit={handleSubmit}>
         <div className={styles.title}>{title}</div>
         {label && <label className={styles.label}>{label}</label>}
         <input

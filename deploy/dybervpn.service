@@ -14,21 +14,60 @@ Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
 
-# PID file directory
+# --- Directories the daemon writes --------------------------------------------
+# /run/dybervpn       PID files (<iface>.pid). Preserved across stops because
+#                     dybervpn@<iface>.service instances share it.
+# /var/log/dybervpn   [audit] path default: audit.jsonl and its rotations.
+# /etc/dybervpn       config dir: enrollment appends [[peer]] blocks to the
+#                     server config and writes <config>.enroll-token; the CRL
+#                     (default <config dir>/revoked-keys.json) and its
+#                     <crl>.seen.json/.seen.tmp "first seen" sidecar live here.
+# /var/lib/dybervpn   state dir, e.g. for [security] crl_path if you prefer
+#                     to keep the CRL outside /etc.
 RuntimeDirectory=dybervpn
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+LogsDirectory=dybervpn
+LogsDirectoryMode=0750
+StateDirectory=dybervpn
+StateDirectoryMode=0700
+ConfigurationDirectory=dybervpn
+ConfigurationDirectoryMode=0700
+# ProtectSystem=strict mounts /etc read-only and ConfigurationDirectory= does
+# not make it writable, so grant the config directory explicitly.
+ReadWritePaths=/etc/dybervpn
+# Files the daemon creates (audit log, CRL sidecar, enrollment token) are
+# owner-only.
+UMask=0077
 
-# Security hardening
+# --- Security hardening -------------------------------------------------------
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+# Only the TUN device is needed (plus the standard pseudo devices).
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+# /proc/sys is read-only: the daemon cannot auto-enable IP forwarding. On a
+# server, set it persistently instead, e.g. in /etc/sysctl.d/99-dybervpn.conf:
+#   net.ipv4.ip_forward = 1
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
-ReadWritePaths=/run/dybervpn
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 # Resource limits
 LimitNOFILE=65535

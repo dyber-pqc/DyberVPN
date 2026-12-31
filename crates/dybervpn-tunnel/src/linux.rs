@@ -16,7 +16,11 @@ pub struct LinuxTun {
 }
 
 // ioctl constants
+// ioctl's request argument is `c_ulong` on glibc but `c_int` on musl.
+#[cfg(not(target_env = "musl"))]
 const TUNSETIFF: libc::c_ulong = 0x400454ca;
+#[cfg(target_env = "musl")]
+const TUNSETIFF: libc::c_int = 0x400454ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 
