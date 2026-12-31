@@ -8,7 +8,7 @@
 //! C bindings for the BoringTun library
 use super::noise::{Tunn, TunnResult};
 use crate::x25519::{PublicKey, StaticSecret};
-use base64::{decode, encode};
+use dybervpn_protocol::b64::{decode, encode};
 use hex::encode as encode_hex;
 use libc::{raise, SIGSEGV};
 use parking_lot::Mutex;

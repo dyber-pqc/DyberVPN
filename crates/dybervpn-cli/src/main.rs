@@ -489,16 +489,28 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
             println!("# Generated: {}", chrono::Utc::now().to_rfc3339());
             println!();
             println!("[interface]");
-            println!("private_key = \"{}\"", base64::encode(x25519_priv));
-            println!("# public_key = \"{}\"", base64::encode(x25519_pub));
+            println!(
+                "private_key = \"{}\"",
+                dybervpn_protocol::b64::encode(x25519_priv)
+            );
+            println!(
+                "# public_key = \"{}\"",
+                dybervpn_protocol::b64::encode(x25519_pub)
+            );
             println!();
             println!("# Signing Keys");
-            println!("signing_private_key = \"{}\"", base64::encode(ed25519_priv));
-            println!("# signing_public_key = \"{}\"", base64::encode(ed25519_pub));
+            println!(
+                "signing_private_key = \"{}\"",
+                dybervpn_protocol::b64::encode(ed25519_priv)
+            );
+            println!(
+                "# signing_public_key = \"{}\"",
+                dybervpn_protocol::b64::encode(ed25519_pub)
+            );
         }
         "wg" => {
             // WireGuard-compatible format
-            println!("{}", base64::encode(x25519_priv));
+            println!("{}", dybervpn_protocol::b64::encode(x25519_priv));
         }
         _ => {
             anyhow::bail!("Unknown format: {}. Use 'toml' or 'wg'", format);
@@ -516,11 +528,11 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
 
         println!(
             "pq_private_key = \"{}\"",
-            base64::encode(mlkem_priv.as_bytes())
+            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes())
         );
         println!(
             "# pq_public_key = \"{}\"",
-            base64::encode(mlkem_pub.as_bytes())
+            dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())
         );
     }
 
@@ -535,11 +547,11 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
 
         println!(
             "mldsa_private_key = \"{}\"",
-            base64::encode(mldsa_priv.as_bytes())
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes())
         );
         println!(
             "# mldsa_public_key = \"{}\"",
-            base64::encode(mldsa_pub.as_bytes())
+            dybervpn_protocol::b64::encode(mldsa_pub.as_bytes())
         );
     }
 
@@ -571,14 +583,14 @@ fn server_mldsa_public_b64(config: &Config) -> Result<Option<String>> {
     let Some(sk_b64) = config.interface.mldsa_private_key.as_deref() else {
         return Ok(None);
     };
-    let sk_bytes =
-        base64::decode(sk_b64.trim()).context("interface.mldsa_private_key is not valid base64")?;
+    let sk_bytes = dybervpn_protocol::b64::decode(sk_b64.trim())
+        .context("interface.mldsa_private_key is not valid base64")?;
     let sk = dybervpn_protocol::MlDsaSecretKey::from_bytes(&sk_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid interface.mldsa_private_key: {}", e))?;
     let pk = select_backend()
         .mldsa_public_from_secret(&sk)
         .map_err(|e| anyhow::anyhow!("Cannot derive the server's ML-DSA public key: {}", e))?;
-    Ok(Some(base64::encode(pk.as_bytes())))
+    Ok(Some(dybervpn_protocol::b64::encode(pk.as_bytes())))
 }
 
 fn cmd_add_peer(
@@ -624,7 +636,7 @@ fn cmd_add_peer(
     }
 
     // Extract server's public keys from private keys
-    let server_priv_bytes = base64::decode(&server_config.interface.private_key)
+    let server_priv_bytes = dybervpn_protocol::b64::decode(&server_config.interface.private_key)
         .context("Invalid server private_key base64")?;
     let server_priv_arr: [u8; 32] = server_priv_bytes.as_slice().try_into().map_err(|_| {
         anyhow::anyhow!(
@@ -634,14 +646,14 @@ fn cmd_add_peer(
     })?;
     let server_secret = x25519_dalek::StaticSecret::from(server_priv_arr);
     let server_public = x25519_dalek::PublicKey::from(&server_secret);
-    let server_public_b64 = base64::encode(server_public.as_bytes());
+    let server_public_b64 = dybervpn_protocol::b64::encode(server_public.as_bytes());
 
     // The ML-KEM-768 decapsulation key embeds the encapsulation (public) key.
     let server_pq_public_b64 = match server_config.interface.pq_private_key {
         Some(ref pq_priv) => {
-            let pq_priv_bytes =
-                base64::decode(pq_priv).context("Invalid server pq_private_key base64")?;
-            Some(base64::encode(
+            let pq_priv_bytes = dybervpn_protocol::b64::decode(pq_priv)
+                .context("Invalid server pq_private_key base64")?;
+            Some(dybervpn_protocol::b64::encode(
                 peers::mlkem_public_from_secret(&pq_priv_bytes)
                     .context("Cannot derive the server's ML-KEM public key")?,
             ))
@@ -676,8 +688,8 @@ fn cmd_add_peer(
             .mlkem_keygen()
             .context("Failed to generate ML-KEM key")?;
         client_pq = Some((
-            base64::encode(mlkem_pub.as_bytes()),
-            base64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mlkem_pub.as_bytes()),
+            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
         ));
     }
     let mut client_mldsa = None; // (public, private) base64
@@ -686,8 +698,8 @@ fn cmd_add_peer(
             .mldsa_keygen()
             .context("Failed to generate ML-DSA key")?;
         client_mldsa = Some((
-            base64::encode(mldsa_pub.as_bytes()),
-            base64::encode(mldsa_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_pub.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
         ));
     }
 
@@ -697,7 +709,7 @@ fn cmd_add_peer(
         "\n# Peer: {} (added {})\n[[peer]]\npublic_key = {}\n",
         client_name,
         chrono::Utc::now().format("%Y-%m-%d %H:%M"),
-        toml_string(&base64::encode(client_x25519_pub)),
+        toml_string(&dybervpn_protocol::b64::encode(client_x25519_pub)),
     );
     if let Some((ref pk, _)) = client_pq {
         peer_block.push_str(&format!("pq_public_key = {}\n", toml_string(pk)));
@@ -727,7 +739,7 @@ fn cmd_add_peer(
         endpoint,
         toml_string(&client_cidr),
         toml_string(&mode_str),
-        toml_string(&base64::encode(client_x25519_priv)),
+        toml_string(&dybervpn_protocol::b64::encode(client_x25519_priv)),
     );
     if let Some((_, ref sk)) = client_pq {
         client_config.push_str(&format!("pq_private_key = {}\n", toml_string(sk)));
@@ -846,7 +858,7 @@ fn cmd_pubkey() -> Result<()> {
     io::stdin().read_to_string(&mut input)?;
     let input = input.trim();
 
-    let private_bytes = base64::decode(input).context("Invalid base64")?;
+    let private_bytes = dybervpn_protocol::b64::decode(input).context("Invalid base64")?;
 
     match private_bytes.len() {
         32 => {
@@ -854,7 +866,7 @@ fn cmd_pubkey() -> Result<()> {
             arr.copy_from_slice(&private_bytes);
             let secret = StaticSecret::from(arr);
             let public = PublicKey::from(&secret);
-            println!("{}", base64::encode(public.as_bytes()));
+            println!("{}", dybervpn_protocol::b64::encode(public.as_bytes()));
         }
         _ => {
             anyhow::bail!("Unknown key format (length: {})", private_bytes.len());
@@ -1350,8 +1362,8 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
 /// Convert protocol Config to tunnel TunnelConfig
 fn convert_config(config: &Config) -> Result<TunnelConfig> {
     // Decode private key
-    let private_key_bytes =
-        base64::decode(&config.interface.private_key).context("Invalid private_key base64")?;
+    let private_key_bytes = dybervpn_protocol::b64::decode(&config.interface.private_key)
+        .context("Invalid private_key base64")?;
     let mut private_key = [0u8; 32];
     if private_key_bytes.len() != 32 {
         anyhow::bail!("Private key must be 32 bytes");
@@ -1363,14 +1375,17 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
 
     // Decode PQ private key if present
     let pq_private_key = if let Some(ref pq_key) = config.interface.pq_private_key {
-        Some(base64::decode(pq_key).context("Invalid pq_private_key base64")?)
+        Some(dybervpn_protocol::b64::decode(pq_key).context("Invalid pq_private_key base64")?)
     } else {
         None
     };
 
     // Decode ML-DSA private key if present (for pq-only mode)
     let mldsa_private_key = if let Some(ref mldsa_key) = config.interface.mldsa_private_key {
-        Some(base64::decode(mldsa_key).context("Invalid mldsa_private_key base64")?)
+        Some(
+            dybervpn_protocol::b64::decode(mldsa_key)
+                .context("Invalid mldsa_private_key base64")?,
+        )
     } else {
         None
     };
@@ -1388,7 +1403,7 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             .broker_control
             .parse()
             .context("Invalid connector.broker_control")?;
-        let broker_pk_bytes = base64::decode(&conn.broker_public_key)
+        let broker_pk_bytes = dybervpn_protocol::b64::decode(&conn.broker_public_key)
             .context("Invalid connector.broker_public_key base64")?;
         let mut broker_public_key = [0u8; 32];
         if broker_pk_bytes.len() != 32 {
@@ -1398,13 +1413,13 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
         let broker_pq_public_key = conn
             .broker_pq_public_key
             .as_ref()
-            .map(|k| base64::decode(k))
+            .map(|k| dybervpn_protocol::b64::decode(k))
             .transpose()
             .context("Invalid connector.broker_pq_public_key base64")?;
         let broker_mldsa_public_key = conn
             .broker_mldsa_public_key
             .as_ref()
-            .map(|k| base64::decode(k))
+            .map(|k| dybervpn_protocol::b64::decode(k))
             .transpose()
             .context("Invalid connector.broker_mldsa_public_key base64")?;
         let advertised_routes: Vec<(IpAddr, u8)> = conn
@@ -1447,8 +1462,8 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
 
     // Convert peers
     for peer_config in &config.peer {
-        let public_key_bytes =
-            base64::decode(&peer_config.public_key).context("Invalid peer public_key base64")?;
+        let public_key_bytes = dybervpn_protocol::b64::decode(&peer_config.public_key)
+            .context("Invalid peer public_key base64")?;
         let mut public_key = [0u8; 32];
         if public_key_bytes.len() != 32 {
             anyhow::bail!("Peer public key must be 32 bytes");
@@ -1456,14 +1471,20 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
         public_key.copy_from_slice(&public_key_bytes);
 
         let pq_public_key = if let Some(ref pq_key) = peer_config.pq_public_key {
-            Some(base64::decode(pq_key).context("Invalid peer pq_public_key base64")?)
+            Some(
+                dybervpn_protocol::b64::decode(pq_key)
+                    .context("Invalid peer pq_public_key base64")?,
+            )
         } else {
             None
         };
 
         // Decode peer's ML-DSA public key if present (for pq-only mode)
         let mldsa_public_key = if let Some(ref mldsa_key) = peer_config.mldsa_public_key {
-            Some(base64::decode(mldsa_key).context("Invalid peer mldsa_public_key base64")?)
+            Some(
+                dybervpn_protocol::b64::decode(mldsa_key)
+                    .context("Invalid peer mldsa_public_key base64")?,
+            )
         } else {
             None
         };
@@ -1485,7 +1506,8 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             .collect::<Result<_>>()?;
 
         let preshared_key = if let Some(ref psk) = peer_config.preshared_key {
-            let psk_bytes = base64::decode(psk).context("Invalid preshared_key base64")?;
+            let psk_bytes =
+                dybervpn_protocol::b64::decode(psk).context("Invalid preshared_key base64")?;
             let mut arr = [0u8; 32];
             if psk_bytes.len() != 32 {
                 anyhow::bail!("Preshared key must be 32 bytes");
@@ -1843,8 +1865,8 @@ mode = "hybrid"
 # allowed_ips = ["10.0.0.2/32"]
 "#,
             chrono::Utc::now().to_rfc3339(),
-            base64::encode(x25519_priv),
-            base64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(x25519_priv),
+            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
         )
     } else {
         let server_addr = client.unwrap_or("SERVER_IP");
@@ -1868,8 +1890,8 @@ allowed_ips = ["0.0.0.0/0"]
 persistent_keepalive = 25
 "#,
             chrono::Utc::now().to_rfc3339(),
-            base64::encode(x25519_priv),
-            base64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(x25519_priv),
+            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
             server_addr,
         )
     };
@@ -1879,10 +1901,13 @@ persistent_keepalive = 25
     println!("Created: {}", config_path.display());
     println!();
     println!("Your public keys (share these with peers):");
-    println!("  X25519:    {}", base64::encode(x25519_pub));
+    println!(
+        "  X25519:    {}",
+        dybervpn_protocol::b64::encode(x25519_pub)
+    );
     println!(
         "  ML-KEM:    {}...",
-        &base64::encode(mlkem_pub.as_bytes())[..40]
+        &dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())[..40]
     );
     println!();
 
@@ -2737,7 +2762,7 @@ fn resolve_peer_from_config(config_path: &Path, identifier: &str) -> Result<([u8
                 .and_then(|n| if n.is_empty() { None } else { Some(n.as_str()) })
         });
 
-        let Some(pk) = base64::decode(&peer.public_key)
+        let Some(pk) = dybervpn_protocol::b64::decode(&peer.public_key)
             .ok()
             .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         else {
@@ -3580,12 +3605,12 @@ mod tests {
              \n\
              [audit]\n\
              enabled = false\n",
-            base64::encode(x_priv),
-            base64::encode(pq_priv.as_bytes()),
-            base64::encode(peer_x_pub),
-            base64::encode(peer_pq_pub.as_bytes()),
+            dybervpn_protocol::b64::encode(x_priv),
+            dybervpn_protocol::b64::encode(pq_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(peer_x_pub),
+            dybervpn_protocol::b64::encode(peer_pq_pub.as_bytes()),
         );
-        (cfg, base64::encode(pq_pub.as_bytes()))
+        (cfg, dybervpn_protocol::b64::encode(pq_pub.as_bytes()))
     }
 
     #[test]

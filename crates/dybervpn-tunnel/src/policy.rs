@@ -303,7 +303,7 @@ fn normalize_peer_key(s: &str) -> Option<String> {
     }
 
     // Otherwise try base64 (must decode to exactly 32 bytes).
-    if let Ok(bytes) = base64::decode(s) {
+    if let Ok(bytes) = dybervpn_protocol::b64::decode(s) {
         if bytes.len() == 32 {
             return Some(hex::encode(bytes));
         }
@@ -1242,7 +1242,7 @@ mod tests {
         let full = [0xABu8; 32];
         let hex64 = hex::encode(full);
         assert_eq!(
-            normalize_peer_key(&base64::encode(full)),
+            normalize_peer_key(&dybervpn_protocol::b64::encode(full)),
             Some(hex64.clone())
         );
         assert_eq!(normalize_peer_key(&hex64), Some(hex64));
@@ -1262,7 +1262,7 @@ mod tests {
             role: vec![RoleConfig {
                 name: "admin".to_string(),
                 peers: vec![],
-                peer_keys: vec![base64::encode(priv_key)],
+                peer_keys: vec![dybervpn_protocol::b64::encode(priv_key)],
                 rule: vec![rule("allow", "0.0.0.0/0", None, "any")],
             }],
         };
@@ -1893,7 +1893,7 @@ mod tests {
             policy_path: None,
             role: vec![RoleConfig {
                 name: "eng".to_string(),
-                peers: vec![base64::encode(bob)],
+                peers: vec![dybervpn_protocol::b64::encode(bob)],
                 peer_keys: vec![hex::encode(bob)], // duplicate binding is harmless
                 rule: vec![rule("allow", "10.0.0.0/8", None, "any")],
             }],
@@ -1920,9 +1920,9 @@ mod tests {
             role: vec![RoleConfig {
                 name: "eng".to_string(),
                 peers: vec![
-                    "alice".to_string(), // only a `# Peer: alice` comment → no match
-                    base64::encode(bob), // full key → matches bob
-                    "dave".to_string(),  // name = "dave" → matches
+                    "alice".to_string(),                 // only a `# Peer: alice` comment → no match
+                    dybervpn_protocol::b64::encode(bob), // full key → matches bob
+                    "dave".to_string(),                  // name = "dave" → matches
                 ],
                 peer_keys: vec![hex::encode(carol), "deadbeef".to_string()],
                 rule: vec![rule("allow", "10.0.0.0/8", None, "any")],
@@ -1930,9 +1930,12 @@ mod tests {
         };
         let engine = PolicyEngine::new(&config);
         let known = vec![
-            (None, base64::encode(alice)),
-            (None, base64::encode(bob)),
-            (Some("dave".to_string()), base64::encode(carol)),
+            (None, dybervpn_protocol::b64::encode(alice)),
+            (None, dybervpn_protocol::b64::encode(bob)),
+            (
+                Some("dave".to_string()),
+                dybervpn_protocol::b64::encode(carol),
+            ),
         ];
         let unmatched = engine.unmatched_role_bindings(&known);
         assert_eq!(unmatched.len(), 2, "{:?}", unmatched);

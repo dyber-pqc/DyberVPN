@@ -186,7 +186,7 @@ fn role(name: &str, peers: &[&str], keys: &[[u8; 32]], action: &str, net: &str) 
     RoleConfig {
         name: name.into(),
         peers: peers.iter().map(|s| s.to_string()).collect(),
-        peer_keys: keys.iter().map(base64::encode).collect(),
+        peer_keys: keys.iter().map(dybervpn_protocol::b64::encode).collect(),
         rule: vec![RuleConfig {
             action: action.into(),
             network: net.into(),
@@ -206,7 +206,7 @@ fn now_secs() -> u64 {
 
 fn register_msg(pk: [u8; 32], routes: &[&str], name: &str) -> ControlMessage {
     ControlMessage::Register {
-        public_key: base64::encode(pk),
+        public_key: dybervpn_protocol::b64::encode(pk),
         pq_public_key: None,
         mldsa_signature: None,
         advertised_routes: routes.iter().map(|s| s.to_string()).collect(),

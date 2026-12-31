@@ -148,13 +148,13 @@ impl ConnectorAgent {
             .collect();
 
         let msg = ControlMessage::Register {
-            public_key: base64::encode(public_key),
+            public_key: dybervpn_protocol::b64::encode(public_key),
             pq_public_key: self
                 .config
                 .broker_pq_public_key
                 .as_ref()
-                .map(base64::encode),
-            mldsa_signature: mldsa_signature.map(|s| base64::encode(&s)),
+                .map(dybervpn_protocol::b64::encode),
+            mldsa_signature: mldsa_signature.map(|s| dybervpn_protocol::b64::encode(&s)),
             advertised_routes: routes,
             service_name: self.config.service_name.clone(),
             timestamp,

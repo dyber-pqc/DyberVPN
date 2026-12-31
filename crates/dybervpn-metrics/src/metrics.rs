@@ -95,16 +95,19 @@ impl Metrics {
         {
             let mut registry = Registry::default();
 
+            // Counter names have no `_total`: the text encoder adds it, so
+            // "dybervpn_handshakes" is exported as dybervpn_handshakes_total.
+
             let handshakes_total = Counter::default();
             registry.register(
-                "dybervpn_handshakes_total",
+                "dybervpn_handshakes",
                 "Total number of handshakes initiated",
                 handshakes_total.clone(),
             );
 
             let handshakes_failed = Counter::default();
             registry.register(
-                "dybervpn_handshakes_failed_total",
+                "dybervpn_handshakes_failed",
                 "Total number of failed handshakes",
                 handshakes_failed.clone(),
             );
@@ -118,48 +121,48 @@ impl Metrics {
 
             let bytes_sent = Counter::default();
             registry.register(
-                "dybervpn_bytes_sent_total",
+                "dybervpn_bytes_sent",
                 "Total bytes sent",
                 bytes_sent.clone(),
             );
 
             let bytes_received = Counter::default();
             registry.register(
-                "dybervpn_bytes_received_total",
+                "dybervpn_bytes_received",
                 "Total bytes received",
                 bytes_received.clone(),
             );
 
             let packets_sent = Counter::default();
             registry.register(
-                "dybervpn_packets_sent_total",
+                "dybervpn_packets_sent",
                 "Total packets sent",
                 packets_sent.clone(),
             );
 
             let packets_received = Counter::default();
             registry.register(
-                "dybervpn_packets_received_total",
+                "dybervpn_packets_received",
                 "Total packets received",
                 packets_received.clone(),
             );
 
             let errors_total = Counter::default();
             registry.register(
-                "dybervpn_errors_total",
+                "dybervpn_errors",
                 "Total number of errors",
                 errors_total.clone(),
             );
 
             let decryption_failures = Counter::default();
             registry.register(
-                "dybervpn_decryption_failures_total",
+                "dybervpn_decryption_failures",
                 "Total number of decryption failures",
                 decryption_failures.clone(),
             );
 
             let handshake_duration_seconds =
-                Histogram::new([0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0].into_iter());
+                Histogram::new([0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]);
             registry.register(
                 "dybervpn_handshake_duration_seconds",
                 "Handshake duration in seconds",
@@ -341,5 +344,34 @@ mod tests {
 
         let output = metrics.encode();
         assert!(!output.is_empty());
+    }
+
+    /// The exported names are what dashboards and docs/deployment.md use.
+    #[cfg(feature = "prometheus")]
+    #[test]
+    fn exported_metric_names() {
+        let metrics = Metrics::new();
+        metrics.record_handshake(100);
+        let output = metrics.encode();
+        for name in [
+            "dybervpn_handshakes_total",
+            "dybervpn_handshakes_failed_total",
+            "dybervpn_active_sessions",
+            "dybervpn_bytes_sent_total",
+            "dybervpn_bytes_received_total",
+            "dybervpn_packets_sent_total",
+            "dybervpn_packets_received_total",
+            "dybervpn_errors_total",
+            "dybervpn_decryption_failures_total",
+            "dybervpn_handshake_duration_seconds",
+        ] {
+            assert!(
+                output.lines().any(|l| l.starts_with(&format!("{name} "))
+                    || l.starts_with(&format!("{name}{{"))
+                    || l.starts_with(&format!("{name}_"))),
+                "{name} missing from:\n{output}"
+            );
+        }
+        assert!(!output.contains("_total_total"), "{output}");
     }
 }

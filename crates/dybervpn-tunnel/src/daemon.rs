@@ -269,7 +269,7 @@ impl Daemon {
             .config
             .peers
             .iter()
-            .map(|p| (p.name.clone(), base64::encode(p.public_key)))
+            .map(|p| (p.name.clone(), dybervpn_protocol::b64::encode(p.public_key)))
             .collect();
         self.policy.warn_unmatched_role_bindings(&known);
     }
@@ -2104,7 +2104,8 @@ fn needs_rebuild(old: &PeerConfig, new: &PeerConfig) -> bool {
 
 /// Decode a base64 32-byte key.
 fn decode_key32(b64: &str, what: &str) -> Result<[u8; 32], String> {
-    let bytes = base64::decode(b64).map_err(|_| format!("{} is not valid base64", what))?;
+    let bytes =
+        dybervpn_protocol::b64::decode(b64).map_err(|_| format!("{} is not valid base64", what))?;
     bytes
         .try_into()
         .map_err(|b: Vec<u8>| format!("{} must be 32 bytes, got {}", what, b.len()))
@@ -2147,12 +2148,18 @@ fn peer_from_proto(peer: &dybervpn_protocol::config::PeerConfig) -> Result<PeerC
     let pq_public_key = peer
         .pq_public_key
         .as_deref()
-        .map(|k| base64::decode(k).map_err(|_| "pq_public_key is not valid base64".to_string()))
+        .map(|k| {
+            dybervpn_protocol::b64::decode(k)
+                .map_err(|_| "pq_public_key is not valid base64".to_string())
+        })
         .transpose()?;
     let mldsa_public_key = peer
         .mldsa_public_key
         .as_deref()
-        .map(|k| base64::decode(k).map_err(|_| "mldsa_public_key is not valid base64".to_string()))
+        .map(|k| {
+            dybervpn_protocol::b64::decode(k)
+                .map_err(|_| "mldsa_public_key is not valid base64".to_string())
+        })
         .transpose()?;
     let endpoint = peer
         .endpoint
@@ -3181,7 +3188,7 @@ mod tests {
         format!(
             "[[peer]]\nname = \"{}\"\npublic_key = \"{}\"\nallowed_ips = \"{}\"\n{}\n",
             name,
-            base64::encode(key),
+            dybervpn_protocol::b64::encode(key),
             allowed,
             extra
         )
@@ -3228,7 +3235,7 @@ mod tests {
 
         let interface = format!(
             "[interface]\nprivate_key = \"{}\"\naddress = \"10.90.0.1/24\"\nmode = \"classic\"\n\n",
-            base64::encode(server_sk.to_bytes())
+            dybervpn_protocol::b64::encode(server_sk.to_bytes())
         );
         let mut out_buf = vec![0u8; 8192];
 
@@ -3244,7 +3251,7 @@ mod tests {
                 "10.90.0.4/32",
                 &format!(
                     "preshared_key = \"{}\"\npersistent_keepalive = 25",
-                    base64::encode(psk)
+                    dybervpn_protocol::b64::encode(psk)
                 )
             ),
         );
@@ -3284,7 +3291,7 @@ mod tests {
                 "10.90.0.4/32",
                 &format!(
                     "preshared_key = \"{}\"\npersistent_keepalive = 25",
-                    base64::encode(psk)
+                    dybervpn_protocol::b64::encode(psk)
                 )
             ),
         );

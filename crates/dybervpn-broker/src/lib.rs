@@ -131,7 +131,7 @@ mod tests {
 
         // Send Register (conn_pk generated above and added to the allowlist)
         let register = ControlMessage::Register {
-            public_key: base64::encode(conn_pk),
+            public_key: dybervpn_protocol::b64::encode(conn_pk),
             pq_public_key: None,
             mldsa_signature: None,
             advertised_routes: vec!["10.1.0.0/16".to_string()],
@@ -268,7 +268,7 @@ mod tests {
         let mut lines = BufReader::new(reader).lines();
 
         let register = ControlMessage::Register {
-            public_key: base64::encode(conn_pk),
+            public_key: dybervpn_protocol::b64::encode(conn_pk),
             pq_public_key: None,
             mldsa_signature: None,
             advertised_routes: vec!["10.2.0.0/16".to_string()],
@@ -356,7 +356,7 @@ mod tests {
         let (_c, conn_public) = gen_keypair();
 
         let register = ControlMessage::Register {
-            public_key: base64::encode(conn_public.to_bytes()),
+            public_key: dybervpn_protocol::b64::encode(conn_public.to_bytes()),
             pq_public_key: None,
             mldsa_signature: None,
             advertised_routes: vec!["10.0.0.0/8".to_string()],
@@ -405,9 +405,9 @@ mod tests {
 
         // Valid signature → accepted.
         let register_ok = ControlMessage::Register {
-            public_key: base64::encode(conn_pk),
+            public_key: dybervpn_protocol::b64::encode(conn_pk),
             pq_public_key: None,
-            mldsa_signature: Some(base64::encode(&good_sig)),
+            mldsa_signature: Some(dybervpn_protocol::b64::encode(&good_sig)),
             advertised_routes: vec!["10.5.1.0/24".to_string()],
             service_name: "svc".to_string(),
             timestamp: ts,
@@ -424,9 +424,9 @@ mod tests {
         let mut bad_sig = good_sig.clone();
         bad_sig[0] ^= 0xFF;
         let register_bad = ControlMessage::Register {
-            public_key: base64::encode(conn_pk),
+            public_key: dybervpn_protocol::b64::encode(conn_pk),
             pq_public_key: None,
-            mldsa_signature: Some(base64::encode(&bad_sig)),
+            mldsa_signature: Some(dybervpn_protocol::b64::encode(&bad_sig)),
             advertised_routes: vec!["10.5.1.0/24".to_string()],
             service_name: "svc".to_string(),
             timestamp: ts,
@@ -459,7 +459,7 @@ mod tests {
 
         // Attempt to grab a broader /8 and a default route.
         let register = ControlMessage::Register {
-            public_key: base64::encode(conn_pk),
+            public_key: dybervpn_protocol::b64::encode(conn_pk),
             pq_public_key: None,
             mldsa_signature: None,
             advertised_routes: vec!["10.0.0.0/8".to_string(), "0.0.0.0/0".to_string()],

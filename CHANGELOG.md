@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Metrics: counters were exported with a doubled suffix, for example
+  `dybervpn_handshakes_total_total`. They are now exported under the names in
+  docs/deployment.md (`dybervpn_handshakes_total`, `dybervpn_bytes_sent_total`
+  and so on). Update dashboards or alerts that used the doubled names.
+
+### Changed
+
+- Dependency updates, including thiserror 2, toml 1, nix 0.31, socket2 0.6,
+  axum 0.8, prometheus-client 0.26, dashmap 6, etherparse 0.21 and base64
+  0.23. Base64 input is still accepted with or without `=` padding, as before.
+
 ### Planned
 
 - QUAC 100 hardware acceleration

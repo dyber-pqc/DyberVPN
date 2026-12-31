@@ -7,7 +7,7 @@
 mod tests {
     use crate::device::{DeviceConfig, DeviceHandle};
     use crate::x25519::{PublicKey, StaticSecret};
-    use base64::encode as base64encode;
+    use dybervpn_protocol::b64::encode as base64encode;
     use hex::encode;
     use rand_core::OsRng;
     use ring::rand::{SecureRandom, SystemRandom};

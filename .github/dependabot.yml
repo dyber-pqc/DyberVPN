@@ -19,6 +19,21 @@ updates:
       - "rust"
     commit-message:
       prefix: "deps"
+    # Updates that need a reviewed change by hand, not a lockfile bump.
+    ignore:
+      # aead 0.6 only works with chacha20poly1305 0.11; moving both changes
+      # boringtun's Noise handshake and cookie code.
+      - dependency-name: "aead"
+        versions: [">= 0.6"]
+      # sha3 stays on the release ml-kem uses (0.10), so one Keccak
+      # implementation serves ML-KEM and the FIPS 203 input checks. Move it
+      # together with ml-kem.
+      - dependency-name: "sha3"
+        versions: [">= 0.11"]
+      # jni 0.22 rewrote its API; the Android bindings (boringtun feature
+      # jni-bindings) are not built or tested in CI.
+      - dependency-name: "jni"
+        versions: [">= 0.20"]
     groups:
       rust-dependencies:
         patterns:

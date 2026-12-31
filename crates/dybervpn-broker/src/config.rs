@@ -264,7 +264,7 @@ impl BrokerConfig {
 
         let decode_opt = |v: &Option<String>, what: &str| -> BrokerResult<Option<Vec<u8>>> {
             match v {
-                Some(s) => base64::decode(s)
+                Some(s) => dybervpn_protocol::b64::decode(s)
                     .map(Some)
                     .map_err(|_| BrokerError::Config(format!("{} is not valid base64", what))),
                 None => Ok(None),
@@ -316,7 +316,7 @@ impl BrokerConfig {
 }
 
 fn decode_key32(s: &str, what: &str) -> BrokerResult<[u8; 32]> {
-    let bytes = base64::decode(s)
+    let bytes = dybervpn_protocol::b64::decode(s)
         .map_err(|_| BrokerError::Config(format!("{} is not valid base64", what)))?;
     if bytes.len() != 32 {
         return Err(BrokerError::Config(format!(
@@ -400,7 +400,7 @@ impl AuthorizedConnectorFile {
     /// Resolve a config-file entry into a runtime [`AuthorizedConnector`],
     /// decoding keys and validating CIDRs.
     pub fn resolve(&self) -> Result<AuthorizedConnector, String> {
-        let pk_bytes = base64::decode(&self.public_key)
+        let pk_bytes = dybervpn_protocol::b64::decode(&self.public_key)
             .map_err(|_| "authorized_connector.public_key is not valid base64".to_string())?;
         if pk_bytes.len() != 32 {
             return Err(format!(
@@ -412,7 +412,7 @@ impl AuthorizedConnectorFile {
         public_key.copy_from_slice(&pk_bytes);
 
         let mldsa_public_key = match &self.mldsa_public_key {
-            Some(s) => Some(base64::decode(s).map_err(|_| {
+            Some(s) => Some(dybervpn_protocol::b64::decode(s).map_err(|_| {
                 "authorized_connector.mldsa_public_key is not valid base64".to_string()
             })?),
             None => None,
@@ -434,7 +434,7 @@ impl AuthorizedConnectorFile {
 impl AuthorizedClientFile {
     /// Resolve a config-file entry into a runtime [`AuthorizedClient`].
     pub fn resolve(&self) -> Result<AuthorizedClient, String> {
-        let pk_bytes = base64::decode(&self.public_key)
+        let pk_bytes = dybervpn_protocol::b64::decode(&self.public_key)
             .map_err(|_| "authorized_client.public_key is not valid base64".to_string())?;
         if pk_bytes.len() != 32 {
             return Err(format!(
@@ -446,7 +446,7 @@ impl AuthorizedClientFile {
         public_key.copy_from_slice(&pk_bytes);
 
         let mldsa_public_key = match &self.mldsa_public_key {
-            Some(s) => Some(base64::decode(s).map_err(|_| {
+            Some(s) => Some(dybervpn_protocol::b64::decode(s).map_err(|_| {
                 "authorized_client.mldsa_public_key is not valid base64".to_string()
             })?),
             None => None,
@@ -557,7 +557,7 @@ pub struct BrokerSection {
 pub fn resolve_authorized_clients(keys: &[String]) -> Result<Vec<[u8; 32]>, String> {
     let mut out = Vec::with_capacity(keys.len());
     for k in keys {
-        let bytes = base64::decode(k)
+        let bytes = dybervpn_protocol::b64::decode(k)
             .map_err(|_| "authorized_clients entry is not valid base64".to_string())?;
         if bytes.len() != 32 {
             return Err(format!(
@@ -641,13 +641,13 @@ mod tests {
 
     #[test]
     fn resolve_authorized_clients_validates_keys() {
-        let good = base64::encode([7u8; 32]);
+        let good = dybervpn_protocol::b64::encode([7u8; 32]);
         assert_eq!(
             resolve_authorized_clients(&[good]).unwrap(),
             vec![[7u8; 32]]
         );
         // Wrong length and bad base64 are rejected.
-        assert!(resolve_authorized_clients(&[base64::encode([7u8; 16])]).is_err());
+        assert!(resolve_authorized_clients(&[dybervpn_protocol::b64::encode([7u8; 16])]).is_err());
         assert!(resolve_authorized_clients(&["not base64!!".to_string()]).is_err());
         // Empty list resolves fine (validation of emptiness is separate).
         assert!(resolve_authorized_clients(&[]).unwrap().is_empty());
@@ -777,10 +777,10 @@ allowed_ips = ["10.200.0.2/32"]
 public_key = "{k1}"
 allowed_routes = ["10.1.0.0/16"]
 "#,
-            pk = base64::encode([9u8; 32]),
-            c1 = base64::encode([1u8; 32]),
-            c2 = base64::encode([2u8; 32]),
-            k1 = base64::encode([3u8; 32]),
+            pk = dybervpn_protocol::b64::encode([9u8; 32]),
+            c1 = dybervpn_protocol::b64::encode([1u8; 32]),
+            c2 = dybervpn_protocol::b64::encode([2u8; 32]),
+            k1 = dybervpn_protocol::b64::encode([3u8; 32]),
         );
         let file: BrokerConfigFile = toml::from_str(&toml_str).unwrap();
         assert!(!file.broker.allow_any_client);

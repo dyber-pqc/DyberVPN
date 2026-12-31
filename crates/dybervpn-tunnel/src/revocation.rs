@@ -505,7 +505,7 @@ impl RevocationEngine {
                     // conflated (a collision could falsely revoke a legitimate key,
                     // or be ground out deliberately to lock a target out).
                     if let Some(ref full) = entry.public_key_full {
-                        if full != &base64::encode(peer_key) {
+                        if full != &dybervpn_protocol::b64::encode(peer_key) {
                             continue;
                         }
                     }
@@ -599,7 +599,7 @@ impl RevocationEngine {
 
         let entry = RevokedKeyEntry {
             public_key_fingerprint: fingerprint_long.clone(),
-            public_key_full: Some(base64::encode(peer_key)),
+            public_key_full: Some(dybervpn_protocol::b64::encode(peer_key)),
             name: peer_name.map(String::from),
             revoked_at: chrono::Utc::now().to_rfc3339(),
             reason: reason.clone(),
@@ -637,7 +637,7 @@ impl RevocationEngine {
 
         let entry = RevokedKeyEntry {
             public_key_fingerprint: fingerprint_long.clone(),
-            public_key_full: Some(base64::encode(peer_key)),
+            public_key_full: Some(dybervpn_protocol::b64::encode(peer_key)),
             name: peer_name.map(String::from),
             revoked_at: chrono::Utc::now().to_rfc3339(),
             reason: RevocationReason::Suspended,

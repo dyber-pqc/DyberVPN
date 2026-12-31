@@ -74,12 +74,12 @@ impl MlKemPublicKey {
 
     /// Encode as base64
     pub fn to_base64(&self) -> String {
-        base64::encode(&self.0)
+        crate::b64::encode(&self.0)
     }
 
     /// Decode from base64
     pub fn from_base64(s: &str) -> Result<Self, KeyError> {
-        let bytes = base64::decode(s).map_err(|_| KeyError::InvalidEncoding)?;
+        let bytes = crate::b64::decode(s).map_err(|_| KeyError::InvalidEncoding)?;
         Self::from_bytes(&bytes)
     }
 }
@@ -181,12 +181,12 @@ impl MlDsaPublicKey {
 
     /// Encode as base64
     pub fn to_base64(&self) -> String {
-        base64::encode(&self.0)
+        crate::b64::encode(&self.0)
     }
 
     /// Decode from base64
     pub fn from_base64(s: &str) -> Result<Self, KeyError> {
-        let bytes = base64::decode(s).map_err(|_| KeyError::InvalidEncoding)?;
+        let bytes = crate::b64::decode(s).map_err(|_| KeyError::InvalidEncoding)?;
         Self::from_bytes(&bytes)
     }
 }

@@ -453,7 +453,7 @@ impl Config {
         }
 
         // Check that private key is valid base64 and correct length
-        let private_bytes = base64::decode(&self.interface.private_key)
+        let private_bytes = crate::b64::decode(&self.interface.private_key)
             .map_err(|_| ConfigError::InvalidKey("private_key is not valid base64".into()))?;
 
         if private_bytes.len() != 32 {
@@ -473,7 +473,7 @@ impl Config {
 
             // Validate PQ private key
             if let Some(ref pq_key) = self.interface.pq_private_key {
-                let bytes = base64::decode(pq_key).map_err(|_| {
+                let bytes = crate::b64::decode(pq_key).map_err(|_| {
                     ConfigError::InvalidKey("pq_private_key is not valid base64".into())
                 })?;
                 if bytes.len() != crate::types::mlkem768::SECRET_KEY_SIZE {
@@ -496,7 +496,7 @@ impl Config {
 
             // Validate ML-DSA private key
             if let Some(ref mldsa_key) = self.interface.mldsa_private_key {
-                let bytes = base64::decode(mldsa_key).map_err(|_| {
+                let bytes = crate::b64::decode(mldsa_key).map_err(|_| {
                     ConfigError::InvalidKey("mldsa_private_key is not valid base64".into())
                 })?;
                 if bytes.len() != crate::types::mldsa65::SECRET_KEY_SIZE {
@@ -511,7 +511,7 @@ impl Config {
 
         // Validate peers
         for (i, peer) in self.peer.iter().enumerate() {
-            let peer_bytes = base64::decode(&peer.public_key).map_err(|_| {
+            let peer_bytes = crate::b64::decode(&peer.public_key).map_err(|_| {
                 ConfigError::InvalidKey(format!("peer[{}].public_key is not valid base64", i))
             })?;
 
@@ -533,7 +533,7 @@ impl Config {
                 }
 
                 if let Some(ref pq_pk) = peer.pq_public_key {
-                    let bytes = base64::decode(pq_pk).map_err(|_| {
+                    let bytes = crate::b64::decode(pq_pk).map_err(|_| {
                         ConfigError::InvalidKey(format!(
                             "peer[{}].pq_public_key is not valid base64",
                             i
@@ -560,7 +560,7 @@ impl Config {
                 }
 
                 if let Some(ref mldsa_pk) = peer.mldsa_public_key {
-                    let bytes = base64::decode(mldsa_pk).map_err(|_| {
+                    let bytes = crate::b64::decode(mldsa_pk).map_err(|_| {
                         ConfigError::InvalidKey(format!(
                             "peer[{}].mldsa_public_key is not valid base64",
                             i

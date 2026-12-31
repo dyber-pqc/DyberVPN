@@ -428,7 +428,7 @@ fn process_register(
     let config = &state.config;
 
     // Decode the Connector's public key
-    let pk = match base64::decode(&req.public_key) {
+    let pk = match dybervpn_protocol::b64::decode(&req.public_key) {
         Ok(b) if b.len() == 32 => {
             let mut pk = [0u8; 32];
             pk.copy_from_slice(&b);
@@ -489,7 +489,7 @@ fn process_register(
             Some(ref s) => s,
             None => return Err(reject("ML-DSA signature required")),
         };
-        let sig_bytes = match base64::decode(sig_b64) {
+        let sig_bytes = match dybervpn_protocol::b64::decode(sig_b64) {
             Ok(b) => b,
             Err(_) => return Err(reject("invalid signature base64")),
         };

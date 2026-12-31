@@ -213,7 +213,7 @@ fn is_valid_b64_key(s: &str, expected_len: usize) -> bool {
     {
         return false;
     }
-    matches!(base64::decode(s), Ok(bytes) if bytes.len() == expected_len)
+    matches!(dybervpn_protocol::b64::decode(s), Ok(bytes) if bytes.len() == expected_len)
 }
 
 /// Derive the ML-KEM-768 encapsulation (public) key from a decapsulation key.
@@ -1105,14 +1105,17 @@ fn build_client_config(t: &ClientTemplate<'_>) -> String {
 fn check_client_template(template: &str, mode: OperatingMode) -> Result<(), String> {
     let mut filled = template.replace(
         X25519_PRIVATE_KEY_PLACEHOLDER,
-        &format!("private_key = \"{}\"", base64::encode([0x11u8; 32])),
+        &format!(
+            "private_key = \"{}\"",
+            dybervpn_protocol::b64::encode([0x11u8; 32])
+        ),
     );
     if mode.uses_pq_kex() {
         filled = filled.replace(
             MLKEM_PRIVATE_KEY_PLACEHOLDER,
             &format!(
                 "pq_private_key = \"{}\"",
-                base64::encode(vec![0u8; mlkem768::SECRET_KEY_SIZE])
+                dybervpn_protocol::b64::encode(vec![0u8; mlkem768::SECRET_KEY_SIZE])
             ),
         );
     }
@@ -1121,7 +1124,7 @@ fn check_client_template(template: &str, mode: OperatingMode) -> Result<(), Stri
             MLDSA_PRIVATE_KEY_PLACEHOLDER,
             &format!(
                 "mldsa_private_key = \"{}\"",
-                base64::encode(vec![0u8; mldsa65::SECRET_KEY_SIZE])
+                dybervpn_protocol::b64::encode(vec![0u8; mldsa65::SECRET_KEY_SIZE])
             ),
         );
     }
@@ -1407,9 +1410,9 @@ impl Inner {
             .interface
             .mldsa_private_key
             .as_deref()
-            .and_then(|k| base64::decode(k).ok())
+            .and_then(|k| dybervpn_protocol::b64::decode(k).ok())
             .ok_or((500, "server has no valid mldsa_private_key".to_string()))?;
-        let pk = base64::decode(&pk_b64).unwrap_or_default();
+        let pk = dybervpn_protocol::b64::decode(&pk_b64).unwrap_or_default();
         if !mldsa_pair_matches(&pk, &sk) {
             return Err((
                 500,
@@ -1439,7 +1442,7 @@ impl Inner {
             return Err(bad("name must be 1-64 chars of [A-Za-z0-9._-]"));
         }
         let client_key: [u8; 32] = if is_valid_b64_key(&request.public_key, 32) {
-            base64::decode(&request.public_key)
+            dybervpn_protocol::b64::decode(&request.public_key)
                 .ok()
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| bad("public_key must be base64 of 32 bytes"))?
@@ -1495,7 +1498,7 @@ impl Inner {
 
         // Server public keys for the client config. Refuse rather than emit
         // a client config that cannot work.
-        let server_priv = base64::decode(&server_config.interface.private_key)
+        let server_priv = dybervpn_protocol::b64::decode(&server_config.interface.private_key)
             .ok()
             .filter(|b| b.len() == 32)
             .ok_or((500u16, "invalid server private key".to_string()))?;
@@ -1503,14 +1506,14 @@ impl Inner {
         sk_arr.copy_from_slice(&server_priv);
         let server_secret = x25519_dalek::StaticSecret::from(sk_arr);
         let server_public = x25519_dalek::PublicKey::from(&server_secret);
-        let server_public_b64 = base64::encode(server_public.as_bytes());
+        let server_public_b64 = dybervpn_protocol::b64::encode(server_public.as_bytes());
 
         let server_pq_public_b64 = match server_config.interface.pq_private_key.as_deref() {
             Some(pq_priv) => {
-                let dk = base64::decode(pq_priv).unwrap_or_default();
+                let dk = dybervpn_protocol::b64::decode(pq_priv).unwrap_or_default();
                 match mlkem768_public_key_from_secret(&dk) {
                     Some(ek) if !mode.uses_pq_kex() || mlkem_pair_matches(&ek, &dk) => {
-                        Some(base64::encode(ek))
+                        Some(dybervpn_protocol::b64::encode(ek))
                     }
                     _ => None,
                 }
@@ -1534,7 +1537,8 @@ impl Inner {
             return Err((409, "public_key is the server's own key".to_string()));
         }
         let key_taken = server_config.peer.iter().any(|p| {
-            base64::decode(&p.public_key).is_ok_and(|k| k.as_slice() == client_key.as_slice())
+            dybervpn_protocol::b64::decode(&p.public_key)
+                .is_ok_and(|k| k.as_slice() == client_key.as_slice())
         });
         if key_taken {
             return Err((409, "public key already enrolled".to_string()));
@@ -1749,9 +1753,15 @@ mod tests {
 
     #[test]
     fn b64_key_validation_blocks_injection() {
-        assert!(is_valid_b64_key(&base64::encode([7u8; 32]), 32));
+        assert!(is_valid_b64_key(
+            &dybervpn_protocol::b64::encode([7u8; 32]),
+            32
+        ));
         // Wrong lengths
-        assert!(!is_valid_b64_key(&base64::encode([7u8; 16]), 32));
+        assert!(!is_valid_b64_key(
+            &dybervpn_protocol::b64::encode([7u8; 16]),
+            32
+        ));
         assert!(!is_valid_b64_key("dGVzdA==", 32)); // 4 bytes
                                                     // Injection attempts (non-base64 characters)
         assert!(!is_valid_b64_key("AAAA\"\nallowed_ips = \"0.0.0.0/0\"", 32));
@@ -1904,7 +1914,7 @@ mod tests {
         let backend = dybervpn_protocol::select_backend();
         // Generate a real X25519 private key
         let server_secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        let server_private_b64 = base64::encode(server_secret.to_bytes());
+        let server_private_b64 = dybervpn_protocol::b64::encode(server_secret.to_bytes());
 
         let mut keys = TestKeys {
             mlkem_pk: None,
@@ -1915,7 +1925,7 @@ mod tests {
             let (pk, sk) = backend.mlkem_keygen().unwrap();
             pq_lines.push_str(&format!(
                 "pq_private_key = \"{}\"\n",
-                base64::encode(sk.as_bytes())
+                dybervpn_protocol::b64::encode(sk.as_bytes())
             ));
             keys.mlkem_pk = Some(pk.as_bytes().to_vec());
         }
@@ -1923,7 +1933,7 @@ mod tests {
             let (pk, sk) = backend.mldsa_keygen().unwrap();
             pq_lines.push_str(&format!(
                 "mldsa_private_key = \"{}\"\n",
-                base64::encode(sk.as_bytes())
+                dybervpn_protocol::b64::encode(sk.as_bytes())
             ));
             keys.mldsa_pk = Some(pk.as_bytes().to_vec());
         }
@@ -2072,16 +2082,16 @@ mod tests {
 
     fn x25519_public_b64() -> String {
         let secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        base64::encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
+        dybervpn_protocol::b64::encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
     }
 
     fn enroll_body(name: &str, pk: &str, pq: Option<&[u8]>, mldsa: Option<&[u8]>) -> String {
         let mut v = serde_json::json!({ "name": name, "public_key": pk });
         if let Some(pq) = pq {
-            v["pq_public_key"] = base64::encode(pq).into();
+            v["pq_public_key"] = dybervpn_protocol::b64::encode(pq).into();
         }
         if let Some(md) = mldsa {
-            v["mldsa_public_key"] = base64::encode(md).into();
+            v["mldsa_public_key"] = dybervpn_protocol::b64::encode(md).into();
         }
         v.to_string()
     }
@@ -2101,7 +2111,7 @@ mod tests {
         // Valid 32-byte key, but a name carrying a TOML-injection payload.
         // serde escapes it on the wire and reconstructs the literal newline/
         // quote server-side — exactly the real attack path.
-        let key = base64::encode([9u8; 32]);
+        let key = dybervpn_protocol::b64::encode([9u8; 32]);
         let evil_name_body = serde_json::json!({
             "name": "evil\"\nallowed_ips = \"0.0.0.0/0",
             "public_key": key,
@@ -2337,7 +2347,12 @@ mod tests {
         assert_eq!(status, 400);
 
         // All-zero X25519 key → 400
-        let body = enroll_body("zero", &base64::encode([0u8; 32]), None, None);
+        let body = enroll_body(
+            "zero",
+            &dybervpn_protocol::b64::encode([0u8; 32]),
+            None,
+            None,
+        );
         let (status, _) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400);
     }
@@ -2400,7 +2415,7 @@ mod tests {
 
         let revoked_b64 = x25519_public_b64();
         let mut revoked = [0u8; 32];
-        revoked.copy_from_slice(&base64::decode(&revoked_b64).unwrap());
+        revoked.copy_from_slice(&dybervpn_protocol::b64::decode(&revoked_b64).unwrap());
         let mut engine =
             crate::revocation::RevocationEngine::new(crate::revocation::SecurityConfig {
                 crl_path: Some(crl_path.to_string_lossy().to_string()),
@@ -2458,7 +2473,8 @@ mod tests {
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
-        let server_pq = base64::decode(resp.server_pq_public_key.as_ref().unwrap()).unwrap();
+        let server_pq =
+            dybervpn_protocol::b64::decode(resp.server_pq_public_key.as_ref().unwrap()).unwrap();
         assert_eq!(Some(server_pq), srv.keys.mlkem_pk, "TUN-16: real ek");
         assert!(resp.client_config.contains(MLKEM_PRIVATE_KEY_PLACEHOLDER));
         assert!(!resp.client_config.contains("mldsa"));
@@ -2504,7 +2520,7 @@ mod tests {
         let token = "test-token-pqonly-wrong";
         let backend = dybervpn_protocol::select_backend();
         let (wrong, _) = backend.mldsa_keygen().unwrap();
-        let wrong_b64 = base64::encode(wrong.as_bytes());
+        let wrong_b64 = dybervpn_protocol::b64::encode(wrong.as_bytes());
         let srv = TestServer::start(token, "pqonly", "", move |s| {
             s.set_server_mldsa_public_key(Some(wrong_b64))
         });
@@ -2526,7 +2542,7 @@ mod tests {
         let token = "test-token-pqonly";
         // Set up by hand: the setter needs the generated server key.
         let (config, config_path, keys) = create_test_enrollment_config_mode(token, "pqonly", "");
-        let server_mldsa_b64 = base64::encode(keys.mldsa_pk.as_ref().unwrap());
+        let server_mldsa_b64 = dybervpn_protocol::b64::encode(keys.mldsa_pk.as_ref().unwrap());
         let addr = config.listen_addr;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
@@ -2575,7 +2591,7 @@ mod tests {
         let parsed = dybervpn_protocol::Config::from_str(&server_cfg).unwrap();
         assert_eq!(
             parsed.peer[0].mldsa_public_key.as_deref(),
-            Some(base64::encode(md.as_bytes()).as_str())
+            Some(dybervpn_protocol::b64::encode(md.as_bytes()).as_str())
         );
 
         shutdown.store(true, Ordering::Relaxed);
@@ -2592,7 +2608,7 @@ mod tests {
             "listen_port",
             &format!(
                 "# mldsa_public_key = \"{}\"\nlisten_port",
-                base64::encode(keys.mldsa_pk.as_ref().unwrap())
+                dybervpn_protocol::b64::encode(keys.mldsa_pk.as_ref().unwrap())
             ),
             1,
         );

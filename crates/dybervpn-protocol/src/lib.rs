@@ -36,6 +36,7 @@
 #![warn(missing_docs)]
 
 pub mod acvp;
+pub mod b64;
 pub mod config;
 pub mod crypto;
 pub mod fips;

@@ -844,24 +844,26 @@ pub fn run(args: &EnrollArgs) -> Result<()> {
     eprintln!("Generating client keys...");
     let (x25519_pub, x25519_priv) = backend.x25519_keygen().context("X25519 keygen failed")?;
     let mut keys = ClientKeys {
-        x25519: base64::encode(x25519_priv),
+        x25519: dybervpn_protocol::b64::encode(x25519_priv),
         mlkem: None,
         mldsa: None,
     };
     let mut request = serde_json::json!({
         "name": args.name,
-        "public_key": base64::encode(x25519_pub),
+        "public_key": dybervpn_protocol::b64::encode(x25519_pub),
     });
     if mode.uses_pq_kex() {
         let (pk, sk) = backend.mlkem_keygen().context("ML-KEM keygen failed")?;
-        request["pq_public_key"] = serde_json::Value::String(base64::encode(pk.as_bytes()));
-        keys.mlkem = Some(base64::encode(sk.as_bytes()));
+        request["pq_public_key"] =
+            serde_json::Value::String(dybervpn_protocol::b64::encode(pk.as_bytes()));
+        keys.mlkem = Some(dybervpn_protocol::b64::encode(sk.as_bytes()));
     }
     if mode.uses_pq_auth() {
         // CRYPTO-3: keep the ML-DSA private key — it goes into the config.
         let (pk, sk) = backend.mldsa_keygen().context("ML-DSA keygen failed")?;
-        request["mldsa_public_key"] = serde_json::Value::String(base64::encode(pk.as_bytes()));
-        keys.mldsa = Some(base64::encode(sk.as_bytes()));
+        request["mldsa_public_key"] =
+            serde_json::Value::String(dybervpn_protocol::b64::encode(pk.as_bytes()));
+        keys.mldsa = Some(dybervpn_protocol::b64::encode(sk.as_bytes()));
     }
     let body = serde_json::to_vec(&request).context("Failed to encode enrollment request")?;
 
@@ -1275,7 +1277,7 @@ allowed_ips = \"10.0.0.0/24\"\n";
         let (_, x_priv) = backend.x25519_keygen().unwrap();
         let (_, pq_priv) = backend.mlkem_keygen().unwrap();
         let (mldsa_pub, mldsa_priv) = backend.mldsa_keygen().unwrap();
-        let mldsa_pub_b64 = base64::encode(mldsa_pub.as_bytes());
+        let mldsa_pub_b64 = dybervpn_protocol::b64::encode(mldsa_pub.as_bytes());
 
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap();
@@ -1294,9 +1296,9 @@ allowed_ips = \"10.0.0.0/24\"\n";
                 "[interface]\nprivate_key = \"{}\"\npq_private_key = \"{}\"\n\
                  mldsa_private_key = \"{}\"\nlisten_port = 51820\n\
                  address = \"10.77.0.1/24\"\nmode = \"{}\"\n",
-                base64::encode(x_priv),
-                base64::encode(pq_priv.as_bytes()),
-                base64::encode(mldsa_priv.as_bytes()),
+                dybervpn_protocol::b64::encode(x_priv),
+                dybervpn_protocol::b64::encode(pq_priv.as_bytes()),
+                dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
                 mode
             ),
         )
@@ -1375,12 +1377,14 @@ allowed_ips = \"10.0.0.0/24\"\n";
             let cfg: Config = toml::from_str(&text).unwrap();
             assert_eq!(cfg.interface.address, "10.77.0.2/24");
             assert_eq!(
-                base64::decode(&cfg.interface.private_key).unwrap().len(),
+                dybervpn_protocol::b64::decode(&cfg.interface.private_key)
+                    .unwrap()
+                    .len(),
                 32
             );
             let pq = cfg.interface.pq_private_key.as_deref().expect("pq key");
             assert_eq!(
-                base64::decode(pq).unwrap().len(),
+                dybervpn_protocol::b64::decode(pq).unwrap().len(),
                 dybervpn_protocol::types::mlkem768::SECRET_KEY_SIZE
             );
             if client_mode == "pq-only" {
@@ -1391,7 +1395,7 @@ allowed_ips = \"10.0.0.0/24\"\n";
                     .as_deref()
                     .expect("mldsa_private_key must be written in pq-only mode");
                 assert_eq!(
-                    base64::decode(k).unwrap().len(),
+                    dybervpn_protocol::b64::decode(k).unwrap().len(),
                     dybervpn_protocol::types::mldsa65::SECRET_KEY_SIZE
                 );
             } else {
