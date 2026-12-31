@@ -63,7 +63,7 @@ wrong tries; unlocking needs the PUK). It then:
 
 1. builds the `dybervpn` CLI sidecar and signs it, which also checks the PIN before the long build;
 2. runs `tauri build` with [`scripts/windows-sign.ps1`](../scripts/windows-sign.ps1) as the
-   signing command, so the app, the sidecar, the uninstaller and both installers are signed;
+   signing command, so the app, the sidecar and both installers are signed;
 3. checks every signature (valid, signer `Dyber, Inc.`, timestamped);
 4. replaces the `.exe` and `.msi` in the release, rewrites their lines in
    `SHA256SUMS-desktop.txt`, and changes the Windows line of the release notes to signed.

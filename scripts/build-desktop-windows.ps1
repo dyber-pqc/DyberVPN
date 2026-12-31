@@ -13,7 +13,7 @@
       1. checks the YubiKey, jsign, Java and Yubico PIV Tool, and asks for the PIV PIN once;
       2. builds and signs the dybervpn CLI sidecar (a wrong PIN fails here, before the long build);
       3. runs `tauri build` with scripts/windows-sign.ps1 as the signing command,
-         so the app, the CLI sidecar, the NSIS uninstaller and both installers are signed;
+         so the app, the CLI sidecar and both installers are signed;
       4. verifies every signature and prints the SHA-256 checksums;
       5. with -Tag: uploads the installers to that release (replacing the unsigned
          ones), rewrites their lines in SHA256SUMS-desktop.txt and marks Windows
