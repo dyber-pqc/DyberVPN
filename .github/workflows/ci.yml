@@ -58,14 +58,16 @@ jobs:
 
   # Build and test. No test needs root (verified as an unprivileged user), so
   # there is no `sudo` runner; the boringtun integration tests that need Docker
-  # and root are #[ignore]d.
+  # and root are #[ignore]d. Windows and macOS run the unit tests of their
+  # platform code (firewall, DNS and route commands rendered as data); none of
+  # them changes the runner's network.
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-22.04]
+        os: [ubuntu-latest, ubuntu-22.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
