@@ -332,6 +332,44 @@ Log lines go to stderr, so `--json` output on stdout can be piped directly.
 
 ---
 
+### audit verify
+
+Check the hash chain of an audit log (see [enterprise-features.md](enterprise-features.md#hash-chain-tamper-evidence)). Exits non-zero and names the first broken record if a record was edited, or records were deleted, inserted or reordered.
+
+```bash
+dybervpn audit verify [OPTIONS] <FILE>...
+```
+
+Give several files in chain order, oldest first (`audit.jsonl.2 audit.jsonl.1 audit.jsonl`).
+
+**Options:**
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--rotated` | | off | Also check the rotated files `FILE.N` … `FILE.1` before `FILE` (give one `FILE`) |
+| `--json` | `-j` | off | Print a machine-readable report |
+
+**Examples:**
+
+```bash
+dybervpn audit verify --rotated /var/log/dybervpn/audit.jsonl
+```
+
+```
+✓ Audit log hash chain intact: 1042 record(s) (seq 1..1042) in 3 file(s)
+  head: seq 1042  sha256 5f0c…9a1e
+```
+
+```
+✗ Audit log hash chain BROKEN
+  55 record(s) (seq 1..55) verified before the break
+Error: first broken record: /var/log/dybervpn/audit.jsonl line 57 (seq 56): prev_hash does not match the SHA-256 of the previous record (seq 55): that record was modified, or records were deleted, inserted or reordered here
+```
+
+Records removed from the very end of a log leave no trace in the chain; keep the printed head hash off the server to detect that.
+
+---
+
 ### init (Planned)
 
 Interactive setup wizard.

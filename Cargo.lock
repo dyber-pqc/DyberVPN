@@ -776,6 +776,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "thiserror 2.0.24",
  "tokio",

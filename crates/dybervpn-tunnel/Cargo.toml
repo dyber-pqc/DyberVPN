@@ -20,6 +20,8 @@ boringtun = { path = "../../boringtun" }
 
 # Crypto
 x25519-dalek.workspace = true
+# Audit-log hash chain (security audit TUN-12) and the leaked-key denylist
+sha2.workspace = true
 
 # Async runtime
 tokio.workspace = true

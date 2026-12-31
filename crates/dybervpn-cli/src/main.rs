@@ -362,6 +362,35 @@ enum Commands {
         #[arg(short, long)]
         config: PathBuf,
     },
+
+    /// Audit log tools
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Verify the hash chain of an audit log (security audit TUN-12).
+    ///
+    /// Exits non-zero and names the first broken record if a record was
+    /// edited, or records were deleted, inserted or reordered.
+    Verify {
+        /// Audit log file(s) in chain order, oldest first
+        /// (e.g. audit.jsonl.2 audit.jsonl.1 audit.jsonl)
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+
+        /// Also check the rotated files FILE.N ... FILE.1 before FILE
+        /// (give a single FILE)
+        #[arg(long)]
+        rotated: bool,
+
+        /// Output the report as JSON
+        #[arg(short, long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -464,7 +493,80 @@ fn main() -> Result<()> {
         Commands::SelfTest { json, acvp_dir } => cmd_self_test(json, acvp_dir.as_deref()),
         Commands::Connect { config, mode } => cmd_connect(&config, mode.as_deref()),
         Commands::Broker { config } => cmd_broker(&config),
+        Commands::Audit {
+            command:
+                AuditCommand::Verify {
+                    files,
+                    rotated,
+                    json,
+                },
+        } => cmd_audit_verify(&files, rotated, json),
     }
+}
+
+/// `dybervpn audit verify`: check an audit log's hash chain (TUN-12).
+fn cmd_audit_verify(files: &[PathBuf], rotated: bool, json: bool) -> Result<()> {
+    use dybervpn_tunnel::audit::{chain_files, verify_chain};
+
+    let files = if rotated {
+        if files.len() != 1 {
+            anyhow::bail!("--rotated takes a single audit log file");
+        }
+        chain_files(&files[0])
+    } else {
+        files.to_vec()
+    };
+    let report = verify_chain(&files).context("Failed to read the audit log")?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("Failed to encode the report")?
+        );
+    } else {
+        let span = match (report.first_seq, report.last_seq) {
+            (Some(a), Some(b)) => format!(" (seq {}..{})", a, b),
+            _ => String::new(),
+        };
+        if report.is_ok() {
+            println!(
+                "\u{2713} Audit log hash chain intact: {} record(s){} in {} file(s)",
+                report.records,
+                span,
+                files.len()
+            );
+            if let (Some(seq), Some(hash)) = (report.last_seq, report.head_hash.as_deref()) {
+                println!("  head: seq {}  sha256 {}", seq, hash);
+                println!(
+                    "  Keep the head hash (or the records) off this host: records removed \
+                     from the end of the log leave no other trace."
+                );
+            }
+        } else {
+            println!("\u{2717} Audit log hash chain BROKEN");
+            if report.records > 0 {
+                println!(
+                    "  {} record(s){} verified before the break",
+                    report.records, span
+                );
+            }
+        }
+        for note in &report.notes {
+            println!("  note: {}", note);
+        }
+    }
+
+    if let Some(err) = &report.error {
+        let seq = err.seq.map(|s| format!(" (seq {})", s)).unwrap_or_default();
+        anyhow::bail!(
+            "first broken record: {} line {}{}: {}",
+            err.file,
+            err.line,
+            seq,
+            err.reason
+        );
+    }
+    Ok(())
 }
 
 /// Generate a new key pair
@@ -877,7 +979,8 @@ fn cmd_pubkey() -> Result<()> {
 }
 
 /// Build an AuditLogger from a server config's `[audit]` section so key
-/// lifecycle commands leave a tamper-evident record (security audit M5).
+/// lifecycle commands leave a tamper-evident record (security audit M5). It
+/// extends the running daemon's hash chain under the log's lock file (TUN-12).
 /// Returns a disabled logger if audit is off or the config can't be read.
 fn audit_logger_for(config_path: &Path) -> dybervpn_tunnel::audit::AuditLogger {
     use dybervpn_tunnel::audit::{AuditConfig, AuditLogger, EventCategory};
@@ -1285,7 +1388,9 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
         };
 
         let enrollment_shutdown = shutdown_flag.clone();
-        let enrollment_audit = audit_logger_for(config_path);
+        // Share the daemon's logger: one writer per process keeps one hash
+        // chain (TUN-12).
+        let enrollment_audit = daemon.audit_logger().clone();
         std::thread::spawn(move || {
             let mut server = dybervpn_tunnel::enrollment::EnrollmentServer::new(
                 enrollment_config,
@@ -3725,6 +3830,34 @@ mod tests {
         );
         let err = get_crl_path(&without).unwrap_err().to_string();
         assert!(err.contains("crl_path"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_verify_accepts_intact_log_and_names_first_broken_record() {
+        use dybervpn_tunnel::audit::{AuditConfig, AuditLogger, EventType};
+
+        let dir = temp_dir("audit-verify");
+        let path = dir.join("audit.jsonl");
+        let logger = AuditLogger::new(AuditConfig {
+            enabled: true,
+            path: path.clone(),
+            ..AuditConfig::default()
+        });
+        for i in 0..4 {
+            logger.log_admin_action(EventType::PeerAdded, &format!("peer {} added", i));
+        }
+        drop(logger);
+        super::cmd_audit_verify(std::slice::from_ref(&path), false, false).unwrap();
+        super::cmd_audit_verify(std::slice::from_ref(&path), true, true).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("peer 1 added", "peer 9 added")).unwrap();
+        let err = super::cmd_audit_verify(std::slice::from_ref(&path), false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 3 (seq 3)"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
