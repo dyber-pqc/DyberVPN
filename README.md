@@ -348,9 +348,10 @@ scripts/fetch-acvp-vectors.sh                            # NIST ACVP vectors, pi
 cargo test --release -p dybervpn-protocol --test nist_acvp -- --nocapture
 cargo run --release --bin dybervpn -- self-test --acvp-dir target/acvp-vectors
 tests/e2e/run.sh                                         # Linux: real tunnels, packet captures checked
+(cd fuzz && cargo +nightly fuzz build && scripts/run-target.sh tunn_decapsulate 60)   # fuzzing
 ```
 
-[docs/verifying-cryptography.md](docs/verifying-cryptography.md) explains each check, the wire format of every handshake mode, how to confirm the modes in a packet capture, and what DyberVPN does not claim. The `Crypto Verification` workflow runs these checks on Linux, Windows and macOS, and `E2E Tunnel` runs the packet-capture test on Linux.
+[docs/verifying-cryptography.md](docs/verifying-cryptography.md) explains each check, the wire format of every handshake mode, how to confirm the modes in a packet capture, and what DyberVPN does not claim. The `Crypto Verification` workflow runs these checks on Linux, Windows and macOS, `E2E Tunnel` runs the packet-capture test on Linux, and `Fuzz` runs 15 fuzz targets on every pull request and nightly.
 
 ## Architecture
 

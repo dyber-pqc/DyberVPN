@@ -173,11 +173,33 @@ sudo tcpdump -i any -w dybervpn.pcap udp port 51820
 python3 tests/e2e/pcap_check.py --help
 ```
 
-## 6. In CI
+## 6. Fuzzing
+
+`fuzz/` holds 15 libFuzzer targets for everything that parses untrusted input:
+- every handshake and data message type, in every mode, including stateful sessions with replays and re-handshakes;
+- ML-KEM keys and ciphertexts, ML-DSA keys and signatures;
+- the daemon's UDP path;
+- the broker's control plane and datagrams;
+- the connector client;
+- enrollment HTTP requests;
+- configuration, policy and CRL files, and IP packet inspection.
+
+Several targets check results as well as crashes. A decrypted packet must match what was sent, and a successful enrollment must leave a valid server and client configuration.
+
+```sh
+cd fuzz
+cargo +nightly fuzz build
+scripts/run-target.sh tunn_decapsulate 60
+```
+
+The `Fuzz` workflow runs every target for 60 seconds on pull requests and for 15 minutes nightly. It keeps the grown corpus between runs and uploads any crash with a minimized copy. One bug has been found so far, a panic on a malformed ML-DSA secret key in a local configuration file; it is fixed (CRYPTO-6 in the [audit report](security-audit-2026-12.md)). [fuzz/README.md](../fuzz/README.md) explains how to reproduce a crash.
+
+## 7. In CI
 
 | Workflow | What it runs |
 |---|---|
 | `crypto-verification.yml` | Sections 1 to 4 on Linux, Windows and macOS: ACVP vectors, self-test unit tests, handshake tests, and `dybervpn self-test` on the built binary, with the report kept as an artifact and shown in the job summary |
+| `fuzz.yml` | Section 6: every fuzz target, 60 s per pull request and 15 minutes nightly |
 | `e2e-tunnel.yml` | Section 5 on Linux: real tunnels in network namespaces, packet captures checked as above, and the negative cases. The captures and reports are kept as an artifact for 30 days |
 | `security-audit.yml` | cargo-audit, npm audit, cargo-deny, CodeQL, key-generation and configuration checks |
 | `ci.yml` | Format, clippy with warnings as errors, and the full test suite |
