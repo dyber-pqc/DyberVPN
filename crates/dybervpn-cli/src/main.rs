@@ -472,15 +472,12 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
     let mode: OperatingMode = mode.parse().context("Invalid mode")?;
     let backend = select_backend();
 
-    // Generate classical X25519 key
+    // Generate classical X25519 key. No Ed25519 key: the handshake never
+    // used one (audit CRYPTO-9). Hybrid mode authenticates with the X25519
+    // static key, pq-only mode adds the ML-DSA-65 key below.
     let (x25519_pub, x25519_priv) = backend
         .x25519_keygen()
         .context("Failed to generate X25519 key")?;
-
-    // Generate Ed25519 signing key
-    let (ed25519_pub, ed25519_priv) = backend
-        .ed25519_keygen()
-        .context("Failed to generate Ed25519 key")?;
 
     match format {
         "toml" => {
@@ -496,16 +493,6 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
             println!(
                 "# public_key = \"{}\"",
                 dybervpn_protocol::b64::encode(x25519_pub)
-            );
-            println!();
-            println!("# Signing Keys");
-            println!(
-                "signing_private_key = \"{}\"",
-                dybervpn_protocol::b64::encode(ed25519_priv)
-            );
-            println!(
-                "# signing_public_key = \"{}\"",
-                dybervpn_protocol::b64::encode(ed25519_pub)
             );
         }
         "wg" => {
@@ -1839,7 +1826,6 @@ fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> 
 
     // Generate keys
     let (x25519_pub, x25519_priv) = backend.x25519_keygen()?;
-    let (_ed25519_pub, _ed25519_priv) = backend.ed25519_keygen()?;
     let (mlkem_pub, mlkem_priv) = backend.mlkem_keygen()?;
 
     let config_name = if server { "server.toml" } else { "client.toml" };

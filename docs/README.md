@@ -35,9 +35,9 @@ DyberVPN protects your data today against future quantum threats.
 
 | Mode | Key Exchange | Authentication | Use Case |
 |------|--------------|----------------|----------|
-| `hybrid` | ML-KEM-768 + X25519 | Ed25519 | Default - defense-in-depth |
+| `hybrid` | ML-KEM-768 + X25519 | X25519 static keys | Default - defense-in-depth |
 | `pqonly` | ML-KEM-768 + X25519 | ML-DSA-65 | Maximum quantum resistance |
-| `classic` | X25519 | Ed25519 | WireGuard compatibility |
+| `classic` | X25519 | X25519 static keys | WireGuard compatibility |
 
 ## Quick Links
 
