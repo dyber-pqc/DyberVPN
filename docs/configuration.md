@@ -98,6 +98,20 @@ persistent_keepalive = 25
 
 *Required for `hybrid` and `pqonly` modes.
 
+`dns` (list of IP addresses, optional) names the tunnel's DNS servers; DNS
+leak protection makes them the system resolvers.
+
+### [protection] Section
+
+Client tunnels only. Each value can also be turned on with the matching
+`dybervpn up` flag. See [Network Protection](network-protection.md).
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `kill_switch` | bool | No | false | Block all traffic outside the tunnel while it runs and after it drops, until `dybervpn down` |
+| `dns_leak_protection` | bool | No | false | Use `[interface] dns` as the system resolvers and block DNS to any other server |
+| `allow_lan` | bool | No | false | Let local-network traffic through the kill switch |
+
 ### [[peer]] Section
 
 | Field | Type | Required | Default | Description |

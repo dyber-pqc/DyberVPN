@@ -74,6 +74,9 @@ dybervpn up [OPTIONS]
 |--------|-------|----------|---------|-------------|
 | `--config` | `-c` | Yes | - | Path to configuration file |
 | `--foreground` | `-f` | No | false | Run in foreground |
+| `--kill-switch` | | No | false | Block all traffic outside the tunnel while it runs and after it drops, until `dybervpn down` (also `[protection] kill_switch`) |
+| `--dns-leak-protection` | | No | false | Use `[interface] dns` as the system resolvers and block DNS to other servers (also `[protection] dns_leak_protection`) |
+| `--allow-lan` | | No | false | Let local-network traffic through the kill switch (also `[protection] allow_lan`) |
 
 **Examples:**
 
@@ -93,6 +96,8 @@ sudo dybervpn up -c /etc/dybervpn/server.toml -f -v
 - Requires root or CAP_NET_ADMIN capability
 - Creates TUN interface specified in config
 - PID file written to `/var/run/dybervpn/{interface}.pid`
+- Once the tunnel and its protections are up, prints `DYBERVPN_READY {json}` on stdout
+- See [Network Protection](network-protection.md) for the kill switch and DNS leak protection
 
 ---
 
@@ -121,6 +126,24 @@ for iface in $(dybervpn status --json | jq -r '.interfaces[]'); do
   sudo dybervpn down $iface
 done
 ```
+
+---
+
+### lockdown
+
+Block all traffic outside DyberVPN tunnels, also while no tunnel is connected,
+until turned off. Survives reboots (Linux: systemd unit; macOS: LaunchDaemon;
+Windows: persistent WFP filters).
+
+```bash
+dybervpn lockdown enable [--allow-lan]
+dybervpn lockdown disable
+dybervpn lockdown status [--json]
+```
+
+`status` also lists the tunnels whose protections are recorded, including
+ones whose process is gone (`"running": false`), whose kill switch holds
+until `dybervpn down <interface>`. See [Network Protection](network-protection.md).
 
 ---
 
