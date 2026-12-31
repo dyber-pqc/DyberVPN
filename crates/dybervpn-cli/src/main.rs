@@ -825,7 +825,10 @@ fn cmd_add_peer(
         client_config_path.file_name().unwrap().to_string_lossy()
     );
     println!("  3. Apply changes to a running server (no restart needed):");
-    println!("     dybervpn reload dvpn0");
+    println!(
+        "     dybervpn reload {}",
+        interface_name_hint(server_config_path)
+    );
     println!(
         "     — or restart: sudo dybervpn down dvpn0 && sudo dybervpn up -c {} -f",
         server_config_path.display()
@@ -999,6 +1002,16 @@ fn daemonize() -> Result<bool> {
 #[cfg(not(unix))]
 fn daemonize() -> Result<bool> {
     anyhow::bail!("Daemonization is not supported on this platform. Use -f/--foreground.");
+}
+
+/// The interface name configured in `config_path`, for "run this next"
+/// hints. Falls back to the default name if the config cannot be read.
+fn interface_name_hint(config_path: &Path) -> String {
+    std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|s| toml::from_str::<Config>(&s).ok())
+        .map(|c| c.interface.name)
+        .unwrap_or_else(|| "dvpn0".to_string())
 }
 
 /// Start the VPN tunnel
@@ -2044,7 +2057,10 @@ fn cmd_remove_peer(config_path: &Path, peer_identifier: &str, skip_confirm: bool
     println!("  Remaining peers: {}", remaining);
     println!();
     println!("To apply changes to a running tunnel:");
-    println!("  sudo dybervpn reload dvpn0");
+    println!(
+        "  sudo dybervpn reload {}",
+        interface_name_hint(config_path)
+    );
 
     Ok(())
 }
@@ -2885,11 +2901,9 @@ fn cmd_revoke_key(
     println!("  CRL file:    {}", crl_path.display());
     println!();
     println!("The revocation takes effect:");
-    println!(
-        "  • On the daemon's next CRL check ([security] check_interval_secs, default 5 minutes)"
-    );
+    println!("  • Within about 5 seconds: a running daemon re-reads the CRL file when it changes");
     println!("  • Immediately if you send a config reload:");
-    println!("      dybervpn reload dvpn0");
+    println!("      dybervpn reload {}", interface_name_hint(config_path));
     println!();
     println!("To also remove the peer from the config entirely:");
     println!(
@@ -3051,7 +3065,7 @@ fn cmd_reinstate_key(config_path: &Path, peer_identifier: &str, skip_confirm: bo
     println!("  CRL file:    {} (updated)", crl_path.display());
     println!();
     println!("The peer can now reconnect. To force immediate effect:");
-    println!("  dybervpn reload dvpn0");
+    println!("  dybervpn reload {}", interface_name_hint(config_path));
 
     Ok(())
 }

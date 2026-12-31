@@ -347,9 +347,10 @@ Key test areas:
 scripts/fetch-acvp-vectors.sh                            # NIST ACVP vectors, pinned and SHA-256 checked
 cargo test --release -p dybervpn-protocol --test nist_acvp -- --nocapture
 cargo run --release --bin dybervpn -- self-test --acvp-dir target/acvp-vectors
+tests/e2e/run.sh                                         # Linux: real tunnels, packet captures checked
 ```
 
-[docs/verifying-cryptography.md](docs/verifying-cryptography.md) explains each check, the wire format of every handshake mode, how to confirm the modes in a packet capture, and what DyberVPN does not claim. The `Crypto Verification` workflow runs these checks on Linux, Windows and macOS.
+[docs/verifying-cryptography.md](docs/verifying-cryptography.md) explains each check, the wire format of every handshake mode, how to confirm the modes in a packet capture, and what DyberVPN does not claim. The `Crypto Verification` workflow runs these checks on Linux, Windows and macOS, and `E2E Tunnel` runs the packet-capture test on Linux.
 
 ## Architecture
 

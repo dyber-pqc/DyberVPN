@@ -968,9 +968,9 @@ fn all_self_tests(backend: &dyn CryptoBackend) -> Vec<SelfTestResult> {
 
 /// Run the power-on self-tests once per process, before the first backend
 /// is handed out by [`crate::select_backend`].
-pub fn ensure_power_on_self_tests() {
-    static POST: std::sync::Once = std::sync::Once::new();
-    POST.call_once(|| {
+pub fn ensure_power_on_self_tests() -> &'static SelfTestReport {
+    static POST: std::sync::OnceLock<SelfTestReport> = std::sync::OnceLock::new();
+    POST.get_or_init(|| {
         let backend = crate::software::SoftwareBackend::new();
         let report = run_power_on_self_tests(&backend);
         if !report.passed {
@@ -978,7 +978,8 @@ pub fn ensure_power_on_self_tests() {
                 "cryptographic self-tests failed; every crypto operation will be refused"
             );
         }
-    });
+        report
+    })
 }
 
 /// True if crypto operations may proceed: the self-tests have passed and no

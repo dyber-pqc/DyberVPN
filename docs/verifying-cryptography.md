@@ -149,21 +149,36 @@ cargo test --release -p dybervpn-tunnel
 
 ## 5. On the wire
 
-To look at a real tunnel, capture its UDP port and check the first four bytes of each datagram against the table above:
+`tests/e2e/run.sh` brings up real tunnels between two Linux network namespaces in every mode, pings across them and captures the UDP traffic with tcpdump. `tests/e2e/pcap_check.py` reads the capture, which needs only the Python standard library. It checks that:
+
+- each mode sends only its own handshake types, at the sizes above (PQ-only messages arrive as four IPv4 fragments and are reassembled first);
+- data packets follow the handshake in both directions;
+- every ML-KEM-768 key passes the FIPS 203 modulus check and is fresh;
+- every ML-DSA-65 signature verifies under the right public key over the transcript described above. The check uses `tests/e2e/mldsa65.py`, a separate FIPS 204 implementation, and also OpenSSL 3.5 or later when it is installed.
+
+Negative cases must get no tunnel and no data: a classic or hybrid client against a PQ-only server, a wrong ML-DSA key on either side, and a client revoked with `dybervpn revoke-key`. The revoked client is checked both while connected and after a restart.
+
+```sh
+tests/e2e/run.sh                      # Linux; re-runs itself with sudo
+```
+
+To run it in Docker, see [tests/e2e/README.md](../tests/e2e/README.md). The test keeps the captures, the exported signatures and transcripts, and an `openssl-verify.sh` script, so you can verify them offline. `tests/e2e/dybervpn.lua` is a Wireshark dissector for message types 5 to 8; Wireshark's own WireGuard dissector handles 1 to 4.
+
+A capture cannot show that the ML-KEM shared secret goes into the session keys, because the secrets never leave the process. The tamper checks in section 4 cover that: a modified ciphertext gives keys that do not work.
+
+For a quick manual look at any tunnel:
 
 ```sh
 sudo tcpdump -i any -w dybervpn.pcap udp port 51820
-tshark -r dybervpn.pcap -T fields -e frame.number -e udp.length -e data.data \
-  | awk '{ print $1, $2 - 8, substr($3, 1, 8) }'
+python3 tests/e2e/pcap_check.py --help
 ```
-
-`05000000` followed by a 1332-byte payload is a hybrid initiation; `07000000` with 4641 bytes is PQ-only. A hybrid or PQ-only tunnel that shows `01000000` handshakes has been downgraded. Wireshark's WireGuard dissector decodes types 1 to 4 only.
 
 ## 6. In CI
 
 | Workflow | What it runs |
 |---|---|
 | `crypto-verification.yml` | Sections 1 to 4 on Linux, Windows and macOS: ACVP vectors, self-test unit tests, handshake tests, and `dybervpn self-test` on the built binary, with the report kept as an artifact and shown in the job summary |
+| `e2e-tunnel.yml` | Section 5 on Linux: real tunnels in network namespaces, packet captures checked as above, and the negative cases. The captures and reports are kept as an artifact for 30 days |
 | `security-audit.yml` | cargo-audit, npm audit, cargo-deny, CodeQL, key-generation and configuration checks |
 | `ci.yml` | Format, clippy with warnings as errors, and the full test suite |
 

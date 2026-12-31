@@ -305,9 +305,8 @@ impl Daemon {
             return;
         }
         if let Some(ref config_path) = self.config_path {
-            let path = default_key_seen_path(config_path);
-            tracing::info!("Key first-seen times are kept in {}", path.display());
-            self.revocation.set_seen_path(path);
+            self.revocation
+                .set_seen_path(default_key_seen_path(config_path));
         }
     }
 
@@ -324,6 +323,9 @@ impl Daemon {
     /// Initialize the daemon (create devices and sockets)
     pub fn init(&mut self) -> TunnelResult<()> {
         tracing::info!("Initializing DyberVPN daemon");
+        if let Some(path) = self.revocation.seen_path() {
+            tracing::info!("Key first-seen times are kept in {}", path.display());
+        }
 
         // Fail closed: never run with a CRL we could not read (TUN-17).
         if let Some(err) = self.revocation.startup_error() {
@@ -334,10 +336,10 @@ impl Daemon {
         }
 
         // ================================================================
-        // FIPS 140-3: Run power-on self-tests BEFORE any crypto operations
+        // Power-on self-tests, before any crypto operation
         // ================================================================
-        let backend = dybervpn_protocol::select_backend();
-        let fips_report = dybervpn_protocol::fips::run_power_on_self_tests(backend.as_ref());
+        // Runs once per process; select_backend() shares the same result.
+        let fips_report = dybervpn_protocol::fips::ensure_power_on_self_tests();
         if !fips_report.passed {
             tracing::error!("cryptographic self-tests FAILED — refusing to start");
             for result in &fips_report.results {
