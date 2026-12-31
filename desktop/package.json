@@ -1,6 +1,6 @@
 {
   "name": "dybervpn-app",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "DyberVPN Desktop Client — Post-Quantum VPN",
   "author": "Dyber, Inc. <engineering@dyber.org>",
   "license": "Apache-2.0",

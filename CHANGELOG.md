@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
 This release closes the open findings of the December 2026 security audit
 (docs/security-audit-2026-12.md). It changes the wire protocol and several
 defaults, so read "Upgrading from 0.3" first.
