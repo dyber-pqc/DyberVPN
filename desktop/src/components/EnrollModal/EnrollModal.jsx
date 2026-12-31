@@ -2,11 +2,11 @@ import { useState, useEffect, useRef } from "react";
 import { Select } from "../Select/Select";
 import styles from "./EnrollModal.module.css";
 
-export function EnrollModal({ onConfirm, onCancel, defaultMode = "hybrid" }) {
+export function EnrollModal({ onConfirm, onCancel, defaultMode = "pqonly" }) {
   const [server, setServer] = useState("");
   const [token, setToken] = useState("");
   const [name, setName] = useState("");
-  const [mode, setMode] = useState(["hybrid", "pqonly", "classic"].includes(defaultMode) ? defaultMode : "hybrid");
+  const [mode, setMode] = useState(["hybrid", "pqonly", "classic"].includes(defaultMode) ? defaultMode : "pqonly");
   const [showToken, setShowToken] = useState(false);
   const [allowPlaintext, setAllowPlaintext] = useState(false);
   const [enrolling, setEnrolling] = useState(false);
@@ -107,8 +107,8 @@ export function EnrollModal({ onConfirm, onCancel, defaultMode = "hybrid" }) {
         <label className={styles.label}>Cryptographic Mode</label>
         <div className={styles.selectWrap}>
           <Select value={mode} onChange={setMode} options={[
-            { value: "hybrid", label: "Hybrid (recommended)" },
-            { value: "pqonly", label: "PQ-Only (ML-DSA auth)" },
+            { value: "pqonly", label: "PQ-Only (recommended)" },
+            { value: "hybrid", label: "Hybrid (no PQ authentication)" },
             { value: "classic", label: "Classic (WireGuard)" },
           ]} />
         </div>

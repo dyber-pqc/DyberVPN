@@ -405,7 +405,7 @@ export function SettingsPage({ settings, updateSetting, updateSettings, auditLog
               </SettingRow>
               <SettingRow icon="key" label="Default Mode" desc="Default cryptographic mode when enrolling this device with a fleet server.">
                 <Select value={settings.preferredMode} onChange={v => updateSetting("preferredMode", v)} options={[
-                  { value: "hybrid", label: "Hybrid (recommended)" }, { value: "pqonly", label: "PQ-Only (ML-DSA auth)" }, { value: "classic", label: "Classic (WireGuard)" },
+                  { value: "pqonly", label: "PQ-Only (recommended)" }, { value: "hybrid", label: "Hybrid (no PQ authentication)" }, { value: "classic", label: "Classic (WireGuard)" },
                 ]} />
               </SettingRow>
               <SettingRow icon="refresh" label="Key Rotation Interval" notEnforced desc="How often session keys are renegotiated. Lower = more secure, slightly more overhead." last>

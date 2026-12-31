@@ -46,7 +46,7 @@ const DEFAULT_SETTINGS = {
   // Tunnel connected last (always-on / auto-connect reconnect it at launch).
   lastTunnelId: "",
   mtu: "1420", listenPort: "51820", keepalive: "25",
-  cryptoBackend: "auto", preferredMode: "hybrid", keyRotationInterval: "120",
+  cryptoBackend: "auto", preferredMode: "pqonly", keyRotationInterval: "120",
   logLevel: "info", exportFormat: "syslog", autoUpdate: true,
   updateChannel: "stable", startMinimized: false, systemTray: true,
   // Fleet enrollment state

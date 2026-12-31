@@ -5,8 +5,8 @@ import { ModeTag } from "../../components/ModeTag/ModeTag";
 import styles from "./KeyManagerPage.module.css";
 
 const MODES = [
-  { mode: "hybrid", label: "Hybrid", desc: "ML-KEM-768 + X25519 key exchange", color: "#a78bfa", icon: "\u2B21", detail: "Recommended for production. Defense-in-depth with classical and post-quantum." },
-  { mode: "pqonly", label: "PQ-Only", desc: "ML-KEM-768 + X25519, ML-DSA-65 authentication", color: "#34d399", icon: "\u25C8", detail: "Post-quantum key exchange and authentication." },
+  { mode: "pqonly", label: "PQ-Only", desc: "ML-KEM-768 + X25519, ML-DSA-65 authentication", color: "#34d399", icon: "\u25C8", detail: "Recommended; the default since v0.4. Post-quantum key exchange and authentication." },
+  { mode: "hybrid", label: "Hybrid", desc: "ML-KEM-768 + X25519 key exchange", color: "#a78bfa", icon: "\u2B21", detail: "Post-quantum key exchange, X25519 authentication only. For peers without ML-DSA keys." },
   { mode: "classic", label: "Classic", desc: "X25519 (WireGuard compatible)", color: "#9ca3af", icon: "\u25CB", detail: "Standard WireGuard keys. Not quantum-resistant." },
 ];
 
