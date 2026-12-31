@@ -118,7 +118,7 @@ mode = "hybrid"
 ```
 
 - Key exchange: ML-KEM-768 + X25519
-- Authentication: Ed25519
+- Authentication: X25519 static keys (no post-quantum authentication)
 - Best for: Production deployments
 
 #### PQ-Only Mode
@@ -139,7 +139,7 @@ mode = "classic"
 ```
 
 - Key exchange: X25519
-- Authentication: Ed25519
+- Authentication: X25519 static keys
 - Best for: WireGuard compatibility
 - Note: No post-quantum protection
 

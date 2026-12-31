@@ -132,10 +132,9 @@ crates/dybervpn-protocol/
 │                Identity Keys                    │
 │  (Long-term, stored in configuration)           │
 ├─────────────────────────────────────────────────┤
-│  X25519 Private Key    │  ML-KEM Private Key    │
-│  X25519 Public Key     │  ML-KEM Public Key     │
-│  Ed25519 Private Key   │  ML-DSA Private Key    │
-│  Ed25519 Public Key    │  ML-DSA Public Key     │
+│  X25519 Private Key    │  ML-DSA-65 Private Key │
+│  X25519 Public Key     │  ML-DSA-65 Public Key  │
+│  (all modes)           │  (pq-only mode)        │
 └─────────────────────────────────────────────────┘
                         │
                         ▼
@@ -143,7 +142,8 @@ crates/dybervpn-protocol/
 │              Ephemeral Keys                     │
 │  (Generated per handshake)                      │
 ├─────────────────────────────────────────────────┤
-│  X25519 Ephemeral      │  ML-KEM Ciphertext     │
+│  X25519 Ephemeral      │  ML-KEM-768 key pair   │
+│                        │  and ciphertext        │
 └─────────────────────────────────────────────────┘
                         │
                         ▼
@@ -164,24 +164,26 @@ crates/dybervpn-protocol/
 Initiator                                    Responder
     │                                            │
     │  Generate ephemeral X25519 key             │
-    │  Generate ML-KEM encapsulation             │
+    │  Generate ephemeral ML-KEM-768 key pair    │
     │                                            │
-    │─────────────── INIT ─────────────────────▶│
-    │  X25519 ephemeral public                   │
-    │  ML-KEM ciphertext                         │
-    │  Encrypted payload (Ed25519 sig)           │
+    │─────────────── INIT (type 5) ────────────▶│
+    │  WireGuard initiation: X25519 ephemeral,   │
+    │  encrypted static key and timestamp, MACs  │
+    │  ML-KEM-768 encapsulation key              │
     │                                            │
-    │                    Verify X25519 DH        │
-    │                    Decapsulate ML-KEM      │
-    │                    Combine shared secrets  │
-    │                    Verify signature        │
+    │                 Noise_IK: authenticate the │
+    │                 initiator's X25519 static  │
+    │                 key, X25519 DH             │
+    │                 Encapsulate to the ML-KEM  │
+    │                 key, mix the shared secret │
+    │                 into the chaining key      │
     │                                            │
-    │◀────────────── RESPONSE ───────────────────│
-    │  X25519 ephemeral public                   │
-    │  Encrypted payload (Ed25519 sig)           │
+    │◀────────────── RESPONSE (type 6) ──────────│
+    │  WireGuard response: X25519 ephemeral, MACs│
+    │  ML-KEM-768 ciphertext                     │
     │                                            │
-    │  Verify X25519 DH                          │
-    │  Combine shared secrets                    │
+    │  Noise_IK: authenticate the responder      │
+    │  Decapsulate ML-KEM, mix the shared secret │
     │  Derive session keys                       │
     │                                            │
     │◀═══════════ ENCRYPTED DATA ═════════════▶│
@@ -190,14 +192,17 @@ Initiator                                    Responder
 
 #### PQ-Only Mode
 
-Same as hybrid, but signatures use ML-DSA-65 instead of Ed25519:
+Same as hybrid (message types 7 and 8), plus ML-DSA-65 signatures. Hybrid
+mode has no signatures; its authentication is the X25519 static keys only.
 
 ```
 INIT message:
-  + ML-DSA signature of transcript (3309 bytes)
+  + ML-DSA-65 signature of the transcript (3309 bytes),
+    FIPS 204 context "dybervpn/v2/handshake-init"
 
 RESPONSE message:
-  + ML-DSA signature of transcript (3309 bytes)
+  + ML-DSA-65 signature of the transcript (3309 bytes),
+    FIPS 204 context "dybervpn/v2/handshake-resp"
 ```
 
 ### CryptoBackend Trait
@@ -317,9 +322,9 @@ loop {
 
 | Mode    | Latency     | Notes                     |
 | ------- | ----------- | ------------------------- |
-| Hybrid  | ~250-300 µs | ML-KEM + X25519 + Ed25519 |
+| Hybrid  | ~250-300 µs | ML-KEM + X25519           |
 | PQ-Only | ~2-3 ms     | + ML-DSA signatures       |
-| Classic | ~100 µs     | X25519 + Ed25519 only     |
+| Classic | ~100 µs     | X25519 only               |
 
 ### Data Plane
 

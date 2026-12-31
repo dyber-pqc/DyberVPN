@@ -34,6 +34,7 @@ ring = "0.17"
 x25519-dalek = { version = "2.0.1", features = [
     "reusable_secrets",
     "static_secrets",
+    "zeroize",
 ] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 chacha20poly1305 = "0.10.0-pre.1"
@@ -47,6 +48,8 @@ thiserror = { version = "2", optional = true }
 
 # DyberVPN PQ crypto
 dybervpn-protocol = { path = "../crates/dybervpn-protocol" }
+# Wipes handshake secrets and session keys (audit CRYPTO-8)
+zeroize = "1.7"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = [

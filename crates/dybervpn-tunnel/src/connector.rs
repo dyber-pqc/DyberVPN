@@ -591,14 +591,19 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-/// Sign the registration fields with the connector's ML-DSA key pair.
+/// Sign the registration fields with the connector's ML-DSA key pair, under
+/// the [`CONNECTOR_REGISTER`](dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
+/// context the Broker verifies with.
 fn sign_registration(
     keypair: &MlDsaKeyPair,
     fields: &RegistrationFields<'_>,
 ) -> io::Result<Vec<u8>> {
     let message = registration_signing_message(fields);
     keypair
-        .sign(&message)
+        .sign(
+            &message,
+            dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER,
+        )
         .map(|sig| sig.as_bytes().to_vec())
         .map_err(|e| io::Error::other(format!("ML-DSA registration signature failed: {}", e)))
 }
@@ -680,14 +685,12 @@ mod tests {
         let f = fields(&nonce, &key, &routes, "db");
 
         let sig = sign_registration(&keypair, &f).unwrap();
+        let message = registration_signing_message(&f);
         let signature = dybervpn_protocol::MlDsaSignature::from_bytes(&sig).unwrap();
         let backend = dybervpn_protocol::select_backend();
+        let ctx = dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER;
         assert!(backend
-            .mldsa_verify(
-                &keypair.public_key,
-                &registration_signing_message(&f),
-                &signature
-            )
+            .mldsa_verify(&keypair.public_key, &message, ctx, &signature)
             .unwrap());
         // The same registration over another connection's nonce does not.
         let other_nonce = [4u8; 32];
@@ -696,8 +699,16 @@ mod tests {
             ..f
         });
         assert!(!backend
-            .mldsa_verify(&keypair.public_key, &other, &signature)
+            .mldsa_verify(&keypair.public_key, &other, ctx, &signature)
             .unwrap_or(false));
+        // Nor does the signature verify for any other purpose (CRYPTO-6).
+        for (_, other_ctx) in dybervpn_protocol::mldsa_context::ALL {
+            if *other_ctx != ctx {
+                assert!(!backend
+                    .mldsa_verify(&keypair.public_key, &message, other_ctx, &signature)
+                    .unwrap_or(false));
+            }
+        }
     }
 
     #[test]
@@ -897,7 +908,12 @@ mod tests {
             let sig = dybervpn_protocol::b64::decode(&mldsa_signature.unwrap()).unwrap();
             let sig = dybervpn_protocol::MlDsaSignature::from_bytes(&sig).unwrap();
             assert!(dybervpn_protocol::select_backend()
-                .mldsa_verify(&public, &message, &sig)
+                .mldsa_verify(
+                    &public,
+                    &message,
+                    dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER,
+                    &sig
+                )
                 .unwrap());
             write_message(
                 &mut stream,

@@ -87,11 +87,16 @@ import mldsa65  # noqa: E402  (independent FIPS 204 verifier, same directory)
 #                     || 02 00 00 00 || resp[4:60] || 32 zero bytes || resp[92:1180]
 #
 # The initiator signs the init transcript with its ML-DSA-65 key, the
-# responder the resp transcript with its key: pure ML-DSA, empty context
-# (dybervpn-protocol software.rs, ml-dsa crate Signer/Verifier). With
-# --client-mldsa-pk / --server-mldsa-pk this script verifies every captured
-# signature with mldsa65.py, an independent FIPS 204 implementation.
+# responder the resp transcript with its key: pure ML-DSA with the FIPS 204
+# contexts "dybervpn/v2/handshake-init" and "dybervpn/v2/handshake-resp"
+# (dybervpn-protocol mldsa_context.rs; v0.3 and earlier used the empty
+# context). With --client-mldsa-pk / --server-mldsa-pk this script verifies
+# every captured signature with mldsa65.py, an independent FIPS 204
+# implementation.
 # ---------------------------------------------------------------------------
+
+# FIPS 204 contexts of the two handshake signatures (mldsa_context.rs).
+MLDSA_CTX = {7: b"dybervpn/v2/handshake-init", 8: b"dybervpn/v2/handshake-resp"}
 
 CLASSIC_INIT_SZ = 148
 CLASSIC_RESP_SZ = 92
@@ -528,9 +533,10 @@ def verify_signatures(msgs, keys):
             sig = p[HYBRID_RESP_SZ:]
         else:
             continue
+        ctx = MLDSA_CTX[m["type"]]
         m["mldsa_transcript"] = transcript
         m["mldsa_valid_under"] = [name for name, pk in sorted(keys.items())
-                                  if pk is not None and mldsa65.verify(pk, transcript, sig)]
+                                  if pk is not None and mldsa65.verify(pk, transcript, sig, ctx)]
 
 
 def evaluate(result, mode, expect, keys=None):
@@ -638,9 +644,17 @@ def evaluate(result, mode, expect, keys=None):
             tampered = bytearray(sample["mldsa_transcript"])
             tampered[8] ^= 0x01
             start = HYBRID_INIT_SZ if sample["type"] == 7 else HYBRID_RESP_SZ
-            check(not mldsa65.verify(keys[signer], bytes(tampered), sample["_payload"][start:]),
+            sig = sample["_payload"][start:]
+            ctx = MLDSA_CTX[sample["type"]]
+            check(not mldsa65.verify(keys[signer], bytes(tampered), sig, ctx),
                   "verifier self-check: the same signature fails once one transcript bit is"
                   " flipped")
+            other = MLDSA_CTX[{7: 8, 8: 7}[sample["type"]]]
+            transcript = sample["mldsa_transcript"]
+            check(not mldsa65.verify(keys[signer], transcript, sig, other)
+                  and not mldsa65.verify(keys[signer], transcript, sig, b""),
+                  "the signature is bound to its context: it fails under the other handshake"
+                  " context and under the empty context v0.3 used")
     return checks
 
 
@@ -670,7 +684,8 @@ def export_signatures(directory, msgs, keys, capture_name):
         "# Verify the ML-DSA-65 signatures captured in %s with OpenSSL >= 3.5." % capture_name,
         "# Each .msg is the transcript the code signs (see pcap_check.py), each .sig",
         "# the signature bytes from the wire. Initiations (type 7) are signed by the",
-        "# client, responses (type 8) by the server.",
+        "# client, responses (type 8) by the server, under the FIPS 204 contexts",
+        "# dybervpn/v2/handshake-init and dybervpn/v2/handshake-resp (hex below).",
         "set -e",
         'cd "$(dirname "$0")"',
     ]
@@ -684,7 +699,8 @@ def export_signatures(directory, msgs, keys, capture_name):
         signer = "client" if m["type"] == 7 else "server"
         lines.append('echo "%s (t=%.3f s, %s):"' % (base, m["t"], m["dir"]))
         lines.append("openssl pkeyutl -verify -pubin -inkey %s-mldsa65.pub.pem -rawin"
-                     " -in %s.msg -sigfile %s.sig" % (signer, base, base))
+                     " -pkeyopt hexcontext-string:%s -in %s.msg -sigfile %s.sig"
+                     % (signer, MLDSA_CTX[m["type"]].hex(), base, base))
     with open(os.path.join(directory, "openssl-verify.sh"), "w") as f:
         f.write("\n".join(lines) + "\n")
     return len(signed)

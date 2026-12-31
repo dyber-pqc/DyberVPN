@@ -120,7 +120,7 @@ ping 10.200.200.2
 You now have a post-quantum VPN tunnel with:
 - **ML-KEM-768** key exchange (NIST FIPS 203)
 - **ChaCha20-Poly1305** encryption
-- **Ed25519** authentication
+- **X25519** static-key authentication (add ML-DSA-65 with `mode = "pqonly"`)
 
 ## Next Steps
 

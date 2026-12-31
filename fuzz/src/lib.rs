@@ -687,7 +687,7 @@ pub fn connector_registration_signature(
     });
     let sig = identity(CONNECTOR)
         .mldsa
-        .sign(&msg)
+        .sign(&msg, dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
         .expect("sign registration");
     base64::encode(sig.as_bytes())
 }

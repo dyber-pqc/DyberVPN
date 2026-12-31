@@ -7,12 +7,16 @@
 //! that control connection, and every field of the `Register` message. The
 //! nonce makes a signed registration single-use (security audit BRK-2); the
 //! control plane checks that it is the live challenge of the connection
-//! before calling [`verify_registration`].
+//! before calling [`verify_registration`]. The signature is made under the
+//! FIPS 204 context
+//! [`CONNECTOR_REGISTER`](dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
+//! (CRYPTO-6), so it cannot be valid for any other purpose.
 //!
 //! The registration timestamp must also be within [`MAX_CLOCK_SKEW`] seconds
 //! of the Broker's clock.
 
 use crate::error::{BrokerError, BrokerResult};
+use dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER;
 use dybervpn_protocol::{select_backend, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,7 +61,7 @@ pub fn verify_registration(
 
     let message = registration_signing_message(fields);
     select_backend()
-        .mldsa_verify(&mldsa_pk, &message, &signature)
+        .mldsa_verify(&mldsa_pk, &message, CONNECTOR_REGISTER, &signature)
         .map_err(|e| BrokerError::AuthFailed(format!("ML-DSA verify error: {}", e)))
 }
 
@@ -72,7 +76,7 @@ pub fn sign_registration(
 
     let message = registration_signing_message(fields);
     let signature = select_backend()
-        .mldsa_sign(&mldsa_sk, &message)
+        .mldsa_sign(&mldsa_sk, &message, CONNECTOR_REGISTER)
         .map_err(|e| BrokerError::AuthFailed(format!("ML-DSA sign error: {}", e)))?;
 
     Ok(signature.as_bytes().to_vec())

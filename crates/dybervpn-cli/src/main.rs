@@ -472,15 +472,12 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
     let mode: OperatingMode = mode.parse().context("Invalid mode")?;
     let backend = select_backend();
 
-    // Generate classical X25519 key
+    // Generate classical X25519 key. No Ed25519 key: the handshake never
+    // used one (audit CRYPTO-9). Hybrid mode authenticates with the X25519
+    // static key, pq-only mode adds the ML-DSA-65 key below.
     let (x25519_pub, x25519_priv) = backend
         .x25519_keygen()
         .context("Failed to generate X25519 key")?;
-
-    // Generate Ed25519 signing key
-    let (ed25519_pub, ed25519_priv) = backend
-        .ed25519_keygen()
-        .context("Failed to generate Ed25519 key")?;
 
     match format {
         "toml" => {
@@ -496,16 +493,6 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
             println!(
                 "# public_key = \"{}\"",
                 dybervpn_protocol::b64::encode(x25519_pub)
-            );
-            println!();
-            println!("# Signing Keys");
-            println!(
-                "signing_private_key = \"{}\"",
-                dybervpn_protocol::b64::encode(ed25519_priv)
-            );
-            println!(
-                "# signing_public_key = \"{}\"",
-                dybervpn_protocol::b64::encode(ed25519_pub)
             );
         }
         "wg" => {
@@ -1839,7 +1826,6 @@ fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> 
 
     // Generate keys
     let (x25519_pub, x25519_priv) = backend.x25519_keygen()?;
-    let (_ed25519_pub, _ed25519_priv) = backend.ed25519_keygen()?;
     let (mlkem_pub, mlkem_priv) = backend.mlkem_keygen()?;
 
     let config_name = if server { "server.toml" } else { "client.toml" };
@@ -2358,11 +2344,12 @@ fn cmd_benchmark(iterations: usize) -> Result<()> {
         elapsed.as_micros() as f64 / iterations as f64
     );
 
-    // ML-DSA sign
+    // ML-DSA sign (as a handshake initiation is signed)
+    let mldsa_ctx = dybervpn_protocol::mldsa_context::HANDSHAKE_INIT;
     let (_, mldsa_sk) = backend.mldsa_keygen().unwrap();
     let start = Instant::now();
     for _ in 0..iterations {
-        let _ = backend.mldsa_sign(&mldsa_sk, msg).unwrap();
+        let _ = backend.mldsa_sign(&mldsa_sk, msg, mldsa_ctx).unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -2372,10 +2359,12 @@ fn cmd_benchmark(iterations: usize) -> Result<()> {
 
     // ML-DSA verify
     let (mldsa_pk, mldsa_sk) = backend.mldsa_keygen().unwrap();
-    let mldsa_sig = backend.mldsa_sign(&mldsa_sk, msg).unwrap();
+    let mldsa_sig = backend.mldsa_sign(&mldsa_sk, msg, mldsa_ctx).unwrap();
     let start = Instant::now();
     for _ in 0..iterations {
-        let _ = backend.mldsa_verify(&mldsa_pk, msg, &mldsa_sig).unwrap();
+        let _ = backend
+            .mldsa_verify(&mldsa_pk, msg, mldsa_ctx, &mldsa_sig)
+            .unwrap();
     }
     let elapsed = start.elapsed();
     println!(
@@ -2521,8 +2510,14 @@ fn cmd_sign(file: &Path, key_path: &Path, output: Option<&Path>) -> Result<()> {
         file_size
     );
 
+    // Detached file signatures keep the empty FIPS 204 context, as in v0.3,
+    // so release signatures made by earlier versions still verify.
     let signature = backend
-        .mldsa_sign(&sk, &sign_message)
+        .mldsa_sign(
+            &sk,
+            &sign_message,
+            dybervpn_protocol::mldsa_context::DETACHED_FILE,
+        )
         .context("ML-DSA-65 signing failed")?;
 
     assert_eq!(signature.as_bytes().len(), mldsa65::SIGNATURE_SIZE);
@@ -2662,7 +2657,12 @@ fn cmd_verify(file: &Path, key_path: &Path, sig_path: Option<&Path>) -> Result<(
     let sign_message = &sig_data[0..49]; // magic + hash + timestamp
 
     let valid = backend
-        .mldsa_verify(&pk, sign_message, &signature)
+        .mldsa_verify(
+            &pk,
+            sign_message,
+            dybervpn_protocol::mldsa_context::DETACHED_FILE,
+            &signature,
+        )
         .context("ML-DSA-65 verification error")?;
 
     if valid {

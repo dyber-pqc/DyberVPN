@@ -241,7 +241,12 @@ fn signed_register(
         service_name: name,
         timestamp,
     });
-    let sig = signer.sign(&message).unwrap();
+    let sig = signer
+        .sign(
+            &message,
+            dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER,
+        )
+        .unwrap();
     ControlMessage::Register {
         public_key: dybervpn_protocol::b64::encode(pk),
         pq_public_key: None,
