@@ -3,7 +3,7 @@
 
 [package]
 name = "dybervpn-app"
-version = "0.2.0"
+version = "0.3.0"
 description = "DyberVPN Desktop Client"
 authors = ["Dyber, Inc. <engineering@dyber.org>"]
 license = "Apache-2.0"

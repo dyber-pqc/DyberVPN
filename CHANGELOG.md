@@ -5,6 +5,57 @@ All notable changes to DyberVPN will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+Security release. It fixes the findings of the December 2026 audit ([docs/security-audit-2026-12.md](docs/security-audit-2026-12.md)): 66 findings, 56 fixed, 7 partly fixed, 3 open (all Low or Info). Read **Upgrade notes** below before upgrading: several defaults now fail closed.
+
+### Security
+
+- **Post-quantum downgrade fixed (Critical).** An on-path attacker could turn a hybrid or PQ-only handshake into classic WireGuard, and ML-DSA authentication could be skipped. Each mode now accepts only its own handshake types (classic 1/2, hybrid 5/6, PQ-only 7/8), and PQ-only refuses to run without ML-DSA keys.
+- **PQ-only mode works end to end**: the daemon routes types 7/8 and enrollment issues ML-DSA keys.
+- **Broker fails closed**: it requires an authorized-client list and an access policy. Connector registration is signed and bounded.
+- **Enrollment over verified TLS** (`--ca-cert` for private CAs); plain HTTP needs `--insecure`.
+- **Revocation and key expiry enforced.** Revoked keys are disconnected within about 5 seconds. Unauthenticated packets can no longer move a peer's endpoint.
+- **FIPS 203 input checks.** Encapsulation and decapsulation keys are checked (§7.2 / §7.3) before use; the `ml-kem` crate does neither.
+- **Malformed ML-DSA secret keys are rejected** instead of panicking (found by fuzzing).
+- **Desktop app** shows the real connection state; settings that do nothing yet are labelled "Not yet enforced".
+- **Compliance claims corrected.** DyberVPN is not FIPS 140-3 validated and does not meet CNSA 2.0; the handshake KDF is HMAC-BLAKE2s, not HKDF-SHA256. See the CNSA 2.0 gap analysis in [docs/security-model.md](docs/security-model.md).
+- **CI/CD hardened**: actions pinned by SHA, least-privilege tokens, blocking security jobs, ML-DSA-signed releases, cargo-deny and cargo-audit policies, hardened Docker image and systemd unit.
+
+### Added
+
+- **NIST ACVP verification**: all 225 ML-KEM-768 and ML-DSA-65 test cases from NIST's ACVP-Server (`scripts/fetch-acvp-vectors.sh`, `tests/nist_acvp.rs`).
+- **`dybervpn self-test`**:
+  - known-answer tests from NIST ACVP and RFCs;
+  - in-memory handshakes in every mode, with downgrade and tamper checks;
+  - `--acvp-dir` for the full NIST files and `--json` for a report.
+  The daemon and the crypto backend refuse to run if the self-test fails.
+- **End-to-end tunnel test** (`tests/e2e/`): real tunnels in Linux network namespaces with packet-capture checks. A separate FIPS 204 implementation verifies every ML-DSA signature. Negative cases cover downgrades, wrong keys and revoked keys.
+- **Continuous fuzzing** (`fuzz/`): 15 libFuzzer targets for every untrusted-input parser.
+- **Workflows**: Crypto Verification (Linux, Windows, macOS), E2E Tunnel and Fuzz.
+- **[docs/verifying-cryptography.md](docs/verifying-cryptography.md)**: how to check each cryptographic claim yourself.
+- Desktop screenshots in the README.
+
+### Upgrade notes
+
+- `key_max_age_hours` (default 720 = 30 days) is now enforced. Rotate keys, or set it to `0` under `[security]`.
+- `revoke-key`, `suspend-key` and `reinstate-key` need `[security] crl_path`. A corrupt CRL now prevents startup.
+- The broker refuses to start without `authorized_clients` and a policy, unless `allow_any_client` / `allow_all_traffic` are set.
+- Enrollment needs `https://`, or `--insecure` for plain HTTP.
+- A classic initiation to a hybrid or PQ-only peer is dropped. Both ends must use the same mode.
+- Malformed policy rules make their role deny-all.
+- The systemd unit no longer changes kernel settings: set `net.ipv4.ip_forward = 1` in `/etc/sysctl.d/99-dybervpn.conf` on servers.
+- CLI log lines go to stderr.
+
+The full list is in the audit report under "Upgrade notes".
+
+### Known limitations
+
+- Not FIPS 140-3 validated; not CNSA 2.0 compliant.
+- Hybrid mode authenticates with X25519 static keys only; use PQ-only mode for post-quantum authentication.
+- ML-DSA signatures use an empty context string (CRYPTO-6), and secrets are not zeroized (CRYPTO-8).
+- No independent third-party audit yet.
+
 ## [0.1.4] - 2026-04-05
 
 ### Added

@@ -300,9 +300,14 @@ jobs:
           ### Post-Quantum VPN & Zero Trust Network Access
 
           ### Cryptographic Algorithms
-          - **Key Exchange**: ML-KEM-768 + X25519 (FIPS 203)
-          - **Authentication**: ML-DSA-65 (FIPS 204) / Ed25519
-          - **Encryption**: ChaCha20-Poly1305
+          - **Key Exchange**: ML-KEM-768 (FIPS 203) + X25519
+          - **Authentication**: X25519 static keys (classic, hybrid); ML-DSA-65 (FIPS 204) in pq-only mode
+          - **Encryption**: ChaCha20-Poly1305; HMAC-BLAKE2s key derivation
+
+          Not FIPS 140-3 validated and not CNSA 2.0 compliant. See
+          [CHANGELOG.md](https://github.com/@REPO@/blob/v@VERSION@/CHANGELOG.md) for what changed and
+          [docs/verifying-cryptography.md](https://github.com/@REPO@/blob/v@VERSION@/docs/verifying-cryptography.md)
+          to check the cryptography yourself.
 
           ### Installation
 
