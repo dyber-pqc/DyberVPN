@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { invoke, isTauri } from "../../lib/tauri";
+import { heldTunnels, startAtLoginSupported } from "../../lib/protection";
 import { tunnelFromConfig } from "../../lib/tunnels";
 import { APP_VERSION } from "../../lib/version";
 import { Icon } from "../../components/Icon";
@@ -21,9 +22,77 @@ const TABS = [
   { id: "app", label: "Application", icon: "gear" },
 ];
 
-export function SettingsPage({ settings, updateSetting, updateSettings, auditLog, setAuditLog, addToast, tunnels, setTunnels }) {
+export function SettingsPage({ settings, updateSetting, updateSettings, auditLog, setAuditLog, addToast, tunnels, setTunnels, lockdownStatus, setLockdownStatus, refreshLockdown, addLog }) {
   const [settingsTab, setSettingsTab] = useState("security");
   const [copied, setCopied] = useState(false);
+
+  // Network protection: lockdown and start-at-login are applied right away
+  // through the dybervpn CLI / Task Scheduler; the toggle only moves once
+  // that succeeded.
+  const [lockdownBusy, setLockdownBusy] = useState(false);
+  const [alwaysOnBusy, setAlwaysOnBusy] = useState(false);
+  const [startAtLogin, setStartAtLogin] = useState(null);
+  const loginSupported = startAtLoginSupported();
+  useEffect(() => {
+    if (settingsTab !== "security") return;
+    refreshLockdown?.();
+    if (loginSupported) invoke("get_start_at_login").then(v => setStartAtLogin(!!v)).catch(() => setStartAtLogin(null));
+  }, [settingsTab, refreshLockdown, loginSupported]);
+
+  const applyLockdown = async (enabled, allowLan) => {
+    setLockdownBusy(true);
+    try {
+      const st = await invoke("set_lockdown", { enabled, allowLan });
+      setLockdownStatus?.(st);
+      await updateSettings({ lockdownMode: !!st?.enabled, allowLan });
+      addLog?.(enabled ? "warn" : "info", enabled
+        ? `Lockdown on: all traffic outside DyberVPN tunnels is blocked${allowLan ? " (local network allowed)" : ""}. ${st?.persistence || ""}`
+        : "Lockdown off: traffic outside DyberVPN tunnels is no longer blocked by lockdown");
+      return true;
+    } catch (e) {
+      addToast("error", `Lockdown ${enabled ? "enable" : "disable"} failed: ${e}`);
+      addLog?.("error", `Lockdown ${enabled ? "enable" : "disable"} failed: ${e}`);
+      refreshLockdown?.();
+      return false;
+    } finally {
+      setLockdownBusy(false);
+    }
+  };
+
+  const toggleAllowLan = async (v) => {
+    if (settings.lockdownMode) {
+      // Lockdown rules are installed now; re-apply them with the new value.
+      await applyLockdown(true, v);
+    } else {
+      updateSetting("allowLan", v);
+    }
+  };
+
+  const toggleAlwaysOn = async (v) => {
+    if (!loginSupported) { updateSetting("alwaysOn", v); return; }
+    setAlwaysOnBusy(true);
+    try {
+      const on = await invoke("set_start_at_login", { enabled: v });
+      setStartAtLogin(!!on);
+      updateSetting("alwaysOn", v);
+    } catch (e) {
+      addToast("error", `Always-On: ${v ? "could not set up start at sign-in" : "could not remove start at sign-in"}: ${e}`);
+      try { setStartAtLogin(!!(await invoke("get_start_at_login"))); } catch (_) {}
+    } finally {
+      setAlwaysOnBusy(false);
+    }
+  };
+
+  const releaseHeld = async (iface) => {
+    try {
+      await invoke("release_protection", { interface: iface });
+      addToast("success", `Removed the kill switch / DNS lock left by ${iface}`);
+      addLog?.("info", `Removed the protections left behind by tunnel interface ${iface}`);
+    } catch (e) {
+      addToast("error", `Could not remove the protections of ${iface}: ${e}`);
+    }
+    refreshLockdown?.();
+  };
 
   // Fleet state
   const [showEnrollModal, setShowEnrollModal] = useState(false);
@@ -229,35 +298,65 @@ export function SettingsPage({ settings, updateSetting, updateSettings, auditLog
         {settingsTab === "security" && (
           <div className={styles.sectionAnim}>
             <h3 className={styles.sectionTitle}>Security</h3>
-            <p className={styles.sectionDesc}>Network protection and leak prevention settings</p>
+            <p className={styles.sectionDesc}>
+              Network protection, enforced by the dybervpn service through the system firewall. Kill switch, Allow LAN and DNS leak protection apply the next time a tunnel connects; a tunnel is only shown as protected once dybervpn confirms it.
+            </p>
             <div className={styles.card}>
-              <SettingRow icon="lock" label="Kill Switch" notEnforced desc="Block all network traffic if the VPN tunnel drops unexpectedly. Prevents data leaks during connection interruptions.">
+              <SettingRow icon="lock" label="Kill Switch" desc="While a tunnel is connected, block all traffic that does not go through it. Only the VPN server, DHCP and (with Allow LAN) the local network stay reachable. If the tunnel drops, traffic stays blocked until it reconnects or you disconnect it.">
                 <Toggle value={settings.killSwitch} onChange={v => updateSetting("killSwitch", v)} />
               </SettingRow>
-              <SettingRow icon="globe" label="DNS Leak Protection" notEnforced desc="Route all DNS queries through the encrypted tunnel. Prevents your ISP from seeing which domains you visit.">
+              <SettingRow icon="plug" label="Allow LAN" desc="While the kill switch or lockdown blocks traffic, still allow devices on your local network (printers, file shares, casting).">
+                <Toggle value={settings.allowLan} disabled={lockdownBusy} onChange={toggleAllowLan} />
+              </SettingRow>
+              <SettingRow icon="globe" label="DNS Leak Protection" desc="Use the DNS servers from the tunnel config (dns under [interface]) as the system resolvers and block DNS to any other server. Your previous DNS settings come back when you disconnect. Connecting fails if the config lists no DNS servers. DNS over HTTPS/TLS done by browsers is not covered.">
                 <Toggle value={settings.dnsLeakProtection} onChange={v => updateSetting("dnsLeakProtection", v)} />
               </SettingRow>
-              <SettingRow icon="refresh" label="Always-On VPN" notEnforced desc="Automatically reconnect if the tunnel is interrupted. Ensures continuous protection without manual intervention.">
-                <Toggle value={settings.alwaysOn} onChange={v => updateSetting("alwaysOn", v)} />
+              <SettingRow icon="refresh" label="Always-On VPN"
+                desc={`Reconnect automatically if the tunnel drops (retrying after 1 s, 2 s, 4 s \u2026 up to every 60 s) and connect the last-used tunnel when DyberVPN starts. ${loginSupported
+                  ? `Also starts DyberVPN when you sign in to Windows${startAtLogin === true ? " (set up)" : startAtLogin === false && settings.alwaysOn ? " (not set up: toggle off and on again)" : ""}.`
+                  : "Starting at sign-in is only available on Windows; on Linux and macOS, run the tunnel as a system service to have it up at boot."}`}>
+                <Toggle value={settings.alwaysOn} disabled={alwaysOnBusy} onChange={toggleAlwaysOn} />
               </SettingRow>
-              <SettingRow icon="zap" label="Auto-Connect on Launch" desc="Connect the first tunnel in the list when DyberVPN starts.">
+              <SettingRow icon="zap" label="Auto-Connect on Launch" desc="Connect the last-used tunnel (or the first in the list) when DyberVPN starts.">
                 <Toggle value={settings.autoConnect} onChange={v => updateSetting("autoConnect", v)} />
               </SettingRow>
-              <SettingRow icon="shield" label="Lockdown Mode" notEnforced desc="Prevent non-admin users from modifying settings or disconnecting tunnels. For managed enterprise deployments." last>
-                <Toggle value={settings.lockdownMode} onChange={v => updateSetting("lockdownMode", v)} />
+              <SettingRow icon="shield" label="Lockdown Mode" desc="Block all internet traffic outside DyberVPN tunnels, also while no tunnel is connected and while this app is closed, until you turn lockdown off here. Stays on after a reboot (on Linux this needs systemd). Only connected DyberVPN tunnels, their VPN servers and (with Allow LAN) the local network get through." last>
+                <Toggle value={settings.lockdownMode} disabled={lockdownBusy} onChange={v => applyLockdown(v, !!settings.allowLan)} />
               </SettingRow>
             </div>
-            {settings.lockdownMode && (
+            {lockdownStatus?.error && (
+              <div className={styles.lockdownWarn}>
+                <span className={styles.lockdownWarnIcon}><Icon name="info" size={18} color="#f59e0b" /></span>
+                <div>
+                  <div className={styles.lockdownWarnTitle}>Could not read the protection status</div>
+                  <div className={styles.lockdownWarnText}>{lockdownStatus.error}. DyberVPN has to run as administrator (root on Linux and macOS) to change network protection.</div>
+                </div>
+              </div>
+            )}
+            {settings.lockdownMode && lockdownStatus?.enabled && (
               <div className={styles.lockdownWarn}>
                 <span className={styles.lockdownWarnIcon}><Icon name="shield" size={18} color="#f59e0b" /></span>
                 <div>
-                  <div className={styles.lockdownWarnTitle}>Lockdown Mode Selected (not yet enforced)</div>
+                  <div className={styles.lockdownWarnTitle}>Lockdown is on{lockdownStatus.allow_lan ? " (local network allowed)" : ""}</div>
                   <div className={styles.lockdownWarnText}>
-                    This version of the desktop client does not lock settings or tunnel controls yet. Lockdown is intended for fleet-managed deployments where an administrator controls the VPN policy; until it is enforced, rely on OS-level controls.
+                    All traffic outside DyberVPN tunnels is blocked, including while no tunnel is connected and when this app is closed. To get back online without a tunnel, turn Lockdown Mode off here or run <code>dybervpn lockdown disable</code> as administrator.
+                    {lockdownStatus.persistence ? ` After a reboot: ${lockdownStatus.survives_reboot ? "" : "not restored \u2014 "}${lockdownStatus.persistence}.` : ""}
                   </div>
                 </div>
               </div>
             )}
+            {heldTunnels(lockdownStatus).map(t => (
+              <div key={t.interface} className={styles.lockdownWarn}>
+                <span className={styles.lockdownWarnIcon}><Icon name="lock" size={18} color="#f59e0b" /></span>
+                <div style={{ flex: 1 }}>
+                  <div className={styles.lockdownWarnTitle}>Tunnel {t.interface} is down but its {t.kill_switch ? "kill switch" : "DNS lock"} is still on</div>
+                  <div className={styles.lockdownWarnText}>
+                    It stopped without disconnecting, so {t.kill_switch ? "traffic outside the tunnel stays blocked" : "DNS stays pointed at the tunnel's servers"} (fail-closed). Reconnect it, or remove the protection to get back online without it.
+                  </div>
+                </div>
+                <button className={styles.enrollBtnSecondary} onClick={() => releaseHeld(t.interface)}>Remove</button>
+              </div>
+            ))}
           </div>
         )}
 

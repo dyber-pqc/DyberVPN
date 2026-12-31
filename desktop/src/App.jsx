@@ -9,6 +9,7 @@ import { usePage } from "./router/RouterContext";
 import { invoke, isTauri, listen } from "./lib/tauri";
 import { loadSettings, saveSettings, loadTunnels, saveTunnels } from "./lib/store";
 import { tunnelFromConfig } from "./lib/tunnels";
+import { protectionRequest, describeProtection, isActiveStatus, launchTunnelIndex } from "./lib/protection";
 import { APP_VERSION } from "./lib/version";
 import { useUptime } from "./hooks/useUptime";
 import { useTraffic } from "./hooks/useTraffic";
@@ -57,6 +58,8 @@ export default function App() {
   // ─── Settings state ──────────────────────────────────────
   const [settings, setSettings] = useState(null);
   const [auditLog, setAuditLog] = useState([]);
+  // `dybervpn lockdown status` as last read ({ error } if it could not be).
+  const [lockdownStatus, setLockdownStatus] = useState(null);
 
   // ─── Persistence: load on mount ────────────────────────
   const tunnelsRef = useRef(tunnels);
@@ -80,17 +83,40 @@ export default function App() {
     })();
   }, []);
 
-  // ─── Auto-connect on launch ──────────────────────────────
+  // ─── Auto-connect / always-on at launch ──────────────────
+  // Connects the last-used tunnel (else the first) when always-on or
+  // auto-connect is set.
   const autoConnectDone = useRef(false);
   useEffect(() => {
     if (!loaded || !settings || autoConnectDone.current) return;
     autoConnectDone.current = true;
-    if (settings.autoConnect && tunnels.length > 0 && tunnels[0].status !== "connected") {
-      addLog("info", `Auto-connecting to ${tunnels[0].name}...`);
-      connectTunnel(0);
+    const idx = launchTunnelIndex(tunnels, settings);
+    if (idx >= 0 && !isActiveStatus(tunnels[idx].status)) {
+      addLog("info", `${settings.alwaysOn ? "Always-on" : "Auto-connect"}: connecting ${tunnels[idx].name}...`);
+      setSelected(idx);
+      connectTunnel(idx);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, settings, tunnels.length]);
+
+  // ─── Lockdown: show what is in force, not what was saved ─
+  const refreshLockdown = useCallback(async () => {
+    try {
+      const st = await invoke("get_lockdown_status");
+      setLockdownStatus(st);
+      if (st && settingsRef.current && !!settingsRef.current.lockdownMode !== !!st.enabled) {
+        const next = { ...settingsRef.current, lockdownMode: !!st.enabled };
+        settingsRef.current = next;
+        setSettings(next);
+        try { await saveSettings(next); } catch (_) {}
+      }
+      return st;
+    } catch (e) {
+      setLockdownStatus({ error: String(e) });
+      return null;
+    }
+  }, []);
+  useEffect(() => { if (loaded) refreshLockdown(); }, [loaded, refreshLockdown]);
 
   // ─── Derived ─────────────────────────────────────────────
   const tunnel = tunnels[selected];
@@ -139,8 +165,10 @@ export default function App() {
     setLogs(prev => [{ time, level, msg }, ...prev].slice(0, 500));
   }, []);
 
-  const setTunnelStatus = (id, status) =>
-    setTunnels(prev => prev.map(t => t.id === id ? { ...t, status } : t));
+  // `extra` carries runtime-only fields (protection report, reconnect info);
+  // saveTunnels strips them along with `status`.
+  const setTunnelStatus = (id, status, extra = {}) =>
+    setTunnels(prev => prev.map(t => t.id === id ? { ...t, status, ...extra } : t));
   const pushAudit = (event, detail, severity = "info") =>
     setAuditLog(prev => [{ time: timeNow(), event, detail, severity }, ...prev]);
 
@@ -155,23 +183,31 @@ export default function App() {
     }
     connectingRef.current = true;
     setConnecting(true);
+    const wasHeld = t.status === "blocked" || t.status === "reconnecting";
+    const request = protectionRequest(settingsRef.current);
     addLog("info", `Starting tunnel ${t.name} (${t.configPath || "no config"})`);
     try {
-      await invoke("connect_tunnel", { tunnelId: t.id, configPath: t.configPath || "" });
+      // Resolves only once `dybervpn up` confirmed the tunnel and every
+      // requested protection; the report says what is actually in force.
+      const report = await invoke("connect_tunnel", { tunnelId: t.id, configPath: t.configPath || "", protection: request });
       if (!isTauri()) {
         // Demo mode: narrate a simulated handshake.
         addLog("info", `[demo] Initiating PQ handshake with ${t.endpoint}`);
         if (t.mode !== "classic") addLog("info", "[demo] ML-KEM-768 encapsulation complete");
-        addLog("ok", "[demo] Simulated tunnel established");
+        addLog("ok", "[demo] Simulated tunnel established (no protection is enforced in demo mode)");
       } else {
-        addLog("ok", `Tunnel ${t.name} started (${t.mode})`);
+        addLog("ok", `Tunnel ${t.name} started (${t.mode}): ${describeProtection(report)}`);
       }
-      setTunnelStatus(t.id, "connected");
-      pushAudit("tunnel_up", `${t.name} connected (${t.mode})`);
+      if (report?.warning) addLog("warn", `${t.name}: ${report.warning}`);
+      setTunnelStatus(t.id, "connected", { protection: report || null, reconnect: null });
+      pushAudit("tunnel_up", `${t.name} connected (${t.mode}; ${describeProtection(report)})`);
+      if (settingsRef.current?.lastTunnelId !== t.id) updateSettings({ lastTunnelId: t.id });
     } catch (e) {
       addLog("error", `Failed to start ${t.name}: ${e}`);
       addToast("error", `Connect failed: ${e}`);
-      setTunnelStatus(t.id, "disconnected");
+      // A tunnel whose kill switch was holding keeps holding after a failed
+      // connect; anything else is down.
+      setTunnelStatus(t.id, wasHeld && t.protection ? "blocked" : "disconnected", wasHeld ? {} : { protection: null });
       pushAudit("tunnel_error", `${t.name}: ${e}`, "error");
     } finally {
       connectingRef.current = false;
@@ -187,13 +223,15 @@ export default function App() {
     addLog("info", `Shutting down tunnel ${t.name}...`);
     try {
       await invoke("disconnect_tunnel", { tunnelId: t.id });
-      addLog("info", `Tunnel ${t.name} disconnected`);
-      setTunnelStatus(t.id, "disconnected");
+      addLog("info", `Tunnel ${t.name} disconnected${t.protection?.kill_switch || t.protection?.dns_leak_protection ? "; kill switch and DNS changes removed" : ""}`);
+      setTunnelStatus(t.id, "disconnected", { protection: null, reconnect: null });
       pushAudit("tunnel_down", `${t.name} disconnected`);
     } catch (e) {
-      // Keep the tunnel marked as up: we could not confirm it is down.
+      // The process is stopped, but `dybervpn down` failed: its kill switch
+      // or DNS changes may still be in force. Say so and allow a retry.
       addLog("error", `Disconnect failed for ${t.name}: ${e}`);
       addToast("error", `Disconnect failed: ${e}`);
+      setTunnelStatus(t.id, "blocked", { reconnect: null });
     } finally {
       connectingRef.current = false;
       setConnecting(false);
@@ -203,20 +241,49 @@ export default function App() {
   const toggleConnection = (idx = selected) => {
     const t = tunnelsRef.current[idx];
     if (!t) return;
-    return t.status === "connected" ? disconnectTunnel(idx) : connectTunnel(idx);
+    return isActiveStatus(t.status) ? disconnectTunnel(idx) : connectTunnel(idx);
   };
 
-  // Backend notifications: tunnel process output and unexpected exits.
+  // Backend notifications: tunnel process output, unexpected exits and
+  // always-on reconnects.
   useEffect(() => {
     const subs = [
       listen("tunnel-exited", (event) => {
-        const { tunnel_id: id, reason } = event?.payload || {};
+        const { tunnel_id: id, reason, blocking } = event?.payload || {};
         const t = tunnelsRef.current.find(x => x.id === id);
-        if (!t || t.status !== "connected") return;
-        setTunnelStatus(id, "disconnected");
-        addLog("error", `Tunnel ${t.name} stopped unexpectedly: ${reason || "process exited"}`);
-        addToast("error", `Tunnel ${t.name} went down`);
-        pushAudit("tunnel_exit", `${t.name}: ${reason || "process exited"}`, "error");
+        if (!t || (t.status !== "connected" && t.status !== "reconnecting")) return;
+        const why = reason || "process exited";
+        if (blocking) {
+          // Fail closed: the kill switch / DNS lock stays until reconnect or disconnect.
+          setTunnelStatus(id, "blocked", { reconnect: null });
+          addLog("error", `Tunnel ${t.name} stopped unexpectedly: ${why}. Its kill switch / DNS lock stays on until you reconnect or disconnect.`);
+          addToast("error", `Tunnel ${t.name} went down — traffic stays blocked until you reconnect or disconnect`);
+        } else {
+          setTunnelStatus(id, "disconnected", { protection: null, reconnect: null });
+          addLog("error", `Tunnel ${t.name} stopped unexpectedly: ${why}`);
+          addToast("error", `Tunnel ${t.name} went down`);
+        }
+        pushAudit("tunnel_exit", `${t.name}: ${why}`, "error");
+      }),
+      listen("tunnel-reconnecting", (event) => {
+        const { tunnel_id: id, attempt, delay_secs: delay, reason, blocking } = event?.payload || {};
+        const t = tunnelsRef.current.find(x => x.id === id);
+        if (!t) return;
+        setTunnelStatus(id, "reconnecting", { reconnect: { attempt, delay, blocking: !!blocking } });
+        addLog("warn", `Always-on: ${t.name} is down (${reason || "process exited"}); reconnect attempt ${attempt} in ${delay}s${blocking ? ", traffic blocked meanwhile" : ""}`);
+        if (attempt === 1) {
+          addToast("warn", `Tunnel ${t.name} went down — reconnecting${blocking ? " (traffic blocked meanwhile)" : ""}`);
+          pushAudit("tunnel_exit", `${t.name}: ${reason || "process exited"}; always-on reconnecting`, "warn");
+        }
+      }),
+      listen("tunnel-reconnected", (event) => {
+        const { tunnel_id: id, protection } = event?.payload || {};
+        const t = tunnelsRef.current.find(x => x.id === id);
+        if (!t) return;
+        setTunnelStatus(id, "connected", { protection: protection || null, reconnect: null });
+        addLog("ok", `Always-on: ${t.name} reconnected: ${describeProtection(protection)}`);
+        addToast("success", `Tunnel ${t.name} reconnected`);
+        pushAudit("tunnel_up", `${t.name} reconnected by always-on (${describeProtection(protection)})`);
       }),
       listen("tunnel-log", (event) => {
         const { tunnel_id: id, line } = event?.payload || {};
@@ -231,7 +298,7 @@ export default function App() {
   }, []);
 
   const deleteTunnel = (idx) => {
-    if (tunnels[idx].status === "connected") { addToast("warn", `Cannot delete active tunnel \u2014 disconnect first`); return; }
+    if (isActiveStatus(tunnels[idx].status)) { addToast("warn", `Cannot delete active tunnel \u2014 disconnect first`); return; }
     addLog("info", `Removed tunnel: ${tunnels[idx].name}`);
     setTunnels(prev => prev.filter((_, i) => i !== idx));
     if (selected >= idx && selected > 0) setSelected(s => s - 1);
@@ -264,7 +331,7 @@ export default function App() {
   const handleTunnelContext = (e, idx) => { e.preventDefault(); e.stopPropagation(); setCtxMenu({ x: e.clientX, y: e.clientY, idx }); };
 
   const contextItems = ctxMenu ? [
-    { icon: tunnels[ctxMenu.idx]?.status === "connected" ? "\u23F9" : "\u25B6", label: tunnels[ctxMenu.idx]?.status === "connected" ? "Disconnect" : "Connect", action: () => { setSelected(ctxMenu.idx); toggleConnection(ctxMenu.idx); } },
+    { icon: isActiveStatus(tunnels[ctxMenu.idx]?.status) ? "\u23F9" : "\u25B6", label: isActiveStatus(tunnels[ctxMenu.idx]?.status) ? "Disconnect" : "Connect", action: () => { setSelected(ctxMenu.idx); toggleConnection(ctxMenu.idx); } },
     { separator: true },
     { icon: "\u2750", label: "Duplicate", action: () => duplicateTunnel(ctxMenu.idx), shortcut: "Ctrl+D" },
     { icon: "\u270E", label: "Edit Name", action: () => setRenameTarget(ctxMenu.idx) },
@@ -328,6 +395,12 @@ export default function App() {
             {tunnels.filter(t => t.status === "connected").length} ACTIVE
           </div>
         )}
+        {tunnels.some(t => t.status === "blocked" || t.status === "reconnecting") && (
+          <div className={styles.activePill} style={{ color: "#fbbf24", background: "rgba(245,158,11,0.1)", borderColor: "rgba(245,158,11,0.25)" }}
+            title="A tunnel went down and its kill switch or DNS lock is holding until it reconnects or you disconnect it">
+            {tunnels.some(t => t.status === "reconnecting") ? "RECONNECTING" : "TRAFFIC BLOCKED"}
+          </div>
+        )}
         <WindowControls />
       </div>
 
@@ -345,7 +418,7 @@ export default function App() {
           />
         )}
         {page === "keys" && <KeyManagerPage addLog={addLog} addToast={addToast} />}
-        {page === "settings" && <SettingsPage settings={settings} updateSetting={updateSetting} updateSettings={updateSettings} auditLog={auditLog} setAuditLog={setAuditLog} addToast={addToast} tunnels={tunnels} setTunnels={setTunnels} />}
+        {page === "settings" && <SettingsPage settings={settings} updateSetting={updateSetting} updateSettings={updateSettings} auditLog={auditLog} setAuditLog={setAuditLog} addToast={addToast} tunnels={tunnels} setTunnels={setTunnels} lockdownStatus={lockdownStatus} setLockdownStatus={setLockdownStatus} refreshLockdown={refreshLockdown} addLog={addLog} />}
         {page === "about" && <AboutPage />}
       </div>
 

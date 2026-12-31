@@ -36,11 +36,15 @@ async function getStore() {
 // ─── Settings ────────────────────────────────────────────
 
 const DEFAULT_SETTINGS = {
-  // Protections the client does not enforce yet default to off so the UI
-  // never implies they are active (see "NOT YET ENFORCED" in Settings).
-  killSwitch: false, dnsLeakProtection: false, splitTunnel: false,
+  // Network protections default to off. The kill switch, DNS leak protection
+  // and Allow LAN are passed to `dybervpn up` on the next connect; lockdownMode
+  // mirrors `dybervpn lockdown status` and is re-read from it at launch.
+  // Settings still marked "NOT YET ENFORCED" in the UI are preferences only.
+  killSwitch: false, dnsLeakProtection: false, allowLan: false, splitTunnel: false,
   splitTunnelRules: "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16",
   alwaysOn: false, autoConnect: false, lockdownMode: false,
+  // Tunnel connected last (always-on / auto-connect reconnect it at launch).
+  lastTunnelId: "",
   mtu: "1420", listenPort: "51820", keepalive: "25",
   cryptoBackend: "auto", preferredMode: "hybrid", keyRotationInterval: "120",
   logLevel: "info", exportFormat: "syslog", autoUpdate: true,
