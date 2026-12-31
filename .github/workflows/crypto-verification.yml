@@ -1,0 +1,105 @@
+# DyberVPN Crypto Verification
+# Copyright 2026 Dyber, Inc.
+#
+# Checks that the post-quantum algorithms and handshakes behave as specified:
+#   - NIST ACVP known-answer vectors for ML-KEM-768 (FIPS 203) and ML-DSA-65
+#     (FIPS 204), fetched from usnistgov/ACVP-Server at a pinned commit and
+#     SHA-256 checked (scripts/fetch-acvp-vectors.sh)
+#   - handshake, downgrade and tamper tests (boringtun noise module)
+#   - `dybervpn self-test` on the built binary, with its report uploaded as an
+#     artifact and shown in the job summary
+# See docs/verifying-cryptography.md.
+
+name: Crypto Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '30 5 * * 1' # weekly, Monday 05:30 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: NIST ACVP and handshakes (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            binary: true
+          - os: windows-2025
+            binary: true
+          # The CLI's tunnel code is not built on macOS in CI; the protocol
+          # and handshake crates are platform-independent.
+          - os: macos-15
+            binary: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Fetch NIST ACVP vectors (pinned commit, SHA-256 checked)
+        shell: bash
+        run: scripts/fetch-acvp-vectors.sh
+
+      - name: NIST ACVP known-answer tests (ML-KEM-768, ML-DSA-65)
+        shell: bash
+        env:
+          DYBERVPN_ACVP_REQUIRED: '1'
+        run: cargo test --release --locked -p dybervpn-protocol --test nist_acvp -- --nocapture
+
+      - name: Self-test KATs and FIPS 203 input checks
+        run: cargo test --release --locked -p dybervpn-protocol --lib
+
+      - name: Handshake, downgrade and tamper tests
+        run: cargo test --release --locked -p boringtun --lib noise
+
+      - name: Build dybervpn
+        if: matrix.binary
+        run: cargo build --release --locked --bin dybervpn
+
+      - name: Self-test the built binary
+        if: matrix.binary
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          set -o pipefail
+          ./target/release/dybervpn self-test --acvp-dir target/acvp-vectors | tee self-test.txt
+          ./target/release/dybervpn self-test --json --acvp-dir target/acvp-vectors > self-test.json
+          {
+            echo "### dybervpn self-test on ${RUNNER_LABEL}"
+            echo '```'
+            cat self-test.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload self-test report
+        if: matrix.binary && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crypto-self-test-${{ matrix.os }}
+          path: |
+            self-test.txt
+            self-test.json
+          if-no-files-found: ignore
+          retention-days: 30

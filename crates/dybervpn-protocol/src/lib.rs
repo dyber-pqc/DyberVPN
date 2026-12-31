@@ -35,9 +35,11 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod acvp;
 pub mod config;
 pub mod crypto;
 pub mod fips;
+pub mod fips203;
 pub mod software;
 pub mod types;
 

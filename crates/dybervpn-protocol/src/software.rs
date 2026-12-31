@@ -73,6 +73,13 @@ impl CryptoBackend for SoftwareBackend {
         if ek_bytes.len() != mlkem768::PUBLIC_KEY_SIZE {
             return Err(CryptoError::Encapsulation("Invalid public key size".into()));
         }
+        // FIPS 203 section 7.2: the key may come from the network (the
+        // initiator's ephemeral key), and ml-kem does not range-check it.
+        if !crate::fips203::mlkem768_encapsulation_key_check(ek_bytes) {
+            return Err(CryptoError::Encapsulation(
+                "encapsulation key failed the FIPS 203 modulus check".into(),
+            ));
+        }
 
         // Convert to the Array type ml-kem expects
         let ek_array = ml_kem::Encoded::<EncapsulationKey<MlKem768Params>>::try_from(ek_bytes)
@@ -110,6 +117,13 @@ impl CryptoBackend for SoftwareBackend {
         let dk_bytes = sk.as_bytes();
         if dk_bytes.len() != mlkem768::SECRET_KEY_SIZE {
             return Err(CryptoError::Decapsulation("Invalid secret key size".into()));
+        }
+        // FIPS 203 section 7.3: reject a decapsulation key whose stored hash
+        // does not match its embedded encapsulation key.
+        if !crate::fips203::mlkem768_decapsulation_key_check(dk_bytes) {
+            return Err(CryptoError::Decapsulation(
+                "decapsulation key failed the FIPS 203 hash check".into(),
+            ));
         }
 
         let ct_bytes = ct.as_bytes();

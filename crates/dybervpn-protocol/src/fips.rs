@@ -1,11 +1,13 @@
-//! FIPS 140-3 Cryptographic Self-Tests
+//! Cryptographic self-tests, modelled on the FIPS 140-3 requirements.
 //!
-//! This module implements the self-test requirements for FIPS 140-3 Level 3
-//! compliance. All tests must pass before the crypto module services any
-//! request. Tests include:
+//! DyberVPN is **not** a FIPS 140-3 validated module; these tests follow the
+//! same structure so that a corrupted build or a broken platform is caught
+//! before any key is used. [`crate::select_backend`] runs them once per process
+//! and refuses every crypto operation if they fail. Tests include:
 //!
 //! - **Power-On Self-Tests (POST)**: Known-Answer Tests (KATs) for every
-//!   approved algorithm, run once at module initialization.
+//!   algorithm, run once at module initialization. ML-KEM-768 and ML-DSA-65
+//!   use vectors from the NIST ACVP test files (`kat/cast-vectors.json`).
 //! - **Pairwise Consistency Tests**: Verify freshly generated keypairs work
 //!   correctly (keygen → use → verify roundtrip).
 //! - **Continuous Random Number Generator Test (CRNGT)**: Verify the entropy
@@ -22,6 +24,9 @@
 //! - FIPS 204 (ML-DSA): <https://csrc.nist.gov/pubs/fips/204/final>
 
 use crate::crypto::{CryptoBackend, CryptoResult};
+use crate::types::{
+    MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature, MlKemCiphertext, MlKemPublicKey, MlKemSecretKey,
+};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -108,56 +113,40 @@ pub struct SelfTestReport {
 
 impl std::fmt::Display for SelfTestReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(
-            f,
-            "╔══════════════════════════════════════════════════════════╗"
-        )?;
-        writeln!(
-            f,
-            "║        DyberVPN FIPS 140-3 Self-Test Report             ║"
-        )?;
-        writeln!(
-            f,
-            "╠══════════════════════════════════════════════════════════╣"
-        )?;
-        writeln!(f, "║ Backend:  {:<46} ║", self.backend)?;
-        writeln!(f, "║ Time:     {:<46} ║", self.timestamp)?;
-        writeln!(f, "║ Duration: {:<46} ║", format!("{:.2?}", self.duration))?;
-        writeln!(
-            f,
-            "╠══════════════════════════════════════════════════════════╣"
-        )?;
+        const W: usize = 76;
+        let rule = |f: &mut std::fmt::Formatter<'_>, l: &str, r: &str| {
+            writeln!(f, "{}{}{}", l, "═".repeat(W + 2), r)
+        };
+        let row = |f: &mut std::fmt::Formatter<'_>, text: &str| writeln!(f, "║ {:<W$} ║", text);
 
+        rule(f, "╔", "╗")?;
+        row(f, "DyberVPN Cryptographic Self-Test Report")?;
+        rule(f, "╠", "╣")?;
+        row(f, &format!("Backend:  {}", self.backend))?;
+        row(f, &format!("Time:     {}", self.timestamp))?;
+        row(f, &format!("Duration: {:.2?}", self.duration))?;
+        rule(f, "╠", "╣")?;
         for result in &self.results {
             let icon = if result.passed { "✓" } else { "✗" };
-            writeln!(
+            row(
                 f,
-                "║ {} {:<54} ║",
-                icon,
-                format!("{} ({:.2?})", result.name, result.duration)
+                &format!("{} {} ({:.2?})", icon, result.name, result.duration),
             )?;
             if let Some(ref err) = result.error {
-                writeln!(f, "║   ERROR: {:<47} ║", err)?;
+                row(f, &format!("  ERROR: {}", err))?;
             }
         }
-
-        writeln!(
+        rule(f, "╠", "╣")?;
+        row(
             f,
-            "╠══════════════════════════════════════════════════════════╣"
+            if self.passed {
+                "ALL TESTS PASSED"
+            } else {
+                "SELF-TEST FAILURE"
+            },
         )?;
-        let overall = if self.passed {
-            "ALL TESTS PASSED"
-        } else {
-            "SELF-TEST FAILURE"
-        };
-        let state_str = format!("Module state: {}", self.module_state);
-        writeln!(f, "║ {:<56} ║", overall)?;
-        writeln!(f, "║ {:<56} ║", state_str)?;
-        writeln!(
-            f,
-            "╚══════════════════════════════════════════════════════════╝"
-        )?;
-        Ok(())
+        row(f, &format!("Module state: {}", self.module_state))?;
+        rule(f, "╚", "╝")
     }
 }
 
@@ -191,30 +180,11 @@ pub fn run_power_on_self_tests(backend: &dyn CryptoBackend) -> SelfTestReport {
     MODULE_STATE.store(ModuleState::SelfTesting as u8, Ordering::SeqCst);
 
     tracing::info!(
-        "FIPS 140-3 power-on self-tests starting (backend: {})",
+        "cryptographic power-on self-tests starting (backend: {})",
         backend.name()
     );
 
-    let results = vec![
-        // 1. ML-KEM-768 Known-Answer Test (FIPS 203)
-        kat_mlkem768(backend),
-        // 2. ML-DSA-65 Known-Answer Test (FIPS 204)
-        kat_mldsa65(backend),
-        // 3. X25519 Known-Answer Test (RFC 7748)
-        kat_x25519(backend),
-        // 4. Ed25519 Known-Answer Test (RFC 8032)
-        kat_ed25519(backend),
-        // 5. HKDF-SHA256 Known-Answer Test (RFC 5869)
-        kat_hkdf_sha256(backend),
-        // 6. Continuous Random Number Generator Test (CRNGT)
-        crngt_initial(backend),
-        // 7. ML-KEM-768 Pairwise Consistency Test
-        pct_mlkem768(backend),
-        // 8. ML-DSA-65 Pairwise Consistency Test
-        pct_mldsa65(backend),
-        // 9. Ed25519 Pairwise Consistency Test
-        pct_ed25519(backend),
-    ];
+    let results = all_self_tests(backend);
 
     // Determine overall result
     let all_passed = results.iter().all(|r| r.passed);
@@ -223,7 +193,7 @@ pub fn run_power_on_self_tests(backend: &dyn CryptoBackend) -> SelfTestReport {
     let final_state = if all_passed {
         MODULE_STATE.store(ModuleState::Operational as u8, Ordering::SeqCst);
         tracing::info!(
-            "FIPS 140-3 self-tests PASSED ({}/{} tests, {:.2?})",
+            "cryptographic self-tests passed ({}/{} tests, {:.2?})",
             results.len(),
             results.len(),
             duration
@@ -233,7 +203,7 @@ pub fn run_power_on_self_tests(backend: &dyn CryptoBackend) -> SelfTestReport {
         MODULE_STATE.store(ModuleState::Error as u8, Ordering::SeqCst);
         let failed: Vec<_> = results.iter().filter(|r| !r.passed).collect();
         tracing::error!(
-            "FIPS 140-3 self-tests FAILED — {} of {} tests failed. Module entering error state.",
+            "cryptographic self-tests FAILED — {} of {} tests failed. Module entering error state.",
             failed.len(),
             results.len()
         );
@@ -268,154 +238,340 @@ fn iso8601_now() -> String {
 // ============================================================================
 // Known-Answer Tests (KATs)
 //
-// For PQ algorithms (ML-KEM, ML-DSA): These use deterministic roundtrip tests.
-// The algorithms use internal randomness, so we verify the functional
-// correctness of keygen → encaps/sign → decaps/verify rather than comparing
-// against static byte vectors.
+// ML-KEM-768 and ML-DSA-65: single vectors taken verbatim from the NIST ACVP
+// test files (kat/cast-vectors.json records the ACVP-Server commit and test
+// case ids). Large outputs are compared by SHA-256 digest.
 //
-// For classical algorithms (X25519, Ed25519, HKDF): These use RFC test vectors
-// with hardcoded expected outputs.
+// Data plane: ChaCha20-Poly1305 (RFC 8439 2.8.2), BLAKE2s (RFC 7693 App. B),
+// and the WireGuard HMAC-BLAKE2s / keyed BLAKE2s constructions. The last two
+// expected values were computed with Python's hashlib/hmac, an independent
+// implementation.
 //
-// FIPS 140-3 IG 10.3.A: "The KAT is a minimum requirement. A PCT (pairwise
-// consistency test) may be used as a KAT for asymmetric algorithms."
+// Classical: X25519 (RFC 7748), Ed25519 (RFC 8032), HKDF-SHA256 (RFC 5869).
+//
+// The full ACVP suites run in `crate::acvp`.
 // ============================================================================
 
-/// ML-KEM-768 KAT: keygen → encaps → decaps → shared secrets must match
-fn kat_mlkem768(backend: &dyn CryptoBackend) -> SelfTestResult {
-    let start = Instant::now();
-    let name = "ML-KEM-768 KAT (FIPS 203)".to_string();
+static CAST_VECTORS_JSON: &str = include_str!("../kat/cast-vectors.json");
 
-    let result = (|| -> Result<(), String> {
-        // Step 1: Generate keypair
-        let (pk, sk) = backend
-            .mlkem_keygen()
-            .map_err(|e| format!("keygen failed: {}", e))?;
+fn cast_vector(name: &str) -> Result<&'static serde_json::Value, String> {
+    static PARSED: std::sync::OnceLock<Option<serde_json::Value>> = std::sync::OnceLock::new();
+    PARSED
+        .get_or_init(|| serde_json::from_str(CAST_VECTORS_JSON).ok())
+        .as_ref()
+        .and_then(|v| v.get(name))
+        .ok_or_else(|| format!("self-test vector {name} missing"))
+}
 
-        // Step 2: Verify key sizes
-        if pk.as_bytes().len() != crate::types::mlkem768::PUBLIC_KEY_SIZE {
-            return Err(format!(
-                "public key size {} != expected {}",
-                pk.as_bytes().len(),
-                crate::types::mlkem768::PUBLIC_KEY_SIZE
-            ));
-        }
-        if sk.as_bytes().len() != crate::types::mlkem768::SECRET_KEY_SIZE {
-            return Err(format!(
-                "secret key size {} != expected {}",
-                sk.as_bytes().len(),
-                crate::types::mlkem768::SECRET_KEY_SIZE
-            ));
-        }
+fn cast_hex(v: &serde_json::Value, key: &str) -> Result<Vec<u8>, String> {
+    let s = v
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("self-test vector field {key} missing"))?;
+    hex::decode(s).map_err(|e| format!("self-test vector field {key}: {e}"))
+}
 
-        // Step 3: Encapsulate
-        let (ct, ss_enc) = backend
-            .mlkem_encaps(&pk)
-            .map_err(|e| format!("encaps failed: {}", e))?;
+fn sha256(data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).to_vec()
+}
 
-        if ct.as_bytes().len() != crate::types::mlkem768::CIPHERTEXT_SIZE {
-            return Err(format!(
-                "ciphertext size {} != expected {}",
-                ct.as_bytes().len(),
-                crate::types::mlkem768::CIPHERTEXT_SIZE
-            ));
-        }
-
-        // Step 4: Decapsulate
-        let ss_dec = backend
-            .mlkem_decaps(&sk, &ct)
-            .map_err(|e| format!("decaps failed: {}", e))?;
-
-        // Step 5: Shared secrets must match
-        if ss_enc.as_bytes() != ss_dec.as_bytes() {
-            return Err("shared secret mismatch: encaps != decaps".to_string());
-        }
-
-        // Step 6: Shared secret must not be all zeros
-        if ss_enc.as_bytes().iter().all(|&b| b == 0) {
-            return Err("shared secret is all zeros".to_string());
-        }
-
+fn check(what: &str, got: &[u8], want: &[u8]) -> Result<(), String> {
+    if got == want {
         Ok(())
-    })();
+    } else {
+        Err(format!("{what} does not match the known answer"))
+    }
+}
 
+fn run_kat(name: &str, f: impl FnOnce() -> Result<(), String>) -> SelfTestResult {
+    let start = Instant::now();
+    let result = f();
     SelfTestResult {
-        name,
+        name: name.to_string(),
         passed: result.is_ok(),
         duration: start.elapsed(),
         error: result.err(),
     }
 }
 
-/// ML-DSA-65 KAT: keygen → sign → verify → must validate
-fn kat_mldsa65(backend: &dyn CryptoBackend) -> SelfTestResult {
-    let start = Instant::now();
-    let name = "ML-DSA-65 KAT (FIPS 204)".to_string();
+/// ML-KEM-768 KeyGen_internal(d, z) against NIST ACVP.
+fn kat_mlkem768_keygen() -> SelfTestResult {
+    use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+    run_kat("ML-KEM-768 KeyGen KAT (FIPS 203, NIST ACVP)", || {
+        let v = cast_vector("mlkem768_keygen")?;
+        let d = ml_kem::B32::try_from(cast_hex(v, "d")?.as_slice()).map_err(|_| "d length")?;
+        let z = ml_kem::B32::try_from(cast_hex(v, "z")?.as_slice()).map_err(|_| "z length")?;
+        let (dk, ek) = MlKem768::generate_deterministic(&d, &z);
+        check(
+            "ek",
+            &sha256(ek.as_bytes().as_slice()),
+            &cast_hex(v, "ek_sha256")?,
+        )?;
+        check(
+            "dk",
+            &sha256(dk.as_bytes().as_slice()),
+            &cast_hex(v, "dk_sha256")?,
+        )
+    })
+}
 
-    // Fixed test message — never changes (part of the KAT definition)
-    const KAT_MESSAGE: &[u8] = b"DyberVPN FIPS 140-3 ML-DSA-65 Known-Answer Test Message v1";
+/// ML-KEM-768 Encaps_internal(ek, m) against NIST ACVP, then the backend
+/// decapsulates NIST's ciphertext.
+fn kat_mlkem768_encaps(backend: &dyn CryptoBackend) -> SelfTestResult {
+    use ml_kem::kem::EncapsulationKey;
+    use ml_kem::{EncapsulateDeterministic, EncodedSizeUser, MlKem768Params};
+    run_kat("ML-KEM-768 Encaps KAT (FIPS 203, NIST ACVP)", || {
+        let v = cast_vector("mlkem768_encap")?;
+        let ek_bytes = cast_hex(v, "ek")?;
+        let enc =
+            ml_kem::Encoded::<EncapsulationKey<MlKem768Params>>::try_from(ek_bytes.as_slice())
+                .map_err(|_| "ek length")?;
+        let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&enc);
+        let m = ml_kem::B32::try_from(cast_hex(v, "m")?.as_slice()).map_err(|_| "m length")?;
+        let (c, k) = ek
+            .encapsulate_deterministic(&m)
+            .map_err(|_| "encapsulation failed")?;
+        let want_k = cast_hex(v, "k")?;
+        check(
+            "ciphertext",
+            &sha256(c.as_slice()),
+            &cast_hex(v, "c_sha256")?,
+        )?;
+        check("shared key", k.as_slice(), &want_k)?;
+        let ss = backend
+            .mlkem_decaps(
+                &MlKemSecretKey(cast_hex(v, "dk")?),
+                &MlKemCiphertext(c.to_vec()),
+            )
+            .map_err(|e| format!("backend decaps: {e}"))?;
+        check("backend shared key", ss.as_bytes(), &want_k)
+    })
+}
 
-    let result = (|| -> Result<(), String> {
-        // Step 1: Generate keypair
-        let (pk, sk) = backend
-            .mldsa_keygen()
-            .map_err(|e| format!("keygen failed: {}", e))?;
+/// ML-KEM-768 decapsulation through the backend: a valid ciphertext and a
+/// modified one (implicit rejection), both against NIST ACVP.
+fn kat_mlkem768_decaps(backend: &dyn CryptoBackend) -> SelfTestResult {
+    run_kat(
+        "ML-KEM-768 Decaps KAT incl. implicit rejection (NIST ACVP)",
+        || {
+            for name in ["mlkem768_decap_valid", "mlkem768_decap_implicit_reject"] {
+                let v = cast_vector(name)?;
+                let ss = backend
+                    .mlkem_decaps(
+                        &MlKemSecretKey(cast_hex(v, "dk")?),
+                        &MlKemCiphertext(cast_hex(v, "c")?),
+                    )
+                    .map_err(|e| format!("{name}: backend decaps: {e}"))?;
+                check(name, ss.as_bytes(), &cast_hex(v, "k")?)?;
+            }
+            Ok(())
+        },
+    )
+}
 
-        // Step 2: Verify key sizes
-        if pk.as_bytes().len() != crate::types::mldsa65::PUBLIC_KEY_SIZE {
-            return Err(format!(
-                "public key size {} != expected {}",
-                pk.as_bytes().len(),
-                crate::types::mldsa65::PUBLIC_KEY_SIZE
-            ));
-        }
-        if sk.as_bytes().len() != crate::types::mldsa65::SECRET_KEY_SIZE {
-            return Err(format!(
-                "secret key size {} != expected {}",
-                sk.as_bytes().len(),
-                crate::types::mldsa65::SECRET_KEY_SIZE
-            ));
-        }
+/// FIPS 203 sections 7.2 / 7.3: the backend refuses NIST's invalid keys.
+fn kat_mlkem768_input_checks(backend: &dyn CryptoBackend) -> SelfTestResult {
+    run_kat(
+        "ML-KEM-768 key input checks (FIPS 203 7.2/7.3, NIST ACVP)",
+        || {
+            let v = cast_vector("mlkem768_ek_check_invalid")?;
+            if backend
+                .mlkem_encaps(&MlKemPublicKey(cast_hex(v, "ek")?))
+                .is_ok()
+            {
+                return Err(
+                    "backend accepted an encapsulation key with unreduced coefficients".into(),
+                );
+            }
+            let v = cast_vector("mlkem768_dk_check_invalid")?;
+            let ct = MlKemCiphertext(vec![0u8; crate::types::mlkem768::CIPHERTEXT_SIZE]);
+            if backend
+                .mlkem_decaps(&MlKemSecretKey(cast_hex(v, "dk")?), &ct)
+                .is_ok()
+            {
+                return Err("backend accepted a decapsulation key with a modified hash".into());
+            }
+            Ok(())
+        },
+    )
+}
 
-        // Step 3: Sign
+/// ML-DSA-65 KeyGen_internal(seed) against NIST ACVP.
+fn kat_mldsa65_keygen(backend: &dyn CryptoBackend) -> SelfTestResult {
+    run_kat("ML-DSA-65 KeyGen KAT (FIPS 204, NIST ACVP)", || {
+        let v = cast_vector("mldsa65_keygen")?;
+        let seed =
+            ml_dsa::B32::try_from(cast_hex(v, "seed")?.as_slice()).map_err(|_| "seed length")?;
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed);
+        #[allow(deprecated)]
+        let expanded = sk.to_expanded();
+        check(
+            "pk",
+            &sha256(sk.verifying_key().encode().as_slice()),
+            &cast_hex(v, "pk_sha256")?,
+        )?;
+        check(
+            "sk",
+            &sha256(expanded.as_slice()),
+            &cast_hex(v, "sk_sha256")?,
+        )?;
+        // The backend derives the same public key from the expanded key.
+        let pk = backend
+            .mldsa_public_from_secret(&MlDsaSecretKey(expanded.to_vec()))
+            .map_err(|e| format!("backend public-from-secret: {e}"))?;
+        check(
+            "backend pk",
+            &sha256(pk.as_bytes()),
+            &cast_hex(v, "pk_sha256")?,
+        )
+    })
+}
+
+/// ML-DSA-65 deterministic signing through the backend, exactly as the
+/// handshake signs (pure ML-DSA, empty context), against NIST ACVP.
+fn kat_mldsa65_sign(backend: &dyn CryptoBackend) -> SelfTestResult {
+    run_kat("ML-DSA-65 Sign KAT (FIPS 204, NIST ACVP)", || {
+        let v = cast_vector("mldsa65_sign")?;
+        let msg = cast_hex(v, "message")?;
+        let want = cast_hex(v, "signature")?;
         let sig = backend
-            .mldsa_sign(&sk, KAT_MESSAGE)
-            .map_err(|e| format!("sign failed: {}", e))?;
-
-        if sig.as_bytes().len() != crate::types::mldsa65::SIGNATURE_SIZE {
-            return Err(format!(
-                "signature size {} != expected {}",
-                sig.as_bytes().len(),
-                crate::types::mldsa65::SIGNATURE_SIZE
-            ));
+            .mldsa_sign(&MlDsaSecretKey(cast_hex(v, "sk")?), &msg)
+            .map_err(|e| format!("backend sign: {e}"))?;
+        check("signature", sig.as_bytes(), &want)?;
+        let ok = backend
+            .mldsa_verify(&MlDsaPublicKey(cast_hex(v, "pk")?), &msg, &sig)
+            .map_err(|e| format!("backend verify: {e}"))?;
+        if !ok {
+            return Err("backend rejected NIST's signature".into());
         }
-
-        // Step 4: Verify — must pass
-        let valid = backend
-            .mldsa_verify(&pk, KAT_MESSAGE, &sig)
-            .map_err(|e| format!("verify failed: {}", e))?;
-
-        if !valid {
-            return Err("signature verification failed on valid signature".to_string());
-        }
-
-        // Step 5: Verify with wrong message — must fail
-        let invalid = backend
-            .mldsa_verify(&pk, b"wrong message", &sig)
-            .map_err(|e| format!("verify-wrong failed: {}", e))?;
-
-        if invalid {
-            return Err("signature verification passed on wrong message".to_string());
-        }
-
         Ok(())
-    })();
+    })
+}
 
-    SelfTestResult {
-        name,
-        passed: result.is_ok(),
-        duration: start.elapsed(),
-        error: result.err(),
-    }
+/// ML-DSA-65 verification must reject NIST's invalid signature and a
+/// modified message.
+fn kat_mldsa65_verify(backend: &dyn CryptoBackend) -> SelfTestResult {
+    run_kat("ML-DSA-65 Verify KAT, invalid inputs (NIST ACVP)", || {
+        let v = cast_vector("mldsa65_verify_invalid")?;
+        let accepted = backend
+            .mldsa_verify(
+                &MlDsaPublicKey(cast_hex(v, "pk")?),
+                &cast_hex(v, "message")?,
+                &MlDsaSignature(cast_hex(v, "signature")?),
+            )
+            .unwrap_or(false);
+        if accepted {
+            return Err("backend accepted NIST's invalid signature".into());
+        }
+        let v = cast_vector("mldsa65_sign")?;
+        let mut msg = cast_hex(v, "message")?;
+        msg[0] ^= 1;
+        let accepted = backend
+            .mldsa_verify(
+                &MlDsaPublicKey(cast_hex(v, "pk")?),
+                &msg,
+                &MlDsaSignature(cast_hex(v, "signature")?),
+            )
+            .unwrap_or(false);
+        if accepted {
+            return Err("backend accepted a signature over a modified message".into());
+        }
+        Ok(())
+    })
+}
+
+/// ChaCha20-Poly1305 (the data-plane AEAD) against RFC 8439 section 2.8.2.
+fn kat_chacha20poly1305() -> SelfTestResult {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::ChaCha20Poly1305;
+    run_kat("ChaCha20-Poly1305 KAT (RFC 8439)", || {
+        let key: Vec<u8> = (0x80u8..=0x9f).collect();
+        let nonce = hex::decode("070000004041424344454647").map_err(|e| e.to_string())?;
+        let aad = hex::decode("50515253c0c1c2c3c4c5c6c7").map_err(|e| e.to_string())?;
+        let pt: &[u8] = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let want = hex::decode(concat!(
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6",
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36",
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc",
+            "3ff4def08e4b7a9de576d26586cec64b6116",
+            "1ae10b594f09e26a7e902ecbd0600691"
+        ))
+        .map_err(|e| e.to_string())?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).map_err(|_| "key length")?;
+        let nonce = chacha20poly1305::Nonce::from_slice(&nonce);
+        let ct = cipher
+            .encrypt(nonce, Payload { msg: pt, aad: &aad })
+            .map_err(|_| "encrypt failed")?;
+        check("ciphertext and tag", &ct, &want)?;
+        let back = cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "decrypt of the RFC ciphertext failed")?;
+        check("decrypted plaintext", &back, pt)?;
+        let mut tampered = ct.clone();
+        tampered[0] ^= 1;
+        if cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &tampered,
+                    aad: &aad,
+                },
+            )
+            .is_ok()
+        {
+            return Err("AEAD accepted a modified ciphertext".into());
+        }
+        Ok(())
+    })
+}
+
+/// BLAKE2s and the two WireGuard constructions built on it: HMAC-BLAKE2s
+/// (the handshake KDF, which also mixes in the ML-KEM secret) and keyed
+/// BLAKE2s-128 (MAC1/MAC2).
+fn kat_blake2s() -> SelfTestResult {
+    use blake2::digest::{FixedOutput, KeyInit, Mac, Update};
+    use blake2::{Blake2s256, Blake2sMac, Digest};
+    run_kat(
+        "BLAKE2s / HMAC-BLAKE2s KAT (RFC 7693, WireGuard KDF)",
+        || {
+            let h = Blake2s256::digest(b"abc");
+            check(
+                "BLAKE2s-256(\"abc\")",
+                h.as_slice(),
+                &hex::decode("508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982")
+                    .map_err(|e| e.to_string())?,
+            )?;
+
+            let key: Vec<u8> = (0u8..32).collect();
+            let msg: &[u8] = b"DyberVPN HMAC-BLAKE2s KAT";
+            let mut hmac = <hmac::SimpleHmac<Blake2s256> as KeyInit>::new_from_slice(&key)
+                .map_err(|_| "hmac key length")?;
+            Mac::update(&mut hmac, msg);
+            check(
+                "HMAC-BLAKE2s",
+                hmac.finalize().into_bytes().as_slice(),
+                &hex::decode("31bb893e248addc3cbef6d139b8ec7ecb058e9b22618b18794e655b9f7ddb33a")
+                    .map_err(|e| e.to_string())?,
+            )?;
+
+            let mut mac =
+                <Blake2sMac<blake2::digest::consts::U16> as KeyInit>::new_from_slice(&key)
+                    .map_err(|_| "mac key length")?;
+            Update::update(&mut mac, msg);
+            check(
+                "keyed BLAKE2s-128",
+                mac.finalize_fixed().as_slice(),
+                &hex::decode("b59c13dbb3316e022647c48395ebae80").map_err(|e| e.to_string())?,
+            )
+        },
+    )
 }
 
 /// X25519 KAT using RFC 7748 Section 6.1 test vector
@@ -782,6 +938,60 @@ fn pct_ed25519(backend: &dyn CryptoBackend) -> SelfTestResult {
 // verification during operation.
 // ============================================================================
 
+/// Number of tests in one power-on or on-demand self-test run.
+pub const SELF_TEST_COUNT: usize = 16;
+
+/// Every self-test, in the order they run.
+fn all_self_tests(backend: &dyn CryptoBackend) -> Vec<SelfTestResult> {
+    vec![
+        // Post-quantum KATs against NIST ACVP vectors
+        kat_mlkem768_keygen(),
+        kat_mlkem768_encaps(backend),
+        kat_mlkem768_decaps(backend),
+        kat_mlkem768_input_checks(backend),
+        kat_mldsa65_keygen(backend),
+        kat_mldsa65_sign(backend),
+        kat_mldsa65_verify(backend),
+        // Classical and data-plane KATs
+        kat_x25519(backend),
+        kat_ed25519(backend),
+        kat_hkdf_sha256(backend),
+        kat_chacha20poly1305(),
+        kat_blake2s(),
+        // Entropy and pairwise consistency
+        crngt_initial(backend),
+        pct_mlkem768(backend),
+        pct_mldsa65(backend),
+        pct_ed25519(backend),
+    ]
+}
+
+/// Run the power-on self-tests once per process, before the first backend
+/// is handed out by [`crate::select_backend`].
+pub fn ensure_power_on_self_tests() {
+    static POST: std::sync::Once = std::sync::Once::new();
+    POST.call_once(|| {
+        let backend = crate::software::SoftwareBackend::new();
+        let report = run_power_on_self_tests(&backend);
+        if !report.passed {
+            tracing::error!(
+                "cryptographic self-tests failed; every crypto operation will be refused"
+            );
+        }
+    });
+}
+
+/// True if crypto operations may proceed: the self-tests have passed and no
+/// later check (e.g. the runtime entropy test) has put the module into the
+/// error state. A re-run of the self-tests (`SelfTesting`) does not block
+/// callers, because the module already passed once.
+pub fn is_usable() -> bool {
+    matches!(
+        module_state(),
+        ModuleState::Operational | ModuleState::SelfTesting
+    )
+}
+
 /// Run self-tests on demand (e.g., from CLI or management API).
 ///
 /// Unlike power-on self-tests, this does NOT change the module state on
@@ -789,19 +999,9 @@ fn pct_ed25519(backend: &dyn CryptoBackend) -> SelfTestResult {
 /// startup for state management.
 pub fn run_on_demand_self_tests(backend: &dyn CryptoBackend) -> SelfTestReport {
     let start = Instant::now();
-    tracing::info!("On-demand FIPS 140-3 self-tests starting");
+    tracing::debug!("on-demand cryptographic self-tests starting");
 
-    let results = vec![
-        kat_mlkem768(backend),
-        kat_mldsa65(backend),
-        kat_x25519(backend),
-        kat_ed25519(backend),
-        kat_hkdf_sha256(backend),
-        crngt_initial(backend),
-        pct_mlkem768(backend),
-        pct_mldsa65(backend),
-        pct_ed25519(backend),
-    ];
+    let results = all_self_tests(backend);
 
     let all_passed = results.iter().all(|r| r.passed);
 
@@ -845,15 +1045,22 @@ mod tests {
     }
 
     #[test]
-    fn test_all_nine_tests_run() {
+    fn test_all_self_tests_run() {
         let b = backend();
         let report = run_power_on_self_tests(&b);
 
-        assert_eq!(report.results.len(), 9, "Expected 9 self-tests");
+        assert_eq!(report.results.len(), SELF_TEST_COUNT);
 
         let names: Vec<&str> = report.results.iter().map(|r| r.name.as_str()).collect();
-        assert!(names.contains(&"ML-KEM-768 KAT (FIPS 203)"));
-        assert!(names.contains(&"ML-DSA-65 KAT (FIPS 204)"));
+        assert!(names.contains(&"ML-KEM-768 KeyGen KAT (FIPS 203, NIST ACVP)"));
+        assert!(names.contains(&"ML-KEM-768 Encaps KAT (FIPS 203, NIST ACVP)"));
+        assert!(names.contains(&"ML-KEM-768 Decaps KAT incl. implicit rejection (NIST ACVP)"));
+        assert!(names.contains(&"ML-KEM-768 key input checks (FIPS 203 7.2/7.3, NIST ACVP)"));
+        assert!(names.contains(&"ML-DSA-65 KeyGen KAT (FIPS 204, NIST ACVP)"));
+        assert!(names.contains(&"ML-DSA-65 Sign KAT (FIPS 204, NIST ACVP)"));
+        assert!(names.contains(&"ML-DSA-65 Verify KAT, invalid inputs (NIST ACVP)"));
+        assert!(names.contains(&"ChaCha20-Poly1305 KAT (RFC 8439)"));
+        assert!(names.contains(&"BLAKE2s / HMAC-BLAKE2s KAT (RFC 7693, WireGuard KDF)"));
         assert!(names.contains(&"X25519 KAT (RFC 7748)"));
         assert!(names.contains(&"Ed25519 KAT (RFC 8032)"));
         assert!(names.contains(&"HKDF-SHA256 KAT (RFC 5869)"));
@@ -901,8 +1108,8 @@ mod tests {
     fn test_on_demand_self_tests() {
         let b = backend();
         let report = run_on_demand_self_tests(&b);
-        assert!(report.passed);
-        assert_eq!(report.results.len(), 9);
+        assert!(report.passed, "{report}");
+        assert_eq!(report.results.len(), SELF_TEST_COUNT);
     }
 
     #[test]
@@ -918,7 +1125,7 @@ mod tests {
         let b = backend();
         let report = run_power_on_self_tests(&b);
         let display = format!("{}", report);
-        assert!(display.contains("DyberVPN FIPS 140-3 Self-Test Report"));
+        assert!(display.contains("DyberVPN Cryptographic Self-Test Report"));
         assert!(display.contains("ALL TESTS PASSED"));
     }
 }

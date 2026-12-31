@@ -48,6 +48,7 @@ blake2 = "0.10"
 hmac = "0.12"
 sha2 = "0.10"
 hkdf = "0.12"
+sha3 = "0.10"     # FIPS 203 input checks (H = SHA3-256)
 
 # Encoding
 base64 = "0.13"
@@ -92,7 +93,9 @@ mock_instant = "0.3"
 zeroize = { version = "1.7", features = ["derive"] }
 
 # Post-Quantum Cryptography
-ml-kem = "0.2"      # NIST FIPS 203 - ML-KEM-768
+# `deterministic` exposes the seeded KeyGen/Encaps entry points that the
+# NIST ACVP known-answer tests and the power-on self-tests need.
+ml-kem = { version = "0.2", features = ["deterministic"] }  # NIST FIPS 203 - ML-KEM-768
 ml-dsa = "0.1.0-rc.7"  # NIST FIPS 204 - ML-DSA-65
 
 [profile.release]

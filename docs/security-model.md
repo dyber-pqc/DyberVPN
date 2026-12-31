@@ -40,32 +40,36 @@ DyberVPN implements a hybrid post-quantum cryptographic model designed to provid
 
 ## Cryptographic Algorithms
 
-### Key Exchange (Hybrid Mode)
+How to check each of these yourself is described in [verifying-cryptography.md](verifying-cryptography.md).
 
-| Algorithm | Type | Security Level | Standard |
-|-----------|------|----------------|----------|
-| ML-KEM-768 | Post-Quantum KEM | NIST Level 3 | FIPS 203 |
-| X25519 | Classical ECDH | 128-bit | RFC 7748 |
+### Key Exchange
 
-The hybrid approach combines both algorithms:
-1. Both key exchanges performed in parallel
-2. Shared secrets concatenated and fed through HKDF
-3. If either is broken, the other still protects
+| Algorithm | Type | Security Level | Standard | Modes |
+|-----------|------|----------------|----------|-------|
+| X25519 | Classical ECDH (Noise_IKpsk2) | 128-bit | RFC 7748 | all |
+| ML-KEM-768 | Post-Quantum KEM | NIST Level 3 | FIPS 203 | hybrid, pq-only |
+
+In hybrid and PQ-only mode the initiator sends a fresh ML-KEM-768 encapsulation key with every handshake, and the responder encapsulates to it. The ML-KEM shared secret is mixed into the Noise chaining key after the classical handshake, with WireGuard's HMAC-BLAKE2s KDF: `ck' = HMAC(HMAC(ck, ss_pq), 0x01)`. Session keys are derived from `ck'`, so an attacker needs both the X25519 and the ML-KEM secrets to recover traffic keys.
 
 ### Authentication
 
-| Algorithm | Type | Security Level | Standard |
-|-----------|------|----------------|----------|
-| Ed25519 | Classical Signature | 128-bit | RFC 8032 |
-| ML-DSA-65 | Post-Quantum Signature | NIST Level 3 | FIPS 204 (Phase 2) |
+| Algorithm | Type | Security Level | Standard | Modes |
+|-----------|------|----------------|----------|-------|
+| X25519 static keys | Classical (Noise_IK) | 128-bit | RFC 7748 | all |
+| ML-DSA-65 | Post-Quantum Signature | NIST Level 3 | FIPS 204 | pq-only |
+
+In classic and hybrid mode, peers authenticate with their X25519 static keys only. Hybrid mode therefore protects recorded traffic against a future quantum computer ("harvest now, decrypt later"), but not against an active attacker who can already break X25519. PQ-only mode adds ML-DSA-65 signatures over the handshake transcript in both directions. Signatures are pure, deterministic, and use an empty context string (CRYPTO-6 in the [audit report](security-audit-2026-12.md)).
+
+The Ed25519 keys that `dybervpn genkey` produces are not used by the handshake.
 
 ### Symmetric Encryption
 
 | Algorithm | Purpose | Key Size | Standard |
 |-----------|---------|----------|----------|
-| ChaCha20-Poly1305 | AEAD | 256-bit | RFC 8439 |
-| BLAKE2s | Hashing/MAC | 256-bit | RFC 7693 |
-| HKDF-SHA256 | Key Derivation | - | RFC 5869 |
+| ChaCha20-Poly1305 | AEAD (handshake and data) | 256-bit | RFC 8439 |
+| BLAKE2s / HMAC-BLAKE2s | Hash, MAC and KDF (Noise / WireGuard) | 256-bit | RFC 7693 |
+
+HKDF-SHA256 exists in `dybervpn-protocol` but is not used by the handshake.
 
 ## Key Sizes
 
@@ -73,29 +77,32 @@ The hybrid approach combines both algorithms:
 |----------|------|---------------|
 | X25519 Private | 32 bytes | 44 chars |
 | X25519 Public | 32 bytes | 44 chars |
-| ML-KEM-768 Private | 2400 bytes | ~3200 chars |
-| ML-KEM-768 Public | 1184 bytes | ~1580 chars |
-| ML-KEM-768 Ciphertext | 1088 bytes | ~1450 chars |
+| ML-KEM-768 Decapsulation key | 2400 bytes | 3200 chars |
+| ML-KEM-768 Encapsulation key | 1184 bytes | 1580 chars |
+| ML-KEM-768 Ciphertext | 1088 bytes | 1452 chars |
+| ML-DSA-65 Public key | 1952 bytes | 2604 chars |
+| ML-DSA-65 Signature | 3309 bytes | 4412 chars |
 
 ## Protocol Security
 
 ### Handshake
 
-1. **Initiator → Responder**
-   - Ephemeral X25519 public key
-   - Encrypted static public key (AEAD)
-   - Encrypted timestamp (replay protection)
-   - ML-KEM ciphertext (hybrid mode)
+1. **Initiator → Responder** (type 1 classic, 5 hybrid, 7 PQ-only)
+   - WireGuard initiation: ephemeral X25519 key, encrypted static key, encrypted timestamp (replay protection), MAC1/MAC2
+   - Hybrid and PQ-only: ephemeral ML-KEM-768 encapsulation key
+   - PQ-only: ML-DSA-65 signature over the above
 
-2. **Responder → Initiator**
-   - Ephemeral X25519 public key
-   - Encrypted empty payload (confirmation)
-   - ML-KEM shared secret incorporated
+2. **Responder → Initiator** (type 2, 6 or 8)
+   - WireGuard response: ephemeral X25519 key, encrypted empty payload, MAC1/MAC2
+   - Hybrid and PQ-only: ML-KEM-768 ciphertext
+   - PQ-only: ML-DSA-65 signature over the initiation and the response
 
 3. **Session Established**
-   - Derived sending/receiving keys
-   - Counter-based nonces
+   - Sending and receiving keys derived from the final chaining key
+   - Counter-based nonces with a replay window
    - Automatic rekeying
+
+Each side accepts only the message types of its configured mode. A hybrid or PQ-only peer rejects a classic handshake, so an attacker cannot silently downgrade a tunnel.
 
 ### Session Management
 

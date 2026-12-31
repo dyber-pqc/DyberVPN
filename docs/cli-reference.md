@@ -299,6 +299,39 @@ Full PQ-only handshake estimate: ~2-3 ms (includes ML-DSA)
 
 ---
 
+### self-test
+
+Run the cryptographic self-tests and exit non-zero if any fails. See [verifying-cryptography.md](verifying-cryptography.md) for what each check proves.
+
+```bash
+dybervpn self-test [OPTIONS]
+```
+
+**Options:**
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--json` | `-j` | off | Print a machine-readable report |
+| `--acvp-dir <DIR>` | | none | Also run the NIST ACVP test files in `DIR` (fetch them with `scripts/fetch-acvp-vectors.sh`) |
+
+It runs:
+
+1. Known-answer tests from NIST ACVP (ML-KEM-768, ML-DSA-65) and from RFCs (X25519, Ed25519, HKDF-SHA256, ChaCha20-Poly1305, BLAKE2s), plus key-generation consistency checks. The daemon runs the same tests at startup and refuses to start if one fails.
+2. In-memory handshakes in classic, hybrid and PQ-only mode, checking message types and sizes and sending data both ways, then downgrade, wrong-key and tampered-ciphertext attempts, which must fail.
+3. With `--acvp-dir`, all 225 NIST ACVP ML-KEM-768 and ML-DSA-65 cases.
+
+**Examples:**
+
+```bash
+dybervpn self-test
+scripts/fetch-acvp-vectors.sh && dybervpn self-test --acvp-dir target/acvp-vectors
+dybervpn self-test --json --acvp-dir target/acvp-vectors > self-test.json
+```
+
+Log lines go to stderr, so `--json` output on stdout can be piped directly.
+
+---
+
 ### init (Planned)
 
 Interactive setup wizard.

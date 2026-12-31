@@ -176,15 +176,121 @@ pub trait CryptoBackend: Send + Sync {
     }
 }
 
-/// Selects the best available crypto backend
+/// Selects the best available crypto backend.
+///
+/// The first call in a process runs the power-on self-tests
+/// ([`crate::fips::ensure_power_on_self_tests`]). The returned backend refuses
+/// every operation while the module is in the error state, i.e. if those
+/// tests failed or a later runtime check (entropy) failed.
 pub fn select_backend() -> Box<dyn CryptoBackend> {
     #[cfg(feature = "software-backend")]
     {
-        Box::new(super::software::SoftwareBackend::new())
+        crate::fips::ensure_power_on_self_tests();
+        Box::new(GatedBackend(super::software::SoftwareBackend::new()))
     }
 
     #[cfg(not(feature = "software-backend"))]
     {
         compile_error!("At least one crypto backend must be enabled");
+    }
+}
+
+/// A backend that refuses to work unless the self-tests have passed.
+struct GatedBackend<B: CryptoBackend>(B);
+
+impl<B: CryptoBackend> GatedBackend<B> {
+    fn gate(&self) -> CryptoResult<&B> {
+        if crate::fips::is_usable() {
+            Ok(&self.0)
+        } else {
+            Err(CryptoError::BackendUnavailable(format!(
+                "crypto module state is {}; the self-tests failed or an entropy check failed",
+                crate::fips::module_state()
+            )))
+        }
+    }
+}
+
+impl<B: CryptoBackend> CryptoBackend for GatedBackend<B> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn mlkem_keygen(&self) -> CryptoResult<(MlKemPublicKey, MlKemSecretKey)> {
+        self.gate()?.mlkem_keygen()
+    }
+    fn mlkem_encaps(&self, pk: &MlKemPublicKey) -> CryptoResult<(MlKemCiphertext, SharedSecret)> {
+        self.gate()?.mlkem_encaps(pk)
+    }
+    fn mlkem_decaps(
+        &self,
+        sk: &MlKemSecretKey,
+        ct: &MlKemCiphertext,
+    ) -> CryptoResult<SharedSecret> {
+        self.gate()?.mlkem_decaps(sk, ct)
+    }
+    fn x25519_keygen(&self) -> CryptoResult<([u8; 32], [u8; 32])> {
+        self.gate()?.x25519_keygen()
+    }
+    fn x25519_diffie_hellman(
+        &self,
+        our_secret: &[u8; 32],
+        their_public: &[u8; 32],
+    ) -> CryptoResult<SharedSecret> {
+        self.gate()?.x25519_diffie_hellman(our_secret, their_public)
+    }
+    fn ed25519_keygen(&self) -> CryptoResult<([u8; 32], [u8; 64])> {
+        self.gate()?.ed25519_keygen()
+    }
+    fn ed25519_sign(&self, secret_key: &[u8; 64], msg: &[u8]) -> CryptoResult<[u8; 64]> {
+        self.gate()?.ed25519_sign(secret_key, msg)
+    }
+    fn ed25519_verify(
+        &self,
+        public_key: &[u8; 32],
+        msg: &[u8],
+        signature: &[u8; 64],
+    ) -> CryptoResult<bool> {
+        self.gate()?.ed25519_verify(public_key, msg, signature)
+    }
+    fn mldsa_keygen(&self) -> CryptoResult<(MlDsaPublicKey, MlDsaSecretKey)> {
+        self.gate()?.mldsa_keygen()
+    }
+    fn mldsa_sign(&self, secret_key: &MlDsaSecretKey, msg: &[u8]) -> CryptoResult<MlDsaSignature> {
+        self.gate()?.mldsa_sign(secret_key, msg)
+    }
+    fn mldsa_verify(
+        &self,
+        public_key: &MlDsaPublicKey,
+        msg: &[u8],
+        signature: &MlDsaSignature,
+    ) -> CryptoResult<bool> {
+        self.gate()?.mldsa_verify(public_key, msg, signature)
+    }
+    fn mldsa_public_from_secret(
+        &self,
+        secret_key: &MlDsaSecretKey,
+    ) -> CryptoResult<MlDsaPublicKey> {
+        self.gate()?.mldsa_public_from_secret(secret_key)
+    }
+    fn random_bytes(&self, buf: &mut [u8]) -> CryptoResult<()> {
+        self.gate()?.random_bytes(buf)
+    }
+    fn hkdf_sha256(
+        &self,
+        salt: &[u8],
+        ikm: &[u8],
+        info: &[u8],
+        okm: &mut [u8],
+    ) -> CryptoResult<()> {
+        self.gate()?.hkdf_sha256(salt, ikm, info, okm)
+    }
+    fn combine_shared_secrets(
+        &self,
+        mlkem_ss: &SharedSecret,
+        x25519_ss: &SharedSecret,
+        context: &[u8],
+    ) -> CryptoResult<SharedSecret> {
+        self.gate()?
+            .combine_shared_secrets(mlkem_ss, x25519_ss, context)
     }
 }

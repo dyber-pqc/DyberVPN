@@ -28,6 +28,10 @@ blake2.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hkdf.workspace = true
+sha3.workspace = true
+
+# Data-plane AEAD (self-test coverage)
+chacha20poly1305.workspace = true
 
 # Encoding
 base64.workspace = true
@@ -35,6 +39,7 @@ hex.workspace = true
 
 # Serialization
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 # Error handling

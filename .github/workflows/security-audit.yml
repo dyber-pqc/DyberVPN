@@ -138,7 +138,7 @@ jobs:
           echo "$OUTPUT" | grep -q "public_key" || { echo "FAIL: missing public_key"; exit 1; }
           echo "PASS: Classic key generation correct"
 
-      - name: Run FIPS test vectors
+      - name: Protocol crate tests (self-test KATs; the full NIST ACVP run is in crypto-verification.yml)
         run: cargo test --release --locked -p dybervpn-protocol -- --nocapture
 
       - name: Validate config checking

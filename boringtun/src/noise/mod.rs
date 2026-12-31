@@ -6,6 +6,7 @@ pub mod handshake;
 pub mod hybrid_handshake;
 pub mod hybrid_integration;
 pub mod rate_limiter;
+pub mod selftest;
 
 mod session;
 mod timers;
@@ -175,7 +176,7 @@ pub enum Packet<'a> {
     HandshakeResponse(HandshakeResponse<'a>),
     PacketCookieReply(PacketCookieReply<'a>),
     PacketData(PacketData<'a>),
-    // PQ handshake variants (hybrid mode - ML-KEM only, Ed25519 auth)
+    // PQ handshake variants (hybrid mode: ML-KEM-768 + X25519, X25519 static-key auth)
     HandshakeInitPq(hybrid_handshake::HandshakeInitPq<'a>),
     HandshakeResponsePq(hybrid_handshake::HandshakeResponsePq<'a>),
     // PQ-only handshake variants (ML-KEM + ML-DSA auth)

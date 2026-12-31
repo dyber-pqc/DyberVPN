@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 dybervpn-protocol = { path = "../dybervpn-protocol" }
+boringtun = { path = "../../boringtun" }
 dybervpn-tunnel = { path = "../dybervpn-tunnel" }
 dybervpn-broker = { path = "../dybervpn-broker" }
 

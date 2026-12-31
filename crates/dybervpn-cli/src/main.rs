@@ -332,11 +332,17 @@ enum Commands {
         json: bool,
     },
 
-    /// Run FIPS 140-3 cryptographic self-tests
+    /// Run the cryptographic self-tests: NIST known-answer tests, in-memory
+    /// handshakes in every mode, and downgrade/tamper checks
     SelfTest {
         /// Output as JSON
         #[arg(short, long)]
         json: bool,
+
+        /// Also run the full NIST ACVP test files in this directory
+        /// (fetch them with scripts/fetch-acvp-vectors.sh)
+        #[arg(long, value_name = "DIR")]
+        acvp_dir: Option<PathBuf>,
     },
 
     /// Run as a ZTNA Connector (outbound tunnel to a Broker)
@@ -369,7 +375,7 @@ fn main() -> Result<()> {
     };
 
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        .with(fmt::layer().with_writer(std::io::stderr))
         .with(filter)
         .init();
 
@@ -424,8 +430,9 @@ fn main() -> Result<()> {
                 })?;
             if from_cli {
                 eprintln!(
-                    "Warning: --token exposes the enrollment token to other local users via \
-                     the process list; prefer the DYBERVPN_ENROLL_TOKEN environment variable."
+                    "Warning: a token given on the command line is visible to other local \
+                     users in the process list; prefer the DYBERVPN_ENROLL_TOKEN environment \
+                     variable."
                 );
             }
             enroll::run(&enroll::EnrollArgs {
@@ -454,7 +461,7 @@ fn main() -> Result<()> {
         } => cmd_suspend_key(&config, &peer, expires.as_deref(), revoked_by.as_deref()),
         Commands::ReinstateKey { config, peer, yes } => cmd_reinstate_key(&config, &peer, yes),
         Commands::ListRevoked { config, json } => cmd_list_revoked(&config, json),
-        Commands::SelfTest { json } => cmd_self_test(json),
+        Commands::SelfTest { json, acvp_dir } => cmd_self_test(json, acvp_dir.as_deref()),
         Commands::Connect { config, mode } => cmd_connect(&config, mode.as_deref()),
         Commands::Broker { config } => cmd_broker(&config),
     }
@@ -3142,20 +3149,25 @@ fn cmd_list_revoked(config_path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run FIPS 140-3 cryptographic self-tests
-fn cmd_self_test(json: bool) -> Result<()> {
+/// Run the cryptographic self-tests
+fn cmd_self_test(json: bool, acvp_dir: Option<&Path>) -> Result<()> {
     let backend = dybervpn_protocol::select_backend();
-
-    if !json {
-        println!("Running FIPS 140-3 cryptographic self-tests...");
-        println!("Backend: {}\n", backend.name());
-    }
-
     let report = dybervpn_protocol::fips::run_on_demand_self_tests(backend.as_ref());
+    // The negative checks make boringtun log rejections at warn/error level.
+    // Those are the expected outcome and are reported below, so keep them out
+    // of the log.
+    let handshakes = tracing::subscriber::with_default(
+        tracing::subscriber::NoSubscriber::default(),
+        boringtun::noise::selftest::run_handshake_checks,
+    );
+    let acvp = acvp_dir.map(|dir| dybervpn_protocol::acvp::run_dir(dir, backend.as_ref()));
+
+    let handshakes_ok = handshakes.iter().all(|c| c.passed);
+    let acvp_ok = acvp.as_ref().map(|r| r.ok()).unwrap_or(true);
+    let passed = report.passed && handshakes_ok && acvp_ok;
 
     if json {
-        // Machine-readable output for CI/CD and compliance tooling
-        let json_results: Vec<serde_json::Value> = report
+        let tests: Vec<serde_json::Value> = report
             .results
             .iter()
             .map(|r| {
@@ -3167,27 +3179,103 @@ fn cmd_self_test(json: bool) -> Result<()> {
                 })
             })
             .collect();
-
+        let checks: Vec<serde_json::Value> = handshakes
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "name": c.name,
+                    "passed": c.passed,
+                    "detail": c.detail,
+                    "messages": c.messages.iter().map(|m| serde_json::json!({
+                        "type": m.msg_type,
+                        "len": m.len,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let acvp_json = acvp.as_ref().map(|r| {
+            serde_json::json!({
+                "passed": r.ok(),
+                "cases_passed": r.passed(),
+                "cases_failed": r.failed(),
+                "cases_skipped": r.skipped(),
+                "cases_via_backend": r.via_backend(),
+                "missing_files": r.missing_files,
+                "groups": r.groups,
+            })
+        });
         let output = serde_json::json!({
-            "fips_self_test": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "passed": passed,
+            "backend": report.backend,
+            "module_state": format!("{}", report.module_state),
+            "timestamp": report.timestamp,
+            "self_tests": {
                 "passed": report.passed,
-                "module_state": format!("{}", report.module_state),
-                "backend": report.backend,
-                "timestamp": report.timestamp,
                 "duration_us": report.duration.as_micros() as u64,
-                "tests": json_results,
-            }
+                "tests": tests,
+            },
+            "handshake_checks": {
+                "passed": handshakes_ok,
+                "checks": checks,
+            },
+            "nist_acvp": acvp_json,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
-        // Human-readable report
+        println!(
+            "DyberVPN {} cryptographic self-test",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("Backend: {}", backend.name());
+        println!("Not a FIPS 140-3 validated module; the tests follow its structure.\n");
         println!("{}", report);
+
+        println!("Handshake checks (in memory, real wire messages)");
+        for c in &handshakes {
+            println!("  [{}] {}", if c.passed { "PASS" } else { "FAIL" }, c.name);
+            println!("         {}", c.detail);
+        }
+
+        match &acvp {
+            None => println!(
+                "\nNIST ACVP vectors: not run (fetch them with scripts/fetch-acvp-vectors.sh, then pass --acvp-dir)"
+            ),
+            Some(r) => {
+                println!("\nNIST ACVP vectors from {}", acvp_dir.unwrap_or(Path::new("")).display());
+                for g in r.groups.iter().filter(|g| g.skip_reason.is_none()) {
+                    let status = if g.failed == 0 { "PASS" } else { "FAIL" };
+                    println!(
+                        "  [{}] {:<52} {:>3}/{:<3} ({} via backend)",
+                        status,
+                        g.description,
+                        g.passed,
+                        g.passed + g.failed,
+                        g.via_backend
+                    );
+                    for f in &g.failures {
+                        println!("         tc {}: {}", f.tc_id, f.detail);
+                    }
+                }
+                for m in &r.missing_files {
+                    println!("  [FAIL] missing {}", m);
+                }
+                println!(
+                    "  {} passed, {} failed, {} skipped (other parameter sets / HashML-DSA); {} also through the DyberVPN backend",
+                    r.passed(),
+                    r.failed(),
+                    r.skipped(),
+                    r.via_backend()
+                );
+            }
+        }
+        println!("\nOverall: {}", if passed { "PASS" } else { "FAIL" });
     }
 
-    if report.passed {
+    if passed {
         Ok(())
     } else {
-        anyhow::bail!("FIPS 140-3 self-tests FAILED")
+        anyhow::bail!("cryptographic self-test FAILED")
     }
 }
 

@@ -339,25 +339,25 @@ impl Daemon {
         let backend = dybervpn_protocol::select_backend();
         let fips_report = dybervpn_protocol::fips::run_power_on_self_tests(backend.as_ref());
         if !fips_report.passed {
-            tracing::error!("FIPS 140-3 self-tests FAILED — refusing to start");
+            tracing::error!("cryptographic self-tests FAILED — refusing to start");
             for result in &fips_report.results {
                 if !result.passed {
                     tracing::error!("  FAILED: {} — {:?}", result.name, result.error);
                 }
             }
             return Err(TunnelError::Config(
-                "FIPS 140-3 cryptographic self-tests failed. Module cannot start.".to_string(),
+                "cryptographic self-tests failed; refusing to start".to_string(),
             ));
         }
         tracing::info!(
-            "FIPS 140-3 self-tests passed ({} tests in {:.2?})",
+            "cryptographic self-tests passed ({} tests in {:.2?})",
             fips_report.results.len(),
             fips_report.duration
         );
         self.audit.log_admin_action(
             EventType::DaemonStarted,
             &format!(
-                "FIPS 140-3 POST passed: {} tests in {:.2?}",
+                "cryptographic self-tests passed: {} tests in {:.2?}",
                 fips_report.results.len(),
                 fips_report.duration
             ),

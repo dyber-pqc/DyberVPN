@@ -4,8 +4,8 @@
 |---|---|
 | **Scope** | `main` at `943cf50` (v0.2.0): the `boringtun` handshake fork, `dybervpn-protocol`, `dybervpn-tunnel` (daemon, enrollment, policy, revocation, audit, connector), `dybervpn-broker`, `dybervpn-cli`, the Tauri desktop app, and the CI/CD and deployment files |
 | **Method** | Manual review in five areas (handshake cryptography, data plane and daemon, broker and CLI, desktop app, CI/CD and deployment). Every finding marked **Fixed** has a regression test or a check that reproduces the attack, run before the fix was accepted. |
-| **Verification** | Linux CI replica (Rust 1.101 in Docker): `fmt`, `clippy` with the CI flags, release build, all tests, doctests, docs. Windows: native build and tests. Desktop: `clippy -D warnings`, unit tests, `vite build`, `npm audit` and a browser check of the UI. |
-| **Status** | All fixes are uncommitted working-tree changes; nothing has been pushed. |
+| **Verification** | Linux CI replica (Rust 1.101 in Docker): `fmt`, `clippy` with the CI flags, release build, all tests, doctests, docs. Windows: native build and tests. Desktop: `clippy -D warnings`, unit tests, `vite build`, `npm audit` and a browser check of the UI. Cryptography: all 225 NIST ACVP ML-KEM-768 and ML-DSA-65 cases, and in-memory handshake, downgrade and tamper checks (see [verifying-cryptography.md](verifying-cryptography.md)). |
+| **Status** | Committed on branch `security-audit-2026-12` ([PR #25](https://github.com/dyber-pqc/DyberVPN/pull/25)); not yet merged. |
 
 Earlier fixes (`C*`, `H*`, `M*` IDs) are from the previous audit. Where this audit found one incomplete, the finding below says so.
 
@@ -15,12 +15,12 @@ Earlier fixes (`C*`, `H*`, `M*` IDs) are from the previous audit. Where this aud
 |---|---|---|---|---|
 | Critical | 2 | 2 | – | – |
 | High | 14 | 12 | 2 | – |
-| Medium | 25 | 23 | 2 | – |
-| Low | 19 | 15 | 1 | 3 |
+| Medium | 26 | 24 | 2 | – |
+| Low | 20 | 17 | 1 | 2 |
 | Info | 4 | 1 | 1 | 2 |
-| **Total** | **64** | **53** | **6** | **5** |
+| **Total** | **66** | **56** | **6** | **4** |
 
-"Low/Med" findings are counted as Low. All five open findings are Low or Info.
+"Low/Med" findings are counted as Low. All four open findings are Low or Info.
 
 Counts are per reported ID. These issues were reported independently by two reviewers, so they appear twice:
 
@@ -49,9 +49,11 @@ The most serious problems, all fixed except where noted:
 | CRYPTO-4 | Low/Med | A delayed response to the previous initiation installed a broken PQ session. | **Fixed** | Pending ML-KEM states are kept per initiation index (at most 2) and removed only after the classic response authenticates. A forged response no longer consumes them. Tests: `*_delayed_response_to_previous_init_completes`, `forged_pq_response_does_not_consume_pending_state`. |
 | CRYPTO-5 | Low | `MlDsaKeyPair::from_secret_key_bytes` returned the wrong public key: the tail of the secret key. | **Fixed** | The public key is now recomputed from the FIPS 204 expanded key (`CryptoBackend::mldsa_public_from_secret`). Test: `test_mldsa_public_key_derived_from_secret_key`. |
 | CRYPTO-6 | Low | ML-DSA uses an empty context string for every purpose, and `from_expanded` may panic on a malformed key. | Open | Adding domain-separation contexts changes the wire format and needs a protocol version bump. A malformed key now fails when the config loads, not mid-handshake. |
-| CRYPTO-7 | Low | The FIPS self-tests are largely decorative: round-trips instead of KATs, module state never checked, no data-plane algorithm coverage. | Open | Needs real ACVP vectors and gating of every backend call on `is_operational()`. Do not claim FIPS 140-3 conformance until this is done. |
+| CRYPTO-7 | Low | The FIPS self-tests are largely decorative: round-trips instead of KATs, module state never checked, no data-plane algorithm coverage. | **Fixed** | The self-test now runs known-answer tests taken from NIST ACVP test cases (ML-KEM-768, ML-DSA-65) and from RFCs (X25519, Ed25519, HKDF, ChaCha20-Poly1305, BLAKE2s/HMAC-BLAKE2s). `select_backend()` runs it once and its backend refuses every call while the module is in the error state. `dybervpn self-test --acvp-dir` and the `nist_acvp` test run all 225 relevant NIST ACVP cases; CI runs them on three platforms (`crypto-verification.yml`). Test `embedded_self_test_vectors_are_nist_test_cases` proves the compiled-in vectors are NIST's. The module is still not FIPS 140-3 validated. |
 | CRYPTO-8 | Low | Secrets in `Debug` output, no zeroization, ephemeral ML-KEM state outliving `clear_all`. | Partly fixed | `Debug` output redacts chaining keys, hashes, PSKs and PQ shared secrets (test `debug_output_redacts_secrets`), and `clear_all` drops pending PQ state. Zeroization is still open. |
-| CRYPTO-9 | Info | Unused static `pq_private_key` and Ed25519 key, and misleading documentation. | Open | Documentation clean-up. |
+| CRYPTO-9 | Info | Unused static `pq_private_key` and Ed25519 key, and misleading documentation. | Open | Documentation clean-up. The handshake description in `security-model.md` is now correct (CRYPTO-11); the unused keys remain. |
+| CRYPTO-10 | Low | The FIPS 203 input checks were missing: `ml-kem` 0.2 does not check that an encapsulation key's coefficients are reduced (§7.2) or that a decapsulation key's embedded hash matches (§7.3). The responder encapsulates to a key taken from the network. | **Fixed** | Both checks run in the backend before `mlkem_encaps` and `mlkem_decaps` (`fips203.rs`). Tests: NIST ACVP key-check cases through the backend; `ml_kem_crate_alone_accepts_nist_invalid_ek` shows the crate alone accepts NIST's invalid key. |
+| CRYPTO-11 | Medium | False compliance claims. The README, desktop app, `dybervpn version` and docs called DyberVPN "CNSA 2.0 aligned" and said its KDF was HKDF-SHA256 (FIPS 198-1), its self-tests "FIPS 140-3", and its hybrid mode Ed25519-authenticated. The handshake KDF is HMAC-BLAKE2s, hybrid mode authenticates with X25519 static keys only, and CNSA 2.0 needs ML-KEM-1024, ML-DSA-87, AES-256 and SHA-384. | **Fixed** | Claims corrected everywhere. The desktop app shows a CNSA 2.0 gap analysis; `security-model.md` has a gap table and a correct handshake description; `verifying-cryptography.md` lists what is and is not claimed. |
 | X-1 | High | Unauthenticated endpoint hijack. | **Fixed** | See TUN-2. |
 
 **Remaining design limitation.** In hybrid mode the ML-KEM ephemeral key is not authenticated. Hybrid mode therefore protects against *passive* "harvest now, decrypt later" attackers. An *active* attacker with a quantum computer could still impersonate a peer. Only PQ-only mode with ML-DSA covers that case, and it now works end to end.

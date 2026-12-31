@@ -15,14 +15,14 @@ DyberVPN is an open-source, self-hosted, post-quantum VPN and Zero Trust Network
 
 ## Status
 
-DyberVPN supports **full post-quantum authentication** with ML-DSA-65 signatures across three operating modes (classic, hybrid, pq-only), a complete **ZTNA backend** with Broker relay, Connector agents, and Client access — all with per-packet policy enforcement, key revocation, and structured audit logging — and a **cross-platform desktop client** built with Tauri. 123 tests passing across 6 crates.
+DyberVPN supports **full post-quantum authentication** with ML-DSA-65 signatures across three operating modes (classic, hybrid, pq-only), a complete **ZTNA backend** with Broker relay, Connector agents, and Client access — all with per-packet policy enforcement, key revocation, and structured audit logging — and a **cross-platform desktop client** built with Tauri.
 
 ## Features
 
 ### Core VPN
 - **Post-Quantum Security**: Hybrid ML-KEM-768 + X25519 key exchange protects against "harvest now, decrypt later" attacks
 - **PQ Authentication**: ML-DSA-65 signatures for quantum-resistant mutual authentication (pq-only mode)
-- **NIST Compliant**: Uses FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA) standardized algorithms
+- **NIST Algorithms**: FIPS 203 (ML-KEM-768) and FIPS 204 (ML-DSA-65), checked against the official NIST ACVP test vectors ([how to verify](docs/verifying-cryptography.md))
 - **WireGuard Compatible**: Data plane uses standard WireGuard encapsulation (ChaCha20-Poly1305)
 - **Self-Hosted**: Runs entirely on your infrastructure with zero external dependencies
 - **High Performance**: Built in Rust, forked from Cloudflare's BoringTun
@@ -257,7 +257,7 @@ dybervpn status                # Show tunnel status
 dybervpn check -c <config>     # Validate configuration
 dybervpn version               # Show version and crypto info
 dybervpn benchmark -i 100      # Run crypto benchmarks
-dybervpn self-test             # Run FIPS crypto self-tests
+dybervpn self-test             # Run crypto self-tests (KATs, handshakes; --acvp-dir for NIST vectors)
 dybervpn reload <interface>    # Hot-reload config and CRL
 
 # ZTNA
@@ -330,24 +330,26 @@ Benchmarks on typical hardware (release build):
 
 ## Testing
 
-All 123 tests passing across 6 crates:
-
 ```bash
 cargo test --release --all
-
-# Results:
-# boringtun:          37 passed (PQ handshake, ML-DSA auth, tunnel tests)
-# dybervpn-protocol:  15 passed + 1 doc test
-# dybervpn-tunnel:     2 passed
-# dybervpn-broker:    16 passed (ZTNA integration tests)
-# dybervpn-cli:       49 passed (CLI + enterprise feature tests)
-# dybervpn-metrics:    3 passed
 ```
 
 Key test areas:
-- **PQ-only mode**: tunnel creation, handshake initiation, full mutual ML-DSA auth, data transfer, invalid signature rejection
+- **Cryptography**: known-answer tests from NIST ACVP and RFCs, FIPS 203 key checks, and every NIST ACVP ML-KEM-768 and ML-DSA-65 case (225) when the vectors are present
+- **Handshakes**: all three modes on the wire, downgrade rejection, wrong ML-DSA keys, tampered ciphertexts, delayed and forged responses
+- **PQ-only mode**: tunnel creation, full mutual ML-DSA auth between two daemons, data transfer, invalid signature rejection
 - **ZTNA Broker**: Connector registration/heartbeat, revoked peer rejection, session stitching, policy deny, multi-connector routing, stale peer reaping, config parsing
 - **Enterprise**: Policy engine rules, CRL revocation/suspension/reinstatement, audit event logging, hot-reload
+
+### Verifying the cryptography
+
+```bash
+scripts/fetch-acvp-vectors.sh                            # NIST ACVP vectors, pinned and SHA-256 checked
+cargo test --release -p dybervpn-protocol --test nist_acvp -- --nocapture
+cargo run --release --bin dybervpn -- self-test --acvp-dir target/acvp-vectors
+```
+
+[docs/verifying-cryptography.md](docs/verifying-cryptography.md) explains each check, the wire format of every handshake mode, how to confirm the modes in a packet capture, and what DyberVPN does not claim. The `Crypto Verification` workflow runs these checks on Linux, Windows and macOS.
 
 ## Architecture
 
@@ -552,8 +554,8 @@ Full documentation: [docs/enterprise-security.md](docs/enterprise-security.md)
 
 ## Compliance
 
-- **NIST FIPS 203**: ML-KEM (Module-Lattice-Based Key-Encapsulation Mechanism)
-- **NIST FIPS 204**: ML-DSA (Module-Lattice-Based Digital Signature Algorithm)
+- **NIST FIPS 203**: ML-KEM-768, checked against all NIST ACVP ML-KEM-768 vectors, with the §7.2 / §7.3 key checks
+- **NIST FIPS 204**: ML-DSA-65, checked against all NIST ACVP ML-DSA-65 pure-signature vectors
 - **Not FIPS 140-3 validated**: the algorithms follow FIPS 203 / 204, but the crypto module has no CMVP certificate
 - **CNSA 2.0**: not met yet; see the [gap analysis](docs/security-model.md#cnsa-20-gap-analysis)
 - **SOC 2**: Structured audit logging (CC6.1, CC6.2, CC6.3, CC7.2)

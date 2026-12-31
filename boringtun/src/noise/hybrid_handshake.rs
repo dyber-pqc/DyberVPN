@@ -28,7 +28,7 @@ pub const MLDSA_SIGNATURE_SIZE: usize = 3309;
 
 /// Extended handshake message types for DyberVPN
 /// These use message type 5+ to avoid conflicts with standard WireGuard (1-4)
-pub const HANDSHAKE_INIT_PQ: u32 = 5; // Hybrid mode (ML-KEM only, Ed25519 auth)
+pub const HANDSHAKE_INIT_PQ: u32 = 5; // Hybrid mode (ML-KEM-768 + X25519; X25519 static-key auth)
 pub const HANDSHAKE_RESP_PQ: u32 = 6; // Hybrid mode response
 pub const HANDSHAKE_INIT_PQ_AUTH: u32 = 7; // PQ-only mode (ML-KEM + ML-DSA auth)
 pub const HANDSHAKE_RESP_PQ_AUTH: u32 = 8; // PQ-only mode response
