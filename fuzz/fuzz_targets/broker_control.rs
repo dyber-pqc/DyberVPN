@@ -63,7 +63,8 @@ fuzz_target!(|data: &[u8]| {
     conn.set_write_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let payload = if wants_challenge(stream) {
-        let nonce = request_challenge(&mut conn).expect("the Broker answers Hello with a Challenge");
+        let nonce =
+            request_challenge(&mut conn).expect("the Broker answers Hello with a Challenge");
         substitute_registration(stream, &nonce)
     } else {
         substitute_registration(stream, &[0u8; 32])
