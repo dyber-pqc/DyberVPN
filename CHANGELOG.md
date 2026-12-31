@@ -35,6 +35,15 @@ defaults, so read "Upgrading from 0.3" first.
   0 disables), like the tunnel daemon.
 - `dybervpn genkey` and `init` no longer print an Ed25519 key pair; no mode
   ever used it.
+- **Static ML-KEM keys are gone** (CRYPTO-9). Hybrid and pq-only handshakes
+  have always generated a fresh ML-KEM-768 key pair per handshake, so
+  `pq_private_key`, `pq_public_key`, `broker_pq_public_key` and `[broker]
+  pq_private_key` were never used. 0.4 no longer generates or needs them.
+  Configs that still have them load; `up`, `check`, `connect` and reload log
+  one warning naming the lines you can delete. A 0.3 node cannot be
+  configured for a 0.4 peer (0.3 requires the peer's `pq_public_key`), and
+  enrollment between 0.3 and 0.4 fails, which is one more reason to upgrade
+  every node together.
 
 ### Security
 
@@ -63,6 +72,13 @@ defaults, so read "Upgrading from 0.3" first.
 - IP forwarding is opt-in (TUN-17); see "Upgrading from 0.3".
 - The daemon, `dybervpn broker`, `dybervpn check` and the enrollment API refuse
   the keys that were published in the project's git history (CICD-5).
+- The desktop app's kill switch, DNS leak protection, always-on and lockdown
+  settings are enforced (DESK-1). Before, they were saved but did nothing.
+  The CLI enforces them through the OS firewall: an nftables table on Linux,
+  Windows Filtering Platform filters on Windows and a pf anchor on macOS. A
+  tunnel is shown as connected only once the CLI confirms every requested
+  protection. A tunnel that crashes keeps blocking (fail closed) until it
+  reconnects or is disconnected. See docs/network-protection.md.
 
 ### Added
 
@@ -70,6 +86,16 @@ defaults, so read "Upgrading from 0.3" first.
 - `[enrollment] tls_cert`, `tls_key` and `insecure`; `dybervpn up --insecure`.
 - `[interface] forwarding`.
 - `[broker] key_max_age_hours`.
+- Network protection for client tunnels: `dybervpn up --kill-switch
+  --dns-leak-protection --allow-lan`, the matching `[protection]` config
+  section, and `dybervpn lockdown enable|disable|status|restore`, which blocks
+  all traffic outside DyberVPN tunnels even with no tunnel connected, across
+  reboots. `dybervpn up` prints a `DYBERVPN_READY` line listing the
+  protections in force.
+- Desktop: an Allow LAN setting; always-on reconnects a dropped tunnel with
+  backoff, connects the last-used tunnel at launch and, on Windows, starts the
+  app at sign-in; protections left by a crashed tunnel are listed in Settings
+  with a button to remove them.
 - `"pq-only"` is accepted as a spelling of `"pqonly"`.
 - Windows installers can be Authenticode-signed with an EV certificate on a
   YubiKey: `scripts/windows-sign.ps1` and `scripts/build-desktop-windows.ps1`.
@@ -78,7 +104,12 @@ defaults, so read "Upgrading from 0.3" first.
 ### Changed
 
 - `dybervpn genkey`, `init` and `enroll` produce pq-only configurations, and
-  the example configs are pq-only.
+  the example configs are pq-only. The desktop app defaults to pq-only too, and
+  its peer details show the peer's ML-DSA key.
+- Enrollment API: a `pq_public_key` in the request is ignored (0.3 clients
+  still send it), and the response no longer has `server_pq_public_key`.
+- Connector control protocol v2: `Register` no longer carries
+  `pq_public_key`. A Broker ignores the field from a 0.3 connector.
 - The NIST ACVP runner sends ML-DSA vectors with non-empty contexts through
   DyberVPN's own crypto backend as well.
 - Documentation no longer says that classic and hybrid mode authenticate with
@@ -96,6 +127,12 @@ defaults, so read "Upgrading from 0.3" first.
   and so on). Update dashboards or alerts that used the doubled names.
 - `dybervpn init` wrote `allowed_ips` as a list, which the config parser
   rejected.
+- `dybervpn status` always said `mode: hybrid`. It now shows the mode the
+  tunnel was started with, or `unknown` for a tunnel started by 0.3.
+- macOS: the tunnel's utun name is read from the kernel instead of computed,
+  which went wrong for unit 0.
+- The fuzz workflow's `cargo fetch --locked` failed because `fuzz/Cargo.lock`
+  lacked the rustls packages.
 
 ### Planned
 
