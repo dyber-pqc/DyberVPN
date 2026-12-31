@@ -95,7 +95,6 @@ name = "boringtun"
 version = "0.1.0"
 dependencies = [
  "aead",
- "base64 0.23.1",
  "blake2",
  "chacha20poly1305",
  "dybervpn-protocol",
@@ -357,7 +356,6 @@ name = "dybervpn-broker"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "boringtun",
  "dashmap",
  "dybervpn-protocol",
@@ -428,7 +426,6 @@ name = "dybervpn-tunnel"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "boringtun",
  "chrono",
  "dybervpn-protocol",
