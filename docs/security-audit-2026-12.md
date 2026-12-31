@@ -16,11 +16,11 @@ Earlier fixes (`C*`, `H*`, `M*` IDs) are from the previous audit. Where this aud
 | Critical | 2 | 2 | – | – |
 | High | 14 | 12 | 2 | – |
 | Medium | 26 | 24 | 2 | – |
-| Low | 20 | 17 | 1 | 2 |
+| Low | 20 | 17 | 2 | 1 |
 | Info | 4 | 1 | 1 | 2 |
-| **Total** | **66** | **56** | **6** | **4** |
+| **Total** | **66** | **56** | **7** | **3** |
 
-"Low/Med" findings are counted as Low. All four open findings are Low or Info.
+"Low/Med" findings are counted as Low. All three open findings are Low or Info.
 
 Counts are per reported ID. These issues were reported independently by two reviewers, so they appear twice:
 
@@ -48,7 +48,7 @@ The most serious problems, all fixed except where noted:
 | CRYPTO-3 | Medium | PQ-only mode could not work: the daemon dropped types 7/8, and enrollment produced no ML-DSA keys. | **Fixed** | The daemon routes types 5/7 by static key (TUN-3). The enrollment template has ML-DSA slots, and the server checks its ML-DSA public key by test signature before handing it out. `dybervpn enroll` writes the client's ML-DSA key. An end-to-end PQ-only enrollment test runs over loopback. |
 | CRYPTO-4 | Low/Med | A delayed response to the previous initiation installed a broken PQ session. | **Fixed** | Pending ML-KEM states are kept per initiation index (at most 2) and removed only after the classic response authenticates. A forged response no longer consumes them. Tests: `*_delayed_response_to_previous_init_completes`, `forged_pq_response_does_not_consume_pending_state`. |
 | CRYPTO-5 | Low | `MlDsaKeyPair::from_secret_key_bytes` returned the wrong public key: the tail of the secret key. | **Fixed** | The public key is now recomputed from the FIPS 204 expanded key (`CryptoBackend::mldsa_public_from_secret`). Test: `test_mldsa_public_key_derived_from_secret_key`. |
-| CRYPTO-6 | Low | ML-DSA uses an empty context string for every purpose, and `from_expanded` may panic on a malformed key. | Open | Adding domain-separation contexts changes the wire format and needs a protocol version bump. A malformed key now fails when the config loads, not mid-handshake. |
+| CRYPTO-6 | Low | ML-DSA uses an empty context string for every purpose, and `from_expanded` may panic on a malformed key. | Partly fixed | A malformed secret key is now rejected with an error when the config loads instead of panicking in `from_expanded` (found by the `pq_kem_dsa` fuzz target; test `test_mldsa_malformed_secret_key_is_an_error`). Adding domain-separation contexts changes the wire format and needs a protocol version bump, so that part is open. |
 | CRYPTO-7 | Low | The FIPS self-tests are largely decorative: round-trips instead of KATs, module state never checked, no data-plane algorithm coverage. | **Fixed** | The self-test now runs known-answer tests taken from NIST ACVP test cases (ML-KEM-768, ML-DSA-65) and from RFCs (X25519, Ed25519, HKDF, ChaCha20-Poly1305, BLAKE2s/HMAC-BLAKE2s). `select_backend()` runs it once and its backend refuses every call while the module is in the error state. `dybervpn self-test --acvp-dir` and the `nist_acvp` test run all 225 relevant NIST ACVP cases; CI runs them on three platforms (`crypto-verification.yml`). Test `embedded_self_test_vectors_are_nist_test_cases` proves the compiled-in vectors are NIST's. The module is still not FIPS 140-3 validated. |
 | CRYPTO-8 | Low | Secrets in `Debug` output, no zeroization, ephemeral ML-KEM state outliving `clear_all`. | Partly fixed | `Debug` output redacts chaining keys, hashes, PSKs and PQ shared secrets (test `debug_output_redacts_secrets`), and `clear_all` drops pending PQ state. Zeroization is still open. |
 | CRYPTO-9 | Info | Unused static `pq_private_key` and Ed25519 key, and misleading documentation. | Open | Documentation clean-up. The handshake description in `security-model.md` is now correct (CRYPTO-11); the unused keys remain. |

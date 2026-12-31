@@ -271,6 +271,10 @@ impl CryptoBackend for SoftwareBackend {
             return Err(CryptoError::Signing("Invalid secret key size".into()));
         }
 
+        if !mldsa_expanded_key_well_formed(sk_bytes) {
+            return Err(CryptoError::Signing("Malformed ML-DSA secret key".into()));
+        }
+
         // Convert bytes to ExpandedSigningKey and create SigningKey
         let sk_array: ml_dsa::ExpandedSigningKey<MlDsa65> = sk_bytes
             .try_into()
@@ -293,6 +297,11 @@ impl CryptoBackend for SoftwareBackend {
         let sk_bytes = secret_key.as_bytes();
         if sk_bytes.len() != mldsa65::SECRET_KEY_SIZE {
             return Err(CryptoError::KeyGeneration("Invalid secret key size".into()));
+        }
+        if !mldsa_expanded_key_well_formed(sk_bytes) {
+            return Err(CryptoError::KeyGeneration(
+                "Malformed ML-DSA secret key".into(),
+            ));
         }
         let sk_array: ml_dsa::ExpandedSigningKey<MlDsa65> = sk_bytes
             .try_into()
@@ -369,6 +378,19 @@ impl CryptoBackend for SoftwareBackend {
     }
 }
 
+/// Bytes 128..1536 of an expanded ML-DSA-65 secret key (FIPS 204 skEncode:
+/// rho 32 | K 32 | tr 64 | s1 5x128 | s2 6x128 | t0 6x416) hold s1 and s2,
+/// one coefficient per 4-bit nibble stored as `eta - c` with eta = 4. A
+/// well-formed key therefore has every such nibble in 0..=8. ml-dsa's
+/// `from_expanded` asserts this and panics on a malformed key, so callers
+/// check first (audit CRYPTO-6). The t0 part (13-bit values) has no invalid
+/// encodings.
+fn mldsa_expanded_key_well_formed(sk: &[u8]) -> bool {
+    const S1_S2: std::ops::Range<usize> = 128..128 + (5 + 6) * 128;
+    sk.len() == mldsa65::SECRET_KEY_SIZE
+        && sk[S1_S2].iter().all(|&b| (b & 0x0f) <= 8 && (b >> 4) <= 8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +459,51 @@ mod tests {
             .mldsa_verify(&pk, b"wrong message", &sig)
             .expect("verify failed");
         assert!(!invalid);
+    }
+
+    /// Regression (found by the `pq_kem_dsa` fuzz target): a secret key whose
+    /// s1/s2 nibbles are out of range used to panic inside ml-dsa's
+    /// `from_expanded`; it must be rejected with an error instead.
+    #[test]
+    fn test_mldsa_malformed_secret_key_is_an_error() {
+        let b = backend();
+        let (pk, sk) = b.mldsa_keygen().expect("keygen failed");
+        assert!(mldsa_expanded_key_well_formed(sk.as_bytes()));
+        assert_eq!(
+            b.mldsa_public_from_secret(&sk).unwrap().as_bytes(),
+            pk.as_bytes()
+        );
+
+        for (offset, value) in [
+            (128, 0x09),
+            (128, 0x90),
+            (767, 0xff),
+            (768, 0x0f),
+            (1535, 0xf0),
+        ] {
+            let mut bytes = sk.as_bytes().to_vec();
+            bytes[offset] = value;
+            let bad = MlDsaSecretKey(bytes);
+            assert!(
+                b.mldsa_public_from_secret(&bad).is_err(),
+                "offset {}",
+                offset
+            );
+            assert!(b.mldsa_sign(&bad, b"msg").is_err(), "offset {}", offset);
+        }
+
+        // Bytes outside s1/s2 have no invalid encodings.
+        for offset in [0, 127, 1536, mldsa65::SECRET_KEY_SIZE - 1] {
+            let mut bytes = sk.as_bytes().to_vec();
+            bytes[offset] = 0xff;
+            let odd = MlDsaSecretKey(bytes);
+            assert!(
+                b.mldsa_public_from_secret(&odd).is_ok(),
+                "offset {}",
+                offset
+            );
+            assert!(b.mldsa_sign(&odd, b"msg").is_ok(), "offset {}", offset);
+        }
     }
 
     #[test]
