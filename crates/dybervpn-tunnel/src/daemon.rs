@@ -147,8 +147,9 @@ pub struct Daemon {
     connector_mode: bool,
     /// Connector agent for control plane (when in connector mode)
     connector_agent: Option<ConnectorAgent>,
-    /// Kernel routes installed for the peers' allowed IPs
-    installed_routes: HashSet<(IpAddr, u8)>,
+    /// Kernel routes installed for the peers' allowed IPs, and the endpoint
+    /// bypass routes of a full tunnel; removed when the daemon is dropped
+    installed_routes: crate::routes::RouteTable,
 
     // ── Enterprise subsystems ────────────────────────────────────────
     /// Access control policy engine
@@ -235,7 +236,7 @@ impl Daemon {
             is_server,
             connector_mode,
             connector_agent: None,
-            installed_routes: HashSet::new(),
+            installed_routes: crate::routes::RouteTable::new(),
             policy: PolicyEngine::disabled(),
             revocation: RevocationEngine::disabled(),
             audit: AuditLogger::disabled(),
@@ -526,8 +527,9 @@ impl Daemon {
     // ─── Routes ──────────────────────────────────────────────────────────
 
     /// Routes the active peers need: their allowed IPs, minus the tunnel's own
-    /// subnet (which the interface address already covers).
-    fn desired_routes(&self) -> HashSet<(IpAddr, u8)> {
+    /// subnet (which the interface address already covers). The route table
+    /// turns a default route into two halves (`0.0.0.0/1` + `128.0.0.0/1`).
+    fn desired_routes(&self) -> Vec<(IpAddr, u8)> {
         self.peers
             .values()
             .flat_map(|peer| peer.allowed_ips.iter().copied())
@@ -537,76 +539,30 @@ impl Daemon {
 
     /// Bring the kernel routes in line with the active peers: withdraw routes
     /// of removed or blocked peers and add routes of new ones (TUN-4/TUN-14).
+    /// Peer endpoints that the routes would capture (full tunnel) get a host
+    /// route outside the tunnel first. See [`crate::routes`].
     fn sync_routes(&mut self) {
-        let desired = self.desired_routes();
-
-        let stale: Vec<(IpAddr, u8)> = self
-            .installed_routes
-            .difference(&desired)
-            .copied()
-            .collect();
-        for route in stale {
-            self.route_command("del", route);
-            self.installed_routes.remove(&route);
-        }
-
-        let missing: Vec<(IpAddr, u8)> = desired
-            .difference(&self.installed_routes)
-            .copied()
-            .collect();
-        for route in missing {
-            if self.route_command("add", route) {
-                self.installed_routes.insert(route);
-            }
-        }
+        self.route_command(true);
     }
 
-    /// Run `ip route <action> <cidr> dev <tun>`. Returns true if this call
-    /// added the route (`add`), or if the route is gone (`del`). A route that
-    /// already existed is not counted as ours, so it is never withdrawn.
-    fn route_command(&self, action: &str, route: (IpAddr, u8)) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let device_name = match self.tun {
-                Some(ref tun) => tun.name().to_string(),
-                None => return false,
-            };
-            let cidr = format!("{}/{}", route.0, route.1);
-            let output = std::process::Command::new("ip")
-                .args(["route", action, &cidr, "dev", &device_name])
-                .output();
-            match output {
-                Ok(o) if o.status.success() => {
-                    tracing::info!("Route {}: {} via {}", action, cidr, device_name);
-                    true
-                }
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    match action {
-                        "add" if stderr.contains("File exists") => false,
-                        "del" if stderr.contains("No such process") => true,
-                        _ => {
-                            tracing::warn!(
-                                "Failed to {} route {}: {}",
-                                action,
-                                cidr,
-                                stderr.trim()
-                            );
-                            false
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to run ip route: {}", e);
-                    false
-                }
-            }
+    /// Hand the desired routes and the peers' current endpoints to the route
+    /// table. `force` after a peer change; otherwise this is the periodic
+    /// check (at most once a second) that moves the endpoint bypass routes
+    /// after roaming and puts back ones that vanished.
+    fn route_command(&mut self, force: bool) {
+        if !force && !self.installed_routes.due() {
+            return;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (action, route);
-            false
-        }
+        let Some(tun) = self.tun.as_ref().map(|t| t.name().to_string()) else {
+            return;
+        };
+        let desired = self.desired_routes();
+        let endpoints: Vec<IpAddr> = self
+            .peers
+            .values()
+            .filter_map(|peer| peer.endpoint.map(|ep| ep.ip()))
+            .collect();
+        self.installed_routes.sync(&tun, desired, endpoints, force);
     }
 
     #[allow(dead_code)]
@@ -1875,6 +1831,7 @@ impl Daemon {
 
     fn handle_timers(&mut self, out_buf: &mut [u8]) {
         let now = Instant::now();
+        self.route_command(false);
 
         // One rate limiter serves every peer; reset its counter once per
         // second (TUN-3). Peer tunnels do not reset a shared limiter.

@@ -62,9 +62,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
+    # Routes for allowed_ips (IP Helper) and the stale-route check
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

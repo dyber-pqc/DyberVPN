@@ -28,6 +28,7 @@ pub mod firewall;
 pub mod leaked_keys;
 pub mod policy;
 pub mod revocation;
+pub mod routes;
 pub mod tunnel;
 
 // Platform-specific modules - only compile on their target
