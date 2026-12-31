@@ -1270,6 +1270,24 @@ allowed_ips = \"10.0.0.0/24\"\n";
     }
 
     fn start_server(mode: &str, token: &str) -> TestServer {
+        start_server_with(mode, token, None)
+    }
+
+    /// Self-signed certificate for localhost / 127.0.0.1 / ::1 and its key.
+    const TEST_CERT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dybervpn-tunnel/testdata/enroll-test-cert.pem"
+    );
+    const TEST_KEY: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dybervpn-tunnel/testdata/enroll-test-key.pem"
+    );
+
+    fn start_server_with(
+        mode: &str,
+        token: &str,
+        tls: Option<dybervpn_tunnel::enrollment::EnrollmentTls>,
+    ) -> TestServer {
         use dybervpn_tunnel::enrollment::{EnrollmentConfig, EnrollmentServer};
         use std::sync::atomic::AtomicBool;
 
@@ -1317,6 +1335,7 @@ allowed_ips = \"10.0.0.0/24\"\n";
             let mut server = EnrollmentServer::new(config, sd);
             // As `dybervpn up` does: pq-only clients get the server's ML-DSA key.
             server.set_server_mldsa_public_key(Some(mldsa_pub_b64));
+            server.set_tls(tls);
             server.run();
         });
         for _ in 0..200 {
@@ -1412,5 +1431,70 @@ allowed_ips = \"10.0.0.0/24\"\n";
                 assert_eq!(mode & 0o777, 0o600);
             }
         }
+    }
+
+    #[test]
+    fn e2e_enroll_over_tls_with_ca_cert() {
+        use dybervpn_tunnel::enrollment::EnrollmentTls;
+
+        let token = "e2e-tls-token-0123456789abcdef0123456789";
+        let tls = EnrollmentTls::from_pem_files(Path::new(TEST_CERT), Path::new(TEST_KEY)).unwrap();
+        let server = start_server_with("pqonly", token, Some(tls));
+        let url = format!("https://127.0.0.1:{}", server.addr.port());
+        let out = server.dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let ca = PathBuf::from(TEST_CERT);
+
+        // Without --ca-cert the self-signed certificate is not trusted.
+        let err = run(&EnrollArgs {
+            server_url: &url,
+            token,
+            name: "tls-laptop",
+            mode: "pq-only",
+            output: &out,
+            insecure: false,
+            ca_cert: None,
+            json: true,
+        })
+        .unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(
+            msg.to_lowercase().contains("certificate"),
+            "expected a certificate error: {}",
+            msg
+        );
+        assert!(!out.join("tls-laptop.toml").exists());
+
+        // Plaintext against the TLS listener fails too.
+        let plain = format!("http://127.0.0.1:{}", server.addr.port());
+        assert!(run(&EnrollArgs {
+            server_url: &plain,
+            token,
+            name: "tls-laptop",
+            mode: "pq-only",
+            output: &out,
+            insecure: true,
+            ca_cert: None,
+            json: true,
+        })
+        .is_err());
+        assert!(!out.join("tls-laptop.toml").exists());
+
+        run(&EnrollArgs {
+            server_url: &url,
+            token,
+            name: "tls-laptop",
+            mode: "pq-only",
+            output: &out,
+            insecure: false,
+            ca_cert: Some(&ca),
+            json: true,
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(out.join("tls-laptop.toml")).unwrap();
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.interface.mode, dybervpn_protocol::OperatingMode::PqOnly);
+        assert!(cfg.interface.mldsa_private_key.is_some());
+        cfg.validate().unwrap();
     }
 }

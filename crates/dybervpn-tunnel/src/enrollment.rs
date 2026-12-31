@@ -8,10 +8,20 @@
 //! (PSK). In production, this should be replaced with certificate-based auth or
 //! LDAP/SAML/OIDC integration (Phase 3).
 //!
+//! Transport security (security audit BRK-3 / DESK-2, server side):
+//! - With a PEM certificate chain and private key ([`EnrollmentTls`],
+//!   `[enrollment] tls_cert` / `tls_key`) the API speaks HTTPS (rustls with
+//!   the *ring* provider, TLS 1.2/1.3), matching the `dybervpn enroll` client.
+//! - Without TLS it speaks plaintext HTTP, which [`check_transport_security`]
+//!   allows only on a loopback address (e.g. behind a TLS-terminating reverse
+//!   proxy) unless cleartext is explicitly allowed (`[enrollment] insecure =
+//!   true` or `dybervpn up --insecure`).
+//!
 //! Hardening (security audit TUN-5/TUN-6):
 //! - Request line and header lines are capped at 8 KiB, at most 64 headers,
 //!   the body at 64 KiB, and each connection has an absolute 10 s deadline
-//!   for the whole request (not per `read()`), plus write timeouts.
+//!   for the whole request (not per `read()`, and including the TLS
+//!   handshake), plus write timeouts.
 //! - Connections are served by at most 8 concurrent workers; excess
 //!   connections get an immediate 503.
 //! - The bearer token is compared in constant time and checked as soon as
@@ -29,6 +39,8 @@
 //!     enabled = true
 //!     listen = "0.0.0.0:8443"
 //!     token = "your-secret-enrollment-token"
+//!     tls_cert = "/etc/dybervpn/enroll-fullchain.pem"
+//!     tls_key = "/etc/dybervpn/enroll-key.pem"
 //!
 //!   Client request:
 //!     curl -X POST https://server:8443/enroll \
@@ -682,14 +694,15 @@ impl Default for Limits {
     }
 }
 
-/// A reader enforcing an absolute deadline across all reads (a per-`read()`
-/// timeout lets a slowloris client trickle bytes forever).
-struct DeadlineReader {
+/// A socket enforcing an absolute deadline across all reads (a per-`read()`
+/// timeout lets a slowloris client trickle bytes forever). TLS reads go
+/// through it too, so the deadline covers the handshake.
+struct DeadlineSocket {
     stream: TcpStream,
     deadline: Instant,
 }
 
-impl Read for DeadlineReader {
+impl Read for DeadlineSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -701,6 +714,191 @@ impl Read for DeadlineReader {
         self.stream.set_read_timeout(Some(remaining))?;
         self.stream.read(buf)
     }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// One client connection: plaintext HTTP, or HTTPS.
+enum Transport {
+    Plain(DeadlineSocket),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, DeadlineSocket>>),
+}
+
+impl Transport {
+    fn socket_mut(&mut self) -> &mut DeadlineSocket {
+        match self {
+            Transport::Plain(s) => s,
+            Transport::Tls(t) => &mut t.sock,
+        }
+    }
+
+    /// End the response: TLS `close_notify`, then a TCP half-close.
+    fn finish(&mut self) {
+        if let Transport::Tls(t) = self {
+            t.conn.send_close_notify();
+            let _ = t.flush();
+        }
+        let _ = self.socket_mut().stream.shutdown(Shutdown::Write);
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.read(buf),
+            Transport::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.write(buf),
+            Transport::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Plain(s) => s.flush(),
+            Transport::Tls(t) => t.flush(),
+        }
+    }
+}
+
+// ─── TLS ────────────────────────────────────────────────────────────────────
+
+/// Largest certificate-chain or private-key PEM file accepted.
+const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
+
+/// TLS server identity of the enrollment API: a certificate chain and its
+/// private key, both PEM.
+#[derive(Clone)]
+pub struct EnrollmentTls {
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl std::fmt::Debug for EnrollmentTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnrollmentTls { .. }")
+    }
+}
+
+impl EnrollmentTls {
+    /// Build from PEM data: `cert_chain_pem` holds the server certificate
+    /// first, then any intermediates; `private_key_pem` its key (PKCS#8,
+    /// PKCS#1 or SEC1). Fails if the key does not match the certificate.
+    pub fn from_pem(cert_chain_pem: &[u8], private_key_pem: &[u8]) -> Result<Self, String> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs = CertificateDer::pem_slice_iter(cert_chain_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid PEM in the certificate chain: {:?}", e))?;
+        if certs.is_empty() {
+            return Err(
+                "no PEM certificate (-----BEGIN CERTIFICATE-----) in the certificate chain"
+                    .to_string(),
+            );
+        }
+        let key = PrivateKeyDer::from_pem_slice(private_key_pem)
+            .map_err(|e| format!("no usable PEM private key: {:?}", e))?;
+
+        // The same provider as the `dybervpn enroll` client: *ring* is
+        // deprecated upstream only because it lacks the hybrid X25519MLKEM768
+        // key exchange, and the aws-lc-rs provider that has it breaks the
+        // musl / aarch64 cross builds. The channel carries the bearer token
+        // and public keys (client private keys never leave the client).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol versions: {}", e))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("the certificate and private key cannot be used: {}", e))?;
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    /// Load the certificate chain and private key from PEM files.
+    pub fn from_pem_files(cert_chain: &Path, private_key: &Path) -> Result<Self, String> {
+        let certs = read_pem_file(cert_chain)?;
+        let key = read_pem_file(private_key)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(private_key) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    tracing::warn!(
+                        "Enrollment TLS private key {} is readable by other users; \
+                         chmod 600 it",
+                        private_key.display()
+                    );
+                }
+            }
+        }
+        Self::from_pem(&certs, &key).map_err(|e| {
+            format!(
+                "{} / {}: {}",
+                cert_chain.display(),
+                private_key.display(),
+                e
+            )
+        })
+    }
+}
+
+fn read_pem_file(path: &Path) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_PEM_FILE_BYTES + 1).read_to_end(&mut data))
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    if data.len() as u64 > MAX_PEM_FILE_BYTES {
+        return Err(format!("{} is too large for a PEM file", path.display()));
+    }
+    Ok(data)
+}
+
+/// Whether `ip` is a loopback address (including `::ffff:127.0.0.0/104`).
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+/// Refuse plaintext HTTP on anything but a loopback address unless the
+/// operator allowed it explicitly: the bearer token and the issued configs
+/// would cross the network unencrypted (BRK-3 / DESK-2).
+pub fn check_transport_security(
+    listen: SocketAddr,
+    tls: bool,
+    allow_insecure: bool,
+) -> Result<(), String> {
+    if tls || allow_insecure || is_loopback(listen.ip()) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to serve the enrollment API over plaintext HTTP on {}: the token and the \
+         issued configs would be sent in the clear. Set tls_cert and tls_key (PEM) in \
+         [enrollment], or listen on a loopback address behind a TLS-terminating reverse \
+         proxy, or allow cleartext explicitly with `insecure = true` in [enrollment] (or \
+         `dybervpn up --insecure`)",
+        listen
+    ))
 }
 
 /// Why reading a request stopped.
@@ -812,8 +1010,8 @@ fn status_text(status: u16) -> &'static str {
 }
 
 /// Write a complete HTTP response.
-fn write_response(
-    stream: &mut TcpStream,
+fn write_response<W: Write>(
+    stream: &mut W,
     status: u16,
     body: &str,
     retry_after: Option<u64>,
@@ -838,8 +1036,13 @@ fn write_response(
 }
 
 /// Reject a connection straight from the accept loop, without reading the
-/// request and without blocking.
-fn reject_fast(mut stream: TcpStream, status: u16, msg: &str, retry_after: Option<u64>) {
+/// request and without blocking. A TLS listener just closes it: a plaintext
+/// answer would only confuse a TLS client.
+fn reject_fast(mut stream: TcpStream, tls: bool, status: u16, msg: &str, retry_after: Option<u64>) {
+    if tls {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let _ = write_response(&mut stream, status, &error_body(msg), retry_after);
@@ -882,6 +1085,10 @@ pub struct EnrollmentServer {
     /// Maximum number of API-enrolled peers in the server config.
     max_enrollments: usize,
     limits: Limits,
+    /// HTTPS identity; `None` serves plaintext HTTP
+    tls: Option<EnrollmentTls>,
+    /// Serve plaintext HTTP on a non-loopback address
+    allow_insecure: bool,
 }
 
 impl EnrollmentServer {
@@ -895,7 +1102,21 @@ impl EnrollmentServer {
             server_mldsa_public_key: None,
             max_enrollments: DEFAULT_MAX_ENROLLMENTS,
             limits: Limits::default(),
+            tls: None,
+            allow_insecure: false,
         }
+    }
+
+    /// Serve HTTPS with this certificate chain and key (`None`: plaintext
+    /// HTTP, see [`check_transport_security`]).
+    pub fn set_tls(&mut self, tls: Option<EnrollmentTls>) {
+        self.tls = tls;
+    }
+
+    /// Allow plaintext HTTP on a non-loopback listen address. The token and
+    /// the issued configs then cross the network unencrypted.
+    pub fn set_allow_insecure(&mut self, allow: bool) {
+        self.allow_insecure = allow;
     }
 
     /// Attach an audit logger so enrollment decisions are recorded (M5).
@@ -927,24 +1148,43 @@ impl EnrollmentServer {
         self.limits = limits;
     }
 
-    /// Run the enrollment server (blocking — call from a dedicated thread)
+    /// Run the enrollment server (blocking — call from a dedicated thread).
+    /// Errors that stop it from starting are logged; see [`Self::try_run`].
     pub fn run(&mut self) {
-        let listener = match TcpListener::bind(self.config.listen_addr) {
-            Ok(l) => {
-                tracing::info!("Enrollment API listening on {}", self.config.listen_addr);
-                l
-            }
-            Err(e) => {
-                tracing::error!("Failed to bind enrollment API: {}", e);
-                return;
-            }
-        };
+        if let Err(e) = self.try_run() {
+            tracing::error!("Enrollment API not started: {}", e);
+        }
+    }
+
+    /// Run the enrollment server until the shutdown flag is set (blocking).
+    ///
+    /// Fails without binding if the server would speak plaintext HTTP on a
+    /// non-loopback address without [`Self::set_allow_insecure`], or if the
+    /// listen address cannot be bound.
+    pub fn try_run(&mut self) -> Result<(), String> {
+        let addr = self.config.listen_addr;
+        check_transport_security(addr, self.tls.is_some(), self.allow_insecure)?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("cannot bind the enrollment API to {}: {}", addr, e))?;
+        if self.tls.is_some() {
+            tracing::info!("Enrollment API listening on https://{}", addr);
+        } else if is_loopback(addr.ip()) {
+            tracing::info!(
+                "Enrollment API listening on http://{} (plaintext, loopback only)",
+                addr
+            );
+        } else {
+            tracing::warn!(
+                "Enrollment API listening on http://{} over PLAINTEXT HTTP (insecure = true): \
+                 the token and issued configs are sent in the clear",
+                addr
+            );
+        }
 
         // Non-blocking so we can check the shutdown flag
-        if let Err(e) = listener.set_nonblocking(true) {
-            tracing::error!("Enrollment API: cannot set non-blocking listener: {}", e);
-            return;
-        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("cannot set a non-blocking listener: {}", e))?;
 
         if self.config.token.is_empty() {
             tracing::error!("Enrollment token is empty — all authenticated requests will fail");
@@ -963,7 +1203,9 @@ impl EnrollmentServer {
             limits: self.limits,
             limiter: Mutex::new(AuthLimiter::default()),
             config_mutex: Mutex::new(()),
+            tls: self.tls.clone(),
         });
+        let tls = inner.tls.is_some();
         let active = Arc::new(AtomicUsize::new(0));
 
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -976,6 +1218,7 @@ impl EnrollmentServer {
                     if let Some(remaining) = locked {
                         reject_fast(
                             stream,
+                            tls,
                             429,
                             "too many failed authentication attempts",
                             Some(remaining.as_secs().max(1)),
@@ -986,7 +1229,7 @@ impl EnrollmentServer {
                     // Bounded worker pool: excess connections get 503 now.
                     if active.load(Ordering::Acquire) >= inner.limits.max_concurrent {
                         tracing::warn!("Enrollment API busy; rejecting connection from {}", addr);
-                        reject_fast(stream, 503, "server busy, retry later", Some(1));
+                        reject_fast(stream, tls, 503, "server busy, retry later", Some(1));
                         continue;
                     }
                     active.fetch_add(1, Ordering::AcqRel);
@@ -1015,6 +1258,7 @@ impl EnrollmentServer {
         }
 
         tracing::info!("Enrollment API shutting down");
+        Ok(())
     }
 }
 
@@ -1030,6 +1274,8 @@ struct Inner {
     /// Serializes config modifications within this process (the lock file
     /// serializes them across processes).
     config_mutex: Mutex<()>,
+    /// HTTPS identity; `None` serves plaintext HTTP
+    tls: Option<EnrollmentTls>,
 }
 
 /// Parameters of the client config template.
@@ -1143,15 +1389,20 @@ impl Inner {
             tracing::warn!("Enrollment: set write timeout for {}: {}", addr, e);
             return;
         }
-        let mut writer = match stream.try_clone() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Enrollment: clone stream for {}: {}", addr, e);
-                return;
-            }
-        };
         let deadline = Instant::now() + self.limits.deadline;
-        let mut reader = BufReader::new(DeadlineReader { stream, deadline });
+        let socket = DeadlineSocket { stream, deadline };
+        let transport = match &self.tls {
+            None => Transport::Plain(socket),
+            Some(tls) => match rustls::ServerConnection::new(Arc::clone(&tls.config)) {
+                Ok(conn) => Transport::Tls(Box::new(rustls::StreamOwned::new(conn, socket))),
+                Err(e) => {
+                    tracing::warn!("Enrollment: TLS setup for {}: {}", addr, e);
+                    return;
+                }
+            },
+        };
+        // The TLS handshake runs on the first read, under the deadline.
+        let mut reader = BufReader::new(transport);
 
         let (status, body, retry_after) = match self.read_request(&mut reader, addr) {
             Ok((route, body)) => {
@@ -1174,15 +1425,15 @@ impl Inner {
             }
         };
 
-        if let Err(e) = write_response(&mut writer, status, &body, retry_after) {
+        if let Err(e) = write_response(reader.get_mut(), status, &body, retry_after) {
             tracing::debug!("Enrollment: write response to {}: {}", addr, e);
         }
 
         // Half-close, then discard whatever the client still sends (bounded
         // in time and size) so the close doesn't reset the reply.
-        let _ = writer.shutdown(Shutdown::Write);
+        reader.get_mut().finish();
         let drain_deadline = deadline.min(Instant::now() + DRAIN_TIMEOUT);
-        reader.get_mut().deadline = drain_deadline;
+        reader.get_mut().socket_mut().deadline = drain_deadline;
         let mut sink = [0u8; 4096];
         let mut drained = 0usize;
         while drained < MAX_DRAIN {
@@ -1693,6 +1944,7 @@ pub fn fuzz_handle_request(
         limits: Limits::default(),
         limiter: Mutex::new(AuthLimiter::default()),
         config_mutex: Mutex::new(()),
+        tls: None,
     };
     let mut reader = io::Cursor::new(request);
     match inner.read_request(&mut reader, peer) {
@@ -2794,5 +3046,206 @@ mod tests {
         assert_eq!(status, 429);
         let (status, _) = http_request(srv.addr, "GET", "/health", None, None);
         assert_eq!(status, 429);
+    }
+
+    // ─── TLS (BRK-3 / DESK-2) ───────────────────────────────────────────
+
+    /// Self-signed test certificate for localhost / 127.0.0.1 / ::1.
+    const TEST_CERT_PEM: &[u8] = include_bytes!("../testdata/enroll-test-cert.pem");
+    const TEST_KEY_PEM: &[u8] = include_bytes!("../testdata/enroll-test-key.pem");
+
+    fn test_tls() -> EnrollmentTls {
+        EnrollmentTls::from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap()
+    }
+
+    /// An HTTPS request that trusts only the test certificate.
+    fn https_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> io::Result<(u16, String)> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, ServerName};
+
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(TEST_CERT_PEM) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+        let body = body.unwrap_or("");
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
+            method,
+            path,
+            body.len()
+        );
+        if let Some(t) = token {
+            request.push_str(&format!("Authorization: Bearer {}\r\n", t));
+        }
+        request.push_str("Content-Type: application/json\r\n\r\n");
+        request.push_str(body);
+        tls.write_all(request.as_bytes())?;
+        tls.flush()?;
+
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response)?;
+        let response = String::from_utf8_lossy(&response).into_owned();
+        let status = response
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        Ok((status, body))
+    }
+
+    #[test]
+    fn enrollment_over_tls() {
+        let token = "test-token-tls";
+        let srv = TestServer::start(token, "classic", "", |s| s.set_tls(Some(test_tls())));
+
+        let (status, body) = https_request(srv.addr, "GET", "/health", None, None).unwrap();
+        assert_eq!(status, 200, "{}", body);
+
+        let (status, _) =
+            https_request(srv.addr, "POST", "/enroll", Some("wrong"), Some("{}")).unwrap();
+        assert_eq!(status, 401);
+
+        let request = enroll_body("tls-client", &x25519_public_b64(), None, None);
+        let (status, body) =
+            https_request(srv.addr, "POST", "/enroll", Some(token), Some(&request)).unwrap();
+        assert_eq!(status, 200, "{}", body);
+        assert!(srv.config_text().contains("tls-client"));
+    }
+
+    #[test]
+    fn tls_listener_does_not_speak_plaintext() {
+        let srv = TestServer::start("test-token-tls-plain", "classic", "", |s| {
+            s.set_tls(Some(test_tls()))
+        });
+        let (status, body) = http_request(srv.addr, "GET", "/health", None, None);
+        assert_eq!(status, 0, "plaintext got an HTTP answer: {}", body);
+        // The listener keeps serving TLS clients.
+        let (status, _) = https_request(srv.addr, "GET", "/health", None, None).unwrap();
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn stalled_tls_handshake_is_cut_at_the_deadline() {
+        let srv = TestServer::start("test-token-tls-slow", "classic", "", |s| {
+            s.set_tls(Some(test_tls()));
+            s.set_limits(Limits {
+                deadline: Duration::from_secs(1),
+                max_concurrent: 4,
+            })
+        });
+        let mut stream = TcpStream::connect(srv.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let start = Instant::now();
+        // No ClientHello: the server must give up on its own (at most a TLS
+        // alert record, never a plaintext HTTP answer).
+        let mut got = Vec::new();
+        let _ = stream.read_to_end(&mut got);
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!got.starts_with(b"HTTP"), "{:?}", got);
+        assert!(
+            got.is_empty() || got[0] == 0x15,
+            "not a TLS alert: {:?}",
+            got
+        );
+    }
+
+    #[test]
+    fn non_loopback_cleartext_bind_is_refused() {
+        let (mut config, config_path) = create_test_enrollment_config("test-token-refuse");
+        let port = config.listen_addr.port();
+        for ip in ["0.0.0.0", "::", "192.0.2.10"] {
+            config.listen_addr = SocketAddr::new(ip.parse().unwrap(), port);
+            let mut server = EnrollmentServer::new(config.clone(), Arc::new(AtomicBool::new(true)));
+            let err = server.try_run().unwrap_err();
+            assert!(err.contains("refusing"), "{}", err);
+            assert!(err.contains("insecure = true"), "{}", err);
+            assert!(err.contains("tls_cert"), "{}", err);
+        }
+
+        // Nothing was bound: the port is still free.
+        TcpListener::bind(("0.0.0.0", port)).unwrap();
+        let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn transport_security_policy() {
+        let any: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        let lan: SocketAddr = "10.0.0.5:8443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
+        for addr in [any, lan, v6] {
+            assert!(
+                check_transport_security(addr, false, false).is_err(),
+                "{}",
+                addr
+            );
+            assert!(check_transport_security(addr, true, false).is_ok());
+            assert!(check_transport_security(addr, false, true).is_ok());
+        }
+        for lo in [
+            "127.0.0.1:8443",
+            "127.1.2.3:8443",
+            "[::1]:8443",
+            "[::ffff:127.0.0.1]:8443",
+        ] {
+            let addr: SocketAddr = lo.parse().unwrap();
+            assert!(
+                check_transport_security(addr, false, false).is_ok(),
+                "{}",
+                lo
+            );
+        }
+    }
+
+    #[test]
+    fn tls_identity_errors_are_clear() {
+        let err = EnrollmentTls::from_pem(b"", TEST_KEY_PEM).unwrap_err();
+        assert!(err.contains("no PEM certificate"), "{}", err);
+        let err = EnrollmentTls::from_pem(TEST_CERT_PEM, b"").unwrap_err();
+        assert!(err.contains("private key"), "{}", err);
+        // A key that does not belong to the certificate.
+        let other = unrelated_test_key();
+        let err = EnrollmentTls::from_pem(TEST_CERT_PEM, other.as_bytes()).unwrap_err();
+        assert!(err.contains("cannot be used"), "{}", err);
+
+        let missing = std::env::temp_dir().join("dybervpn-no-such-cert.pem");
+        let err = EnrollmentTls::from_pem_files(&missing, &missing).unwrap_err();
+        assert!(err.contains("cannot read"), "{}", err);
+    }
+
+    /// A P-256 PKCS#8 private key unrelated to the test certificate.
+    fn unrelated_test_key() -> String {
+        "-----BEGIN PRIVATE KEY-----\n\
+         MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3rxkAP640UAYKqpV\n\
+         LDIeb7fRwiyzeER8E/89AMexhCahRANCAAQiI25EdYEsmRX3++dF7DixH7SBXhjY\n\
+         P7szey+2/2ck9VSc3nrXg5BDANiW8JpdFCGkifZwHS9GvcxXlHmHi8H7\n\
+         -----END PRIVATE KEY-----\n"
+            .to_string()
     }
 }

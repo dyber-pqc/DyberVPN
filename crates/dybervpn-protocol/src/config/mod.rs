@@ -152,6 +152,22 @@ pub struct EnrollmentConfig {
     /// Server endpoint (IP:port) for generated client configs
     #[serde(default)]
     pub server_endpoint: Option<String>,
+
+    /// PEM certificate chain (server certificate first) for serving the
+    /// enrollment API over HTTPS. Set together with `tls_key`.
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+
+    /// PEM private key (PKCS#8, PKCS#1 or SEC1) for `tls_cert`
+    #[serde(default)]
+    pub tls_key: Option<String>,
+
+    /// Allow plaintext HTTP on a non-loopback `listen` address. Without TLS
+    /// the daemon otherwise refuses to start: the token and the issued
+    /// configs would cross the network in the clear. Same as
+    /// `dybervpn up --insecure`.
+    #[serde(default)]
+    pub insecure: bool,
 }
 
 fn default_enrollment_listen() -> String {
@@ -576,6 +592,14 @@ impl Config {
                     }
                 }
             }
+        }
+
+        if self.enrollment.enabled
+            && self.enrollment.tls_cert.is_some() != self.enrollment.tls_key.is_some()
+        {
+            return Err(ConfigError::MissingField(
+                "[enrollment] tls_cert and tls_key must be set together".into(),
+            ));
         }
 
         Ok(())

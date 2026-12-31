@@ -74,6 +74,7 @@ dybervpn up [OPTIONS]
 |--------|-------|----------|---------|-------------|
 | `--config` | `-c` | Yes | - | Path to configuration file |
 | `--foreground` | `-f` | No | false | Run in foreground |
+| `--insecure` | | No | false | Allow the enrollment API to serve plaintext HTTP on a non-loopback address (same as `[enrollment] insecure = true`). Without it, and without `tls_cert` / `tls_key`, `up` refuses to start |
 
 **Examples:**
 
@@ -210,6 +211,40 @@ Summary:
 ✗ Configuration is invalid
 Error: Missing required field 'pq_private_key' for hybrid mode
 ```
+
+---
+
+### enroll
+
+Register this client with a server's enrollment API and write a client config.
+Keys are generated locally; only public keys are sent.
+
+```bash
+dybervpn enroll --server <URL> --name <NAME> [OPTIONS]
+```
+
+**Options:**
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--server` | `-s` | - | Enrollment URL, e.g. `https://vpn.example.com:8443`. The certificate and host name are verified |
+| `--name` | `-n` | - | Client name (1-64 characters of `[A-Za-z0-9._-]`; also the output file name) |
+| `--token` | `-t` | `$DYBERVPN_ENROLL_TOKEN` | Enrollment token. Prefer the environment variable: command-line arguments are visible to other local users |
+| `--mode` | `-m` | `pq-only` | Operating mode (`pq-only`, `hybrid`, `classic`); must match the server's |
+| `--output` | `-o` | `.` | Output directory |
+| `--ca-cert` | | public web roots | PEM file with the CA certificate(s) to trust instead (private CA or self-signed server certificate) |
+| `--insecure` | | off | Allow a plaintext `http://` URL. Never disables certificate verification for `https://` |
+| `--json` | | off | Print `{name, assigned_ip, config_path, mode}` as JSON |
+
+**Examples:**
+
+```bash
+export DYBERVPN_ENROLL_TOKEN=...
+dybervpn enroll --server https://vpn.example.com:8443 --name laptop
+dybervpn enroll --server https://10.0.0.1:8443 --name laptop --ca-cert enroll-cert.pem
+```
+
+See [deployment.md](deployment.md#enrollment-api-over-tls) for the server side.
 
 ---
 

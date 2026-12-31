@@ -109,6 +109,44 @@ persistent_keepalive = 25
 | `endpoint` | string | Client | - | Peer's endpoint (host:port) |
 | `persistent_keepalive` | integer | No | 0 | Keepalive interval (seconds) |
 
+### [enrollment] Section (server only)
+
+The enrollment API lets clients register themselves with `dybervpn enroll`.
+It receives a bearer token and returns the server's public keys and the
+client's address, so it must not run over plaintext HTTP on a network.
+
+```toml
+[enrollment]
+enabled = true
+listen = "0.0.0.0:8443"
+token = "64-hex-characters-from-openssl-rand-hex-32"   # or omit to generate one
+server_endpoint = "vpn.example.com:51820"             # written into client configs
+tls_cert = "/etc/dybervpn/enroll-fullchain.pem"       # PEM chain, server certificate first
+tls_key = "/etc/dybervpn/enroll-key.pem"              # PEM private key (chmod 600)
+```
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `enabled` | bool | No | `false` | Start the enrollment API with the daemon |
+| `listen` | string | No | `0.0.0.0:8443` | `IP:port` to listen on |
+| `token` | string | No | generated | Bearer token; when omitted, a random 256-bit token is written to `<config>.enroll-token` |
+| `server_endpoint` | string | No | `0.0.0.0:<listen_port>` | Endpoint written into issued client configs |
+| `tls_cert` | string | With `tls_key` | - | PEM certificate chain for HTTPS (relative paths are relative to the config file) |
+| `tls_key` | string | With `tls_cert` | - | PEM private key for `tls_cert` (PKCS#8, PKCS#1 or SEC1) |
+| `insecure` | bool | No | `false` | Allow plaintext HTTP on a non-loopback `listen` address (same as `dybervpn up --insecure`) |
+
+Transport rules (since v0.4):
+
+- With `tls_cert` and `tls_key` the API speaks HTTPS (TLS 1.2/1.3).
+- Without them it speaks plaintext HTTP, and **`dybervpn up` refuses to
+  start** unless `listen` is a loopback address (`127.0.0.1`, `::1`) or
+  `insecure = true` / `--insecure` is given. Use a loopback address when a
+  TLS-terminating reverse proxy forwards to the API.
+- Clients verify the certificate: `dybervpn enroll --server https://…` trusts
+  the public web roots, or only the CAs in `--ca-cert <pem>` (for a private
+  CA or a self-signed certificate). See
+  [deployment.md](deployment.md#enrollment-api-over-tls).
+
 ### Operating Modes
 
 #### Hybrid Mode (Default)

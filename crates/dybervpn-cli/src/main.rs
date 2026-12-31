@@ -74,6 +74,12 @@ enum Commands {
         /// Run in foreground (don't daemonize)
         #[arg(short, long)]
         foreground: bool,
+
+        /// Allow the enrollment API to serve plaintext HTTP on a non-loopback
+        /// address (same as `insecure = true` in [enrollment]). Without this,
+        /// and without tls_cert / tls_key, the daemon refuses to start.
+        #[arg(long)]
+        insecure: bool,
     },
 
     /// Stop the VPN tunnel
@@ -411,7 +417,11 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Genkey { mode, format } => cmd_genkey(&mode, &format),
         Commands::Pubkey => cmd_pubkey(),
-        Commands::Up { config, foreground } => cmd_up(&config, foreground),
+        Commands::Up {
+            config,
+            foreground,
+            insecure,
+        } => cmd_up(&config, foreground, insecure),
         Commands::Down { interface } => cmd_down(&interface),
         Commands::Status { interface, json } => cmd_status(interface.as_deref(), json),
         Commands::Check { config } => cmd_check(&config),
@@ -1119,6 +1129,29 @@ fn daemonize() -> Result<bool> {
     anyhow::bail!("Daemonization is not supported on this platform. Use -f/--foreground.");
 }
 
+/// The enrollment API's TLS identity from `[enrollment] tls_cert` /
+/// `tls_key` (relative paths are relative to the config file), or `None`
+/// when the API is disabled or serves plaintext HTTP.
+fn enrollment_tls_for(
+    config: &Config,
+    config_path: &Path,
+) -> Result<Option<dybervpn_tunnel::enrollment::EnrollmentTls>> {
+    if !config.enrollment.enabled {
+        return Ok(None);
+    }
+    let (cert, key) = match (&config.enrollment.tls_cert, &config.enrollment.tls_key) {
+        (None, None) => return Ok(None),
+        (Some(c), Some(k)) => (c, k),
+        _ => anyhow::bail!("[enrollment] tls_cert and tls_key must be set together"),
+    };
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    let cert = base.join(cert);
+    let key = base.join(key);
+    let tls = dybervpn_tunnel::enrollment::EnrollmentTls::from_pem_files(&cert, &key)
+        .map_err(|e| anyhow::anyhow!("Invalid [enrollment] TLS identity: {}", e))?;
+    Ok(Some(tls))
+}
+
 /// The interface name configured in `config_path`, for "run this next"
 /// hints. Falls back to the default name if the config cannot be read.
 fn interface_name_hint(config_path: &Path) -> String {
@@ -1130,7 +1163,7 @@ fn interface_name_hint(config_path: &Path) -> String {
 }
 
 /// Start the VPN tunnel
-fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
+fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()> {
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
@@ -1160,6 +1193,18 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                 );
             }
         }
+    }
+    // BRK-3 / DESK-2: load the TLS identity and refuse a plaintext
+    // non-loopback enrollment API before daemonizing.
+    let enrollment_tls = enrollment_tls_for(&config, config_path)?;
+    let enrollment_insecure = config.enrollment.insecure || insecure;
+    if let Some(listen) = enrollment_listen {
+        dybervpn_tunnel::enrollment::check_transport_security(
+            listen,
+            enrollment_tls.is_some(),
+            enrollment_insecure,
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
     }
 
     // Check if already running
@@ -1398,10 +1443,10 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
             );
             server.set_audit(enrollment_audit);
             server.set_server_mldsa_public_key(server_mldsa_public_key);
+            server.set_tls(enrollment_tls);
+            server.set_allow_insecure(enrollment_insecure);
             server.run();
         });
-
-        tracing::info!("Enrollment API started on {}", enrollment_listen);
 
         // Never log the token or anything derived from it (security audit
         // H5 / BRK-18): an unsalted hash of a low-entropy token can be
@@ -1439,15 +1484,6 @@ fn cmd_up(config_path: &PathBuf, foreground: bool) -> Result<()> {
                     "Enrollment API using the configured token (strong: >= 32 characters)"
                 );
             }
-        }
-
-        if !enrollment_listen.ip().is_loopback() {
-            tracing::warn!(
-                "Enrollment API is bound to {} over plaintext HTTP — the token and issued \
-                 configs are sent in the clear. Run it behind a TLS-terminating reverse proxy \
-                 or restrict it to a trusted network (security audit H6).",
-                enrollment_listen
-            );
         }
     }
 
@@ -3665,7 +3701,7 @@ fn cmd_broker(config_path: &PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{cmd_add_peer, cmd_remove_peer, get_crl_path, Config};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3830,6 +3866,41 @@ mod tests {
         );
         let err = get_crl_path(&without).unwrap_err().to_string();
         assert!(err.contains("crl_path"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enrollment_tls_paths_are_relative_to_the_config() {
+        let dir = temp_dir("enroll-tls");
+        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dybervpn-tunnel/testdata");
+        std::fs::copy(testdata.join("enroll-test-cert.pem"), dir.join("cert.pem")).unwrap();
+        std::fs::copy(testdata.join("enroll-test-key.pem"), dir.join("key.pem")).unwrap();
+        let config_path = dir.join("server.toml");
+
+        let mut config: Config = toml::from_str(
+            "[interface]\nprivate_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\
+             address = \"10.0.0.1/24\"\nmode = \"classic\"\n\
+             [enrollment]\nenabled = true\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n",
+        )
+        .unwrap();
+        assert!(super::enrollment_tls_for(&config, &config_path)
+            .unwrap()
+            .is_some());
+
+        config.enrollment.tls_key = None;
+        let err = super::enrollment_tls_for(&config, &config_path).unwrap_err();
+        assert!(err.to_string().contains("together"), "{}", err);
+
+        config.enrollment.tls_cert = None;
+        assert!(super::enrollment_tls_for(&config, &config_path)
+            .unwrap()
+            .is_none());
+
+        config.enrollment.tls_cert = Some("missing.pem".into());
+        config.enrollment.tls_key = Some("key.pem".into());
+        let err = super::enrollment_tls_for(&config, &config_path).unwrap_err();
+        assert!(format!("{:#}", err).contains("missing.pem"), "{:#}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

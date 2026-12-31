@@ -46,6 +46,9 @@ anyhow.workspace = true
 
 # Networking
 socket2.workspace = true
+# HTTPS for the enrollment API (security audit BRK-3/DESK-2), the same
+# rustls build (ring provider) as the `dybervpn enroll` client.
+rustls.workspace = true
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
