@@ -7,7 +7,6 @@
 [interface]
 name = "dvpn0"
 private_key = "REPLACE_WITH_YOUR_X25519_PRIVATE_KEY"
-pq_private_key = "REPLACE_WITH_YOUR_MLKEM768_PRIVATE_KEY"
 mldsa_private_key = "REPLACE_WITH_YOUR_MLDSA65_PRIVATE_KEY"
 listen_port = 51820
 address = "10.0.0.1/24"
@@ -21,7 +20,6 @@ mode = "pqonly"
 
 [[peer]]
 public_key = "REPLACE_WITH_CLIENT_X25519_PUBLIC_KEY"
-pq_public_key = "REPLACE_WITH_CLIENT_MLKEM768_PUBLIC_KEY"
 mldsa_public_key = "REPLACE_WITH_CLIENT_MLDSA65_PUBLIC_KEY"
 allowed_ips = "10.0.0.2/32"
 persistent_keepalive = 25

@@ -212,7 +212,6 @@ fn now_secs() -> u64 {
 fn register_msg(pk: [u8; 32], routes: &[&str], name: &str, nonce: &[u8; 32]) -> ControlMessage {
     ControlMessage::Register {
         public_key: dybervpn_protocol::b64::encode(pk),
-        pq_public_key: None,
         mldsa_signature: None,
         advertised_routes: routes.iter().map(|s| s.to_string()).collect(),
         service_name: name.into(),
@@ -236,7 +235,6 @@ fn signed_register(
     let message = registration_signing_message(&RegistrationFields {
         nonce: signed_nonce,
         public_key: &pk,
-        pq_public_key: None,
         advertised_routes: &routes,
         service_name: name,
         timestamp,
@@ -249,7 +247,6 @@ fn signed_register(
         .unwrap();
     ControlMessage::Register {
         public_key: dybervpn_protocol::b64::encode(pk),
-        pq_public_key: None,
         mldsa_signature: Some(dybervpn_protocol::b64::encode(sig.as_bytes())),
         advertised_routes: routes,
         service_name: name.into(),

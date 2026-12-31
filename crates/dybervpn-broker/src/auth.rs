@@ -101,7 +101,6 @@ mod tests {
         RegistrationFields {
             nonce,
             public_key: key,
-            pq_public_key: None,
             advertised_routes: routes,
             service_name: "svc",
             timestamp: now(),

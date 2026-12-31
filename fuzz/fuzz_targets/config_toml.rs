@@ -29,10 +29,6 @@ fn daemon_for(mode: OperatingMode) -> Daemon {
         .with_listen_addr("127.0.0.1:51820".parse().unwrap())
         .with_address(IpAddr::V4(SERVER_IP), 24);
     let mut peer = PeerConfig::new(a.public_bytes()).with_allowed_ip(IpAddr::V4(CLIENT_A_IP), 32);
-    if mode != OperatingMode::Classic {
-        tc = tc.with_pq_private_key(server.mlkem_secret.clone());
-        peer = peer.with_pq_public_key(a.mlkem_public.clone());
-    }
     if mode == OperatingMode::PqOnly {
         tc = tc.with_mldsa_private_key(server.mldsa_secret());
         peer = peer.with_mldsa_public_key(a.mldsa_public());

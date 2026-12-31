@@ -641,24 +641,8 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
         }
     }
 
-    // Generate PQ keys if needed
-    if mode.uses_pq_kex() && format == "toml" {
-        println!();
-        println!("# Post-Quantum Keys (ML-KEM-768)");
-
-        let (mlkem_pub, mlkem_priv) = backend
-            .mlkem_keygen()
-            .context("Failed to generate ML-KEM key")?;
-
-        println!(
-            "pq_private_key = \"{}\"",
-            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes())
-        );
-        println!(
-            "# pq_public_key = \"{}\"",
-            dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())
-        );
-    }
+    // No ML-KEM key: hybrid and pq-only handshakes generate a fresh ML-KEM-768
+    // key pair every time (audit CRYPTO-9).
 
     // Generate ML-DSA keys if in pq-only mode (for authentication)
     if mode.uses_pq_auth() && format == "toml" {
@@ -772,19 +756,6 @@ fn cmd_add_peer(
     let server_public = x25519_dalek::PublicKey::from(&server_secret);
     let server_public_b64 = dybervpn_protocol::b64::encode(server_public.as_bytes());
 
-    // The ML-KEM-768 decapsulation key embeds the encapsulation (public) key.
-    let server_pq_public_b64 = match server_config.interface.pq_private_key {
-        Some(ref pq_priv) => {
-            let pq_priv_bytes = dybervpn_protocol::b64::decode(pq_priv)
-                .context("Invalid server pq_private_key base64")?;
-            Some(dybervpn_protocol::b64::encode(
-                peers::mlkem_public_from_secret(&pq_priv_bytes)
-                    .context("Cannot derive the server's ML-KEM public key")?,
-            ))
-        }
-        None => None,
-    };
-
     // Determine next available IP: every CIDR of every peer is considered and
     // all address arithmetic is checked (BRK-14).
     let (server_ip, prefix) = parse_cidr(&server_config.interface.address)?;
@@ -806,16 +777,6 @@ fn cmd_add_peer(
         .x25519_keygen()
         .context("Failed to generate X25519 key")?;
 
-    let mut client_pq = None; // (public, private) base64
-    if mode.uses_pq_kex() {
-        let (mlkem_pub, mlkem_priv) = backend
-            .mlkem_keygen()
-            .context("Failed to generate ML-KEM key")?;
-        client_pq = Some((
-            dybervpn_protocol::b64::encode(mlkem_pub.as_bytes()),
-            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
-        ));
-    }
     let mut client_mldsa = None; // (public, private) base64
     if mode.uses_pq_auth() {
         let (mldsa_pub, mldsa_priv) = backend
@@ -835,9 +796,6 @@ fn cmd_add_peer(
         chrono::Utc::now().format("%Y-%m-%d %H:%M"),
         toml_string(&dybervpn_protocol::b64::encode(client_x25519_pub)),
     );
-    if let Some((ref pk, _)) = client_pq {
-        peer_block.push_str(&format!("pq_public_key = {}\n", toml_string(pk)));
-    }
     if let Some((ref pk, _)) = client_mldsa {
         peer_block.push_str(&format!("mldsa_public_key = {}\n", toml_string(pk)));
     }
@@ -865,9 +823,6 @@ fn cmd_add_peer(
         toml_string(&mode_str),
         toml_string(&dybervpn_protocol::b64::encode(client_x25519_priv)),
     );
-    if let Some((_, ref sk)) = client_pq {
-        client_config.push_str(&format!("pq_private_key = {}\n", toml_string(sk)));
-    }
     if let Some((_, ref sk)) = client_mldsa {
         client_config.push_str(&format!("mldsa_private_key = {}\n", toml_string(sk)));
     }
@@ -876,9 +831,6 @@ fn cmd_add_peer(
         "\n[[peer]]\npublic_key = {}\n",
         toml_string(&server_public_b64),
     ));
-    if let Some(ref pk) = server_pq_public_b64 {
-        client_config.push_str(&format!("pq_public_key = {}\n", toml_string(pk)));
-    }
     if mode.uses_pq_auth() {
         match server_mldsa_public_b64(&server_config)? {
             Some(pk) => {
@@ -1184,6 +1136,7 @@ fn cmd_up(
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
+    dybervpn_protocol::config::warn_unused_static_mlkem_keys(&config_str);
 
     config.validate().context("Invalid configuration")?;
 
@@ -1545,13 +1498,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
     // Parse address
     let (address, netmask) = parse_cidr(&config.interface.address)?;
 
-    // Decode PQ private key if present
-    let pq_private_key = if let Some(ref pq_key) = config.interface.pq_private_key {
-        Some(dybervpn_protocol::b64::decode(pq_key).context("Invalid pq_private_key base64")?)
-    } else {
-        None
-    };
-
     // Decode ML-DSA private key if present (for pq-only mode)
     let mldsa_private_key = if let Some(ref mldsa_key) = config.interface.mldsa_private_key {
         Some(
@@ -1582,12 +1528,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             anyhow::bail!("connector.broker_public_key must be 32 bytes");
         }
         broker_public_key.copy_from_slice(&broker_pk_bytes);
-        let broker_pq_public_key = conn
-            .broker_pq_public_key
-            .as_ref()
-            .map(|k| dybervpn_protocol::b64::decode(k))
-            .transpose()
-            .context("Invalid connector.broker_pq_public_key base64")?;
         let broker_mldsa_public_key = conn
             .broker_mldsa_public_key
             .as_ref()
@@ -1603,7 +1543,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             broker_endpoint,
             broker_control,
             broker_public_key,
-            broker_pq_public_key,
             broker_mldsa_public_key,
             advertised_routes,
             service_name: conn.service_name.clone(),
@@ -1617,7 +1556,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
     let mut tunnel_config = TunnelConfig {
         device_name: config.interface.name.clone(),
         private_key,
-        pq_private_key,
         mldsa_private_key,
         listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
         address,
@@ -1642,15 +1580,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
             anyhow::bail!("Peer public key must be 32 bytes");
         }
         public_key.copy_from_slice(&public_key_bytes);
-
-        let pq_public_key = if let Some(ref pq_key) = peer_config.pq_public_key {
-            Some(
-                dybervpn_protocol::b64::decode(pq_key)
-                    .context("Invalid peer pq_public_key base64")?,
-            )
-        } else {
-            None
-        };
 
         // Decode peer's ML-DSA public key if present (for pq-only mode)
         let mldsa_public_key = if let Some(ref mldsa_key) = peer_config.mldsa_public_key {
@@ -1694,7 +1623,6 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
         let peer = PeerConfig {
             name: peer_config.name.clone(),
             public_key,
-            pq_public_key,
             mldsa_public_key,
             endpoint,
             allowed_ips,
@@ -1994,6 +1922,7 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
+    dybervpn_protocol::config::warn_unused_static_mlkem_keys(&config_str);
 
     config
         .validate()
@@ -2022,10 +1951,10 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
 fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> {
     let backend = select_backend();
 
-    // Generate keys: pq-only, the default mode since v0.4, needs ML-DSA-65
-    // signing keys on top of the X25519 and ML-KEM-768 keys.
+    // Generate keys: pq-only, the default mode since v0.4, needs an ML-DSA-65
+    // signing key on top of the X25519 key. ML-KEM-768 keys are generated
+    // per handshake, so there is none here.
     let (x25519_pub, x25519_priv) = backend.x25519_keygen()?;
-    let (mlkem_pub, mlkem_priv) = backend.mlkem_keygen()?;
     let (mldsa_pub, mldsa_priv) = backend.mldsa_keygen()?;
 
     let config_name = if server { "server.toml" } else { "client.toml" };
@@ -2039,7 +1968,6 @@ fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> 
 [interface]
 name = "dvpn0"
 private_key = "{}"
-pq_private_key = "{}"
 mldsa_private_key = "{}"
 listen_port = 51820
 address = "10.0.0.1/24"
@@ -2049,16 +1977,14 @@ mode = "pqonly"
 # it with an [access_control] policy when you turn it on):
 # forwarding = true
 
-# Add peers below (pq-only peers need all three public keys):
+# Add peers below (pq-only peers need both public keys):
 # [[peer]]
 # public_key = "..."
-# pq_public_key = "..."
 # mldsa_public_key = "..."
 # allowed_ips = "10.0.0.2/32"
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
-            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
             dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
         )
     } else {
@@ -2070,7 +1996,6 @@ mode = "pqonly"
 [interface]
 name = "dvpn0"
 private_key = "{}"
-pq_private_key = "{}"
 mldsa_private_key = "{}"
 address = "10.0.0.2/24"
 mode = "pqonly"
@@ -2078,7 +2003,6 @@ mode = "pqonly"
 [[peer]]
 # Replace with server's public keys
 public_key = "SERVER_PUBLIC_KEY"
-pq_public_key = "SERVER_PQ_PUBLIC_KEY"
 mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY"
 endpoint = "{}:51820"
 allowed_ips = "0.0.0.0/0"
@@ -2086,7 +2010,6 @@ persistent_keepalive = 25
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
-            dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
             dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
             server_addr,
         )
@@ -2100,10 +2023,6 @@ persistent_keepalive = 25
     println!(
         "  X25519:    {}",
         dybervpn_protocol::b64::encode(x25519_pub)
-    );
-    println!(
-        "  ML-KEM:    {}",
-        dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())
     );
     println!(
         "  ML-DSA:    {}",
@@ -2121,10 +2040,9 @@ persistent_keepalive = 25
     } else {
         println!("Next steps:");
         println!("  1. Replace SERVER_PUBLIC_KEY with the server's X25519 public key");
-        println!("  2. Replace SERVER_PQ_PUBLIC_KEY with the server's ML-KEM public key");
-        println!("  3. Replace SERVER_MLDSA_PUBLIC_KEY with the server's ML-DSA public key");
-        println!("  4. Replace SERVER_IP with the server's IP address");
-        println!("  5. Connect: dybervpn up -c {}", config_path.display());
+        println!("  2. Replace SERVER_MLDSA_PUBLIC_KEY with the server's ML-DSA public key");
+        println!("  3. Replace SERVER_IP with the server's IP address");
+        println!("  4. Connect: dybervpn up -c {}", config_path.display());
     }
 
     Ok(())
@@ -2303,7 +2221,7 @@ fn cmd_list_peers(config_path: &Path, json: bool) -> Result<()> {
         struct PeerInfo {
             index: usize,
             public_key: String,
-            pq_public_key: Option<String>,
+            mldsa_public_key: Option<String>,
             allowed_ips: String,
             endpoint: Option<String>,
             keepalive: u16,
@@ -2316,8 +2234,8 @@ fn cmd_list_peers(config_path: &Path, json: bool) -> Result<()> {
             .map(|(i, p)| PeerInfo {
                 index: i,
                 public_key: p.public_key.clone(),
-                pq_public_key: p
-                    .pq_public_key
+                mldsa_public_key: p
+                    .mldsa_public_key
                     .as_ref()
                     .map(|k| format!("{}...", &k[..20.min(k.len())])),
                 allowed_ips: p.allowed_ips.clone(),
@@ -2383,9 +2301,9 @@ fn cmd_list_peers(config_path: &Path, json: bool) -> Result<()> {
             "      Public key:  {}...",
             &peer.public_key[..20.min(peer.public_key.len())]
         );
-        if let Some(ref pq) = peer.pq_public_key {
+        if let Some(ref pq) = peer.mldsa_public_key {
             println!(
-                "      PQ key:      {}... ({} chars)",
+                "      ML-DSA key:  {}... ({} chars)",
                 &pq[..20.min(pq.len())],
                 pq.len()
             );
@@ -3540,6 +3458,7 @@ fn cmd_connect(config_path: &PathBuf, mode_override: Option<&str>) -> Result<()>
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
+    dybervpn_protocol::config::warn_unused_static_mlkem_keys(&config_str);
 
     config.validate().context("Invalid configuration")?;
 
@@ -3673,27 +3592,21 @@ fn cmd_connect(config_path: &PathBuf, mode_override: Option<&str>) -> Result<()>
 fn check_broker_leaked_keys(config: &dybervpn_broker::config::BrokerConfig) -> Result<(), String> {
     use dybervpn_tunnel::leaked_keys::{check_peer_keys, check_private_keys};
 
-    check_private_keys(
-        &config.private_key,
-        config.pq_private_key.as_deref(),
-        config.mldsa_private_key.as_deref(),
-    )?;
+    check_private_keys(&config.private_key, config.mldsa_private_key.as_deref())?;
     for (i, c) in config.authorized_connectors.iter().enumerate() {
         check_peer_keys(
             &format!("authorized connector {}", i),
             &c.public_key,
-            None,
             c.mldsa_public_key.as_deref(),
         )?;
     }
     for (i, key) in config.authorized_clients.iter().enumerate() {
-        check_peer_keys(&format!("authorized client {}", i), key, None, None)?;
+        check_peer_keys(&format!("authorized client {}", i), key, None)?;
     }
     for (i, c) in config.authorized_client_entries.iter().enumerate() {
         check_peer_keys(
             &format!("[[broker.authorized_client]] {}", i),
             &c.public_key,
-            None,
             c.mldsa_public_key.as_deref(),
         )?;
     }
@@ -3843,12 +3756,12 @@ mod tests {
     }
 
     /// A valid hybrid-mode server config with one existing (multi-CIDR) peer
-    /// followed by [security] and [audit] sections. Returns (config text,
-    /// server ML-KEM public key b64).
-    fn hybrid_server_config() -> (String, String) {
+    /// followed by [security] and [audit] sections. Written the DyberVPN 0.3
+    /// way, with the static ML-KEM keys that add-peer must now ignore.
+    fn hybrid_server_config() -> String {
         let backend = dybervpn_protocol::select_backend();
         let (_, x_priv) = backend.x25519_keygen().unwrap();
-        let (pq_pub, pq_priv) = backend.mlkem_keygen().unwrap();
+        let (_, pq_priv) = backend.mlkem_keygen().unwrap();
         let (peer_x_pub, _) = backend.x25519_keygen().unwrap();
         let (peer_pq_pub, _) = backend.mlkem_keygen().unwrap();
         let cfg = format!(
@@ -3876,14 +3789,14 @@ mod tests {
             dybervpn_protocol::b64::encode(peer_x_pub),
             dybervpn_protocol::b64::encode(peer_pq_pub.as_bytes()),
         );
-        (cfg, dybervpn_protocol::b64::encode(pq_pub.as_bytes()))
+        cfg
     }
 
     #[test]
     fn add_then_remove_peer_round_trip_keeps_other_sections() {
         let dir = temp_dir("addrm");
         let server = dir.join("server.toml");
-        let (cfg, server_pq_pub) = hybrid_server_config();
+        let cfg = hybrid_server_config();
         std::fs::write(&server, &cfg).unwrap();
 
         cmd_add_peer(&server, "laptop", "203.0.113.5:51820", &dir).unwrap();
@@ -3898,14 +3811,17 @@ mod tests {
             Some("/etc/dybervpn/revoked-keys.json")
         );
 
-        // Client config: valid, and carries the server's real ML-KEM public key.
+        // No static ML-KEM key is generated or copied (CRYPTO-9): only
+        // alice's old 0.3 line remains in the server config.
+        let server_text = std::fs::read_to_string(&server).unwrap();
+        assert_eq!(server_text.matches("pq_public_key").count(), 1);
+
+        // Client config: valid, with no static ML-KEM keys.
         let client_path = dir.join("laptop.toml");
+        let client_text = std::fs::read_to_string(&client_path).unwrap();
+        assert!(!client_text.contains("pq_"), "{}", client_text);
         let c = Config::from_file(&client_path).unwrap();
         assert_eq!(c.interface.address, "10.0.0.3/24");
-        assert_eq!(
-            c.peer[0].pq_public_key.as_deref(),
-            Some(server_pq_pub.as_str())
-        );
         assert_eq!(c.peer[0].endpoint.as_deref(), Some("203.0.113.5:51820"));
         assert_eq!(c.peer[0].allowed_ips, "10.0.0.0/24");
         #[cfg(unix)]
@@ -3947,7 +3863,7 @@ mod tests {
     fn add_peer_rejects_injection_and_traversal() {
         let dir = temp_dir("addbad");
         let server = dir.join("server.toml");
-        let (cfg, _) = hybrid_server_config();
+        let cfg = hybrid_server_config();
         std::fs::write(&server, &cfg).unwrap();
 
         for name in [
@@ -3977,7 +3893,7 @@ mod tests {
         let dir = temp_dir("crl");
         let with = dir.join("with.toml");
         let without = dir.join("without.toml");
-        let (cfg, _) = hybrid_server_config();
+        let cfg = hybrid_server_config();
         std::fs::write(&with, &cfg).unwrap();
         std::fs::write(
             &without,

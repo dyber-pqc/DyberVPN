@@ -138,7 +138,7 @@ Wire format, all integers little-endian:
 | 7 | PQ-only initiation | type 5 layout, then ML-DSA-65 signature (3309) | 4641 |
 | 8 | PQ-only response | type 6 layout, then ML-DSA-65 signature (3309) | 4489 |
 
-MAC1 and MAC2 cover the classic part of the message, as in WireGuard. In PQ-only mode the initiator signs the classic initiation (with type 1 and zeroed MACs) followed by its ML-KEM key. The responder signs that same transcript followed by its classic response (MACs zeroed) and the ciphertext. Signatures are ML-DSA-65, pure, deterministic, with an empty context string. Domain-separating context strings are an open item (CRYPTO-6 in the [audit report](security-audit-2026-12.md)).
+MAC1 and MAC2 cover the classic part of the message, as in WireGuard. In PQ-only mode the initiator signs the classic initiation (with type 1 and zeroed MACs) followed by its ML-KEM key. The responder signs that same transcript followed by its classic response (MACs zeroed) and the ciphertext. Signatures are ML-DSA-65, pure, deterministic, with a FIPS 204 context string per purpose (CRYPTO-6 in the [audit report](security-audit-2026-12.md)): `dybervpn/v2/handshake-init` for the initiator and `dybervpn/v2/handshake-resp` for the responder (`crates/dybervpn-protocol/src/mldsa_context.rs`).
 
 More handshake tests, including delayed and forged responses and missing ML-DSA keys, are in `boringtun/src/noise/mod.rs`. Two full daemons over loopback are tested in `crates/dybervpn-tunnel` (`test_two_daemons_pq_only_handshake_and_data`):
 

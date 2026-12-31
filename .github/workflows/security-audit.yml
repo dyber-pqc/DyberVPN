@@ -111,24 +111,25 @@ jobs:
       - name: Build
         run: cargo build --release --locked --bin dybervpn
 
-      - name: Validate ML-KEM-768 key generation
+      - name: Validate hybrid key generation
         run: |
-          # Generate hybrid keys and verify structure
+          # Hybrid mode needs only the X25519 key pair: ML-KEM-768 keys are
+          # ephemeral, generated for each handshake, so genkey prints none.
           OUTPUT=$(./target/release/dybervpn genkey -m hybrid 2>&1)
           echo "$OUTPUT"
 
-          # Verify key fields are present
-          echo "$OUTPUT" | grep -q "private_key" || { echo "FAIL: missing classical private_key"; exit 1; }
-          echo "$OUTPUT" | grep -q "public_key" || { echo "FAIL: missing classical public_key"; exit 1; }
-          echo "$OUTPUT" | grep -q "pq_private_key" || { echo "FAIL: missing pq_private_key"; exit 1; }
-          echo "$OUTPUT" | grep -q "pq_public_key" || { echo "FAIL: missing pq_public_key"; exit 1; }
+          echo "$OUTPUT" | grep -q "^private_key = " || { echo "FAIL: missing classical private_key"; exit 1; }
+          echo "$OUTPUT" | grep -q "^# public_key = " || { echo "FAIL: missing classical public_key"; exit 1; }
+          if echo "$OUTPUT" | grep -q "pq_"; then echo "FAIL: static ML-KEM key printed"; exit 1; fi
           echo "PASS: Hybrid key generation produces all required fields"
 
       - name: Validate PQ-only key generation
         run: |
           OUTPUT=$(./target/release/dybervpn genkey -m pqonly 2>&1)
-          echo "$OUTPUT" | grep -q "pq_private_key" || { echo "FAIL: missing pq_private_key"; exit 1; }
-          echo "$OUTPUT" | grep -q "pq_public_key" || { echo "FAIL: missing pq_public_key"; exit 1; }
+          echo "$OUTPUT" | grep -q "^private_key = " || { echo "FAIL: missing private_key"; exit 1; }
+          echo "$OUTPUT" | grep -q "^mldsa_private_key = " || { echo "FAIL: missing mldsa_private_key"; exit 1; }
+          echo "$OUTPUT" | grep -q "^# mldsa_public_key = " || { echo "FAIL: missing mldsa_public_key"; exit 1; }
+          if echo "$OUTPUT" | grep -q "pq_"; then echo "FAIL: static ML-KEM key printed"; exit 1; fi
           echo "PASS: PQ-only key generation correct"
 
       - name: Validate classic key generation

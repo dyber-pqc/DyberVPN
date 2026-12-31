@@ -105,7 +105,6 @@ fuzz_target!(|data: &[u8]| {
             let fields = dybervpn_broker::auth::RegistrationFields {
                 nonce: &nonce,
                 public_key: &key,
-                pq_public_key: None,
                 advertised_routes: &routes,
                 service_name: &service_name,
                 timestamp: ts,

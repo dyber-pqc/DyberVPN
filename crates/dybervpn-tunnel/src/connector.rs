@@ -74,11 +74,11 @@ pub enum ControlMessage {
         nonce: String,
     },
 
-    /// Connector → Broker: register with advertised routes
+    /// Connector → Broker: register with advertised routes. (DyberVPN 0.3
+    /// also sent a `pq_public_key`, a static ML-KEM key nothing used; the
+    /// Broker ignores it.)
     Register {
         public_key: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pq_public_key: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         mldsa_signature: Option<String>,
         advertised_routes: Vec<String>,
@@ -115,8 +115,6 @@ pub struct RegistrationFields<'a> {
     pub nonce: &'a [u8; CHALLENGE_NONCE_LEN],
     /// The connector's X25519 public key
     pub public_key: &'a [u8; 32],
-    /// The `pq_public_key` field, exactly as sent (base64), if present
-    pub pq_public_key: Option<&'a str>,
     /// The `advertised_routes` field, exactly as sent
     pub advertised_routes: &'a [String],
     /// The `service_name` field, exactly as sent
@@ -132,7 +130,6 @@ pub struct RegistrationFields<'a> {
 /// "dybervpn/v2/connector-register" 0x00
 /// nonce (32 bytes) || public_key (32 bytes) || timestamp (u64 BE)
 /// len(service_name) (u64 BE) || service_name
-/// 0x00, or 0x01 || len(pq_public_key) (u64 BE) || pq_public_key
 /// route count (u64 BE) || for each route: len (u64 BE) || route
 /// ```
 ///
@@ -153,8 +150,6 @@ pub fn registration_signing_message(fields: &RegistrationFields<'_>) -> Vec<u8> 
             + 8
             + 8
             + fields.service_name.len()
-            + 9
-            + fields.pq_public_key.map_or(0, str::len)
             + 8
             + routes_len,
     );
@@ -164,13 +159,6 @@ pub fn registration_signing_message(fields: &RegistrationFields<'_>) -> Vec<u8> 
     out.extend_from_slice(fields.public_key);
     out.extend_from_slice(&fields.timestamp.to_be_bytes());
     put_bytes(&mut out, fields.service_name.as_bytes());
-    match fields.pq_public_key {
-        Some(pq) => {
-            out.push(1);
-            put_bytes(&mut out, pq.as_bytes());
-        }
-        None => out.push(0),
-    }
     out.extend_from_slice(&(fields.advertised_routes.len() as u64).to_be_bytes());
     for route in fields.advertised_routes {
         put_bytes(&mut out, route.as_bytes());
@@ -270,11 +258,6 @@ impl ConnectorAgent {
             .iter()
             .map(|(ip, prefix)| format!("{}/{}", ip, prefix))
             .collect();
-        let pq_public_key = self
-            .config
-            .broker_pq_public_key
-            .as_ref()
-            .map(dybervpn_protocol::b64::encode);
         let service_name = self.config.service_name.clone();
 
         let mldsa_signature = match mldsa_keypair {
@@ -283,7 +266,6 @@ impl ConnectorAgent {
                 &RegistrationFields {
                     nonce: &nonce,
                     public_key,
-                    pq_public_key: pq_public_key.as_deref(),
                     advertised_routes: &routes,
                     service_name: &service_name,
                     timestamp,
@@ -294,7 +276,6 @@ impl ConnectorAgent {
 
         let msg = ControlMessage::Register {
             public_key: dybervpn_protocol::b64::encode(public_key),
-            pq_public_key,
             mldsa_signature: mldsa_signature.map(|s| dybervpn_protocol::b64::encode(&s)),
             advertised_routes: routes,
             service_name,
@@ -623,7 +604,6 @@ mod tests {
         RegistrationFields {
             nonce,
             public_key: key,
-            pq_public_key: None,
             advertised_routes: routes,
             service_name: name,
             timestamp: 1_700_000_000,
@@ -651,10 +631,6 @@ mod tests {
                 timestamp: 1_700_000_001,
                 ..fields(&nonce, &key, &routes, "db")
             }),
-            registration_signing_message(&RegistrationFields {
-                pq_public_key: Some("AAAA"),
-                ..fields(&nonce, &key, &routes, "db")
-            }),
         ];
         for v in &variants {
             assert_ne!(v, &base);
@@ -667,12 +643,10 @@ mod tests {
             registration_signing_message(&fields(&nonce, &key, &a, "x")),
             registration_signing_message(&fields(&nonce, &key, &b, "x"))
         );
+        let one = vec!["b".to_string()];
         assert_ne!(
             registration_signing_message(&fields(&nonce, &key, &[], "ab")),
-            registration_signing_message(&RegistrationFields {
-                pq_public_key: Some("b"),
-                ..fields(&nonce, &key, &[], "a")
-            })
+            registration_signing_message(&fields(&nonce, &key, &one, "a"))
         );
     }
 
@@ -882,7 +856,6 @@ mod tests {
             );
             let ControlMessage::Register {
                 public_key,
-                pq_public_key,
                 mldsa_signature,
                 advertised_routes,
                 service_name,
@@ -900,7 +873,6 @@ mod tests {
             let message = registration_signing_message(&RegistrationFields {
                 nonce: &nonce,
                 public_key: &key,
-                pq_public_key: pq_public_key.as_deref(),
                 advertised_routes: &advertised_routes,
                 service_name: &service_name,
                 timestamp,

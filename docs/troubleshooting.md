@@ -136,8 +136,6 @@ echo "KEY_HERE" | base64 -d | wc -c
 # Expected sizes:
 # X25519 private key: 32 bytes
 # X25519 public key: 32 bytes
-# ML-KEM private key: 2400 bytes
-# ML-KEM public key: 1184 bytes
 # ML-DSA private key: 4032 bytes
 # ML-DSA public key: 1952 bytes
 ```

@@ -7,7 +7,18 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
 
+/// Warning logged when a config still holds the static ML-KEM keys that
+/// DyberVPN 0.3 generated and required (audit CRYPTO-9).
+pub const UNUSED_MLKEM_KEYS_WARNING: &str = "static ML-KEM keys are unused since DyberVPN v0.4 \
+     (ML-KEM keys are ephemeral, generated for each handshake) and can be deleted from the config";
+
 /// Top-level DyberVPN configuration
+///
+/// There are no static ML-KEM keys: hybrid and pq-only handshakes generate a
+/// fresh ML-KEM-768 key pair every time. The `pq_private_key`,
+/// `pq_public_key` and `broker_pq_public_key` entries of a DyberVPN 0.3
+/// config are ignored; `dybervpn up`, `check`, `connect` and a reload log
+/// one warning about them (see [`warn_unused_static_mlkem_keys`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Interface configuration
@@ -76,10 +87,6 @@ pub struct ProtectionConfig {
 pub struct InterfaceConfig {
     /// Classical WireGuard private key (base64)
     pub private_key: String,
-
-    /// Post-quantum private key (base64, ML-KEM-768) - optional for classic mode
-    #[serde(default)]
-    pub pq_private_key: Option<String>,
 
     /// ML-DSA-65 signing private key (base64) - required for pq-only mode
     #[serde(default)]
@@ -387,10 +394,6 @@ pub struct ConnectorSection {
     /// Broker's X25519 public key (base64)
     pub broker_public_key: String,
 
-    /// Broker's ML-KEM-768 public key (base64, for hybrid/pq-only modes)
-    #[serde(default)]
-    pub broker_pq_public_key: Option<String>,
-
     /// Broker's ML-DSA-65 public key (base64, for pq-only mode)
     #[serde(default)]
     pub broker_mldsa_public_key: Option<String>,
@@ -428,10 +431,6 @@ pub struct PeerConfig {
 
     /// Peer's classical public key (base64)
     pub public_key: String,
-
-    /// Peer's post-quantum public key (base64, ML-KEM-768)
-    #[serde(default)]
-    pub pq_public_key: Option<String>,
 
     /// Peer's ML-DSA-65 verification public key (base64) - required for pq-only mode
     #[serde(default)]
@@ -475,6 +474,46 @@ pub enum ConfigError {
     /// Invalid key encoding
     #[error("Invalid key encoding: {0}")]
     InvalidKey(String),
+}
+
+/// Where a config still holds a static ML-KEM key from DyberVPN 0.3
+/// (`[interface] pq_private_key`, `peer[N].pq_public_key`,
+/// `[connector] broker_pq_public_key`). Nothing reads these keys any more;
+/// parsing ignores them.
+pub fn unused_static_mlkem_keys(content: &str) -> Vec<String> {
+    let Ok(table) = toml::from_str::<toml::Table>(content) else {
+        return Vec::new();
+    };
+    let has = |section: &str, key: &str| table.get(section).and_then(|s| s.get(key)).is_some();
+    let mut found = Vec::new();
+    if has("interface", "pq_private_key") {
+        found.push("[interface] pq_private_key".to_string());
+    }
+    if let Some(peers) = table.get("peer").and_then(|p| p.as_array()) {
+        for (i, peer) in peers.iter().enumerate() {
+            if peer.get("pq_public_key").is_some() {
+                found.push(format!("peer[{}].pq_public_key", i));
+            }
+        }
+    }
+    if has("connector", "broker_pq_public_key") {
+        found.push("[connector] broker_pq_public_key".to_string());
+    }
+    found
+}
+
+/// Log [`UNUSED_MLKEM_KEYS_WARNING`] once, naming every static ML-KEM key
+/// the config text `content` still has. Returns whether it had any.
+///
+/// Called where a daemon or connector loads its config, not in
+/// [`Config::from_str`], which the enrollment API runs on every request.
+pub fn warn_unused_static_mlkem_keys(content: &str) -> bool {
+    let unused = unused_static_mlkem_keys(content);
+    if unused.is_empty() {
+        return false;
+    }
+    tracing::warn!("{}: {}", UNUSED_MLKEM_KEYS_WARNING, unused.join(", "));
+    true
 }
 
 impl Config {
@@ -521,30 +560,6 @@ impl Config {
             String::new()
         };
 
-        // For hybrid/pq-only modes, PQ key is required
-        if self.interface.mode.uses_pq_kex() {
-            if self.interface.pq_private_key.is_none() {
-                return Err(ConfigError::MissingField(format!(
-                    "pq_private_key is required for hybrid/pq-only modes{}",
-                    pq_only_hint
-                )));
-            }
-
-            // Validate PQ private key
-            if let Some(ref pq_key) = self.interface.pq_private_key {
-                let bytes = crate::b64::decode(pq_key).map_err(|_| {
-                    ConfigError::InvalidKey("pq_private_key is not valid base64".into())
-                })?;
-                if bytes.len() != crate::types::mlkem768::SECRET_KEY_SIZE {
-                    return Err(ConfigError::InvalidKey(format!(
-                        "pq_private_key has wrong size: {} (expected {})",
-                        bytes.len(),
-                        crate::types::mlkem768::SECRET_KEY_SIZE
-                    )));
-                }
-            }
-        }
-
         // For pq-only mode, ML-DSA signing key is required
         if self.interface.mode.uses_pq_auth() {
             if self.interface.mldsa_private_key.is_none() {
@@ -581,33 +596,6 @@ impl Config {
                     i,
                     peer_bytes.len()
                 )));
-            }
-
-            // For hybrid/pq-only modes, peer PQ key is required
-            if self.interface.mode.uses_pq_kex() {
-                if peer.pq_public_key.is_none() {
-                    return Err(ConfigError::MissingField(format!(
-                        "peer[{}].pq_public_key is required for hybrid/pq-only modes{}",
-                        i, pq_only_hint
-                    )));
-                }
-
-                if let Some(ref pq_pk) = peer.pq_public_key {
-                    let bytes = crate::b64::decode(pq_pk).map_err(|_| {
-                        ConfigError::InvalidKey(format!(
-                            "peer[{}].pq_public_key is not valid base64",
-                            i
-                        ))
-                    })?;
-                    if bytes.len() != crate::types::mlkem768::PUBLIC_KEY_SIZE {
-                        return Err(ConfigError::InvalidKey(format!(
-                            "peer[{}].pq_public_key has wrong size: {} (expected {})",
-                            i,
-                            bytes.len(),
-                            crate::types::mlkem768::PUBLIC_KEY_SIZE
-                        )));
-                    }
-                }
             }
 
             // For pq-only mode, peer ML-DSA public key is required
@@ -720,6 +708,7 @@ mode = "classic"
         // This is fine - the application treats empty as "auto"
     }
 
+    /// CRYPTO-9: hybrid mode needs no static ML-KEM key.
     #[test]
     fn test_protection_section() {
         let config_str = format!(
@@ -743,22 +732,73 @@ dns_leak_protection = true
     }
 
     #[test]
-    fn test_hybrid_requires_pq_key() {
+    fn test_hybrid_needs_no_static_mlkem_key() {
         let config_str = format!(
             r#"
 [interface]
 private_key = "{}"
 address = "10.0.0.1/24"
 mode = "hybrid"
+
+[[peer]]
+public_key = "{}"
+allowed_ips = "10.0.0.2/32"
 "#,
-            TEST_PRIVATE_KEY
+            TEST_PRIVATE_KEY, TEST_PUBLIC_KEY
         );
+        let config = Config::from_str(&config_str).unwrap();
+        assert_eq!(config.interface.mode, OperatingMode::Hybrid);
+        assert!(unused_static_mlkem_keys(&config_str).is_empty());
+        assert!(!warn_unused_static_mlkem_keys(&config_str));
+    }
 
-        let result = Config::from_str(&config_str);
-        assert!(result.is_err());
+    /// CRYPTO-9: a DyberVPN 0.3 hybrid config, with the static ML-KEM keys
+    /// 0.3 required, still loads. The keys are ignored (even malformed
+    /// ones) and reported for the warning.
+    #[test]
+    fn test_v0_3_hybrid_config_with_static_mlkem_keys_still_loads() {
+        let pq_sk = crate::b64::encode(vec![1u8; crate::types::mlkem768::SECRET_KEY_SIZE]);
+        let pq_pk = crate::b64::encode(vec![2u8; crate::types::mlkem768::PUBLIC_KEY_SIZE]);
+        let v0_3 = format!(
+            r#"
+[interface]
+private_key = "{key}"
+pq_private_key = "{pq_sk}"
+address = "10.0.0.1/24"
+listen_port = 51820
+mode = "hybrid"
 
-        let err = result.unwrap_err();
-        assert!(matches!(err, ConfigError::MissingField(_)));
+[[peer]]
+public_key = "{key}"
+pq_public_key = "{pq_pk}"
+allowed_ips = "10.0.0.2/32"
+
+[[peer]]
+public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+allowed_ips = "10.0.0.3/32"
+
+[[peer]]
+public_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+pq_public_key = "not base64!"
+allowed_ips = "10.0.0.4/32"
+"#,
+            key = TEST_PRIVATE_KEY,
+        );
+        let config = Config::from_str(&v0_3).unwrap();
+        assert_eq!(config.interface.mode, OperatingMode::Hybrid);
+        assert_eq!(config.peer.len(), 3);
+        assert_eq!(
+            unused_static_mlkem_keys(&v0_3),
+            [
+                "[interface] pq_private_key",
+                "peer[0].pq_public_key",
+                "peer[2].pq_public_key"
+            ]
+        );
+        assert!(warn_unused_static_mlkem_keys(&v0_3));
+        // Re-serializing drops them.
+        let out = toml::to_string(&config).unwrap();
+        assert!(!out.contains("pq_private_key") && !out.contains("pq_public_key"));
     }
 
     #[test]

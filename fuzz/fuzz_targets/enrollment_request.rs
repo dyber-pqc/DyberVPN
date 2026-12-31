@@ -34,7 +34,7 @@ use dybervpn_fuzz::*;
 use dybervpn_protocol::OperatingMode;
 use dybervpn_tunnel::enrollment::{
     fuzz_handle_request, EnrollResponse, EnrollmentConfig, MLDSA_PRIVATE_KEY_PLACEHOLDER,
-    MLKEM_PRIVATE_KEY_PLACEHOLDER, X25519_PRIVATE_KEY_PLACEHOLDER,
+    X25519_PRIVATE_KEY_PLACEHOLDER,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -52,9 +52,6 @@ fn server_config_text(mode: OperatingMode, crl: Option<&str>) -> String {
     let a = identity(CLIENT_A);
     let mut t = String::from("[interface]\nname = \"dvpn0\"\n");
     t += &format!("private_key = \"{}\"\n", s.secret_b64());
-    if mode != OperatingMode::Classic {
-        t += &format!("pq_private_key = \"{}\"\n", base64::encode(&s.mlkem_secret));
-    }
     if mode == OperatingMode::PqOnly {
         t += &format!(
             "mldsa_private_key = \"{}\"\n",
@@ -74,9 +71,6 @@ fn server_config_text(mode: OperatingMode, crl: Option<&str>) -> String {
     }
     t += "\n# Peer: alice\n[[peer]]\n";
     t += &format!("public_key = \"{}\"\n", a.public_b64());
-    if mode != OperatingMode::Classic {
-        t += &format!("pq_public_key = \"{}\"\n", base64::encode(&a.mlkem_public));
-    }
     if mode == OperatingMode::PqOnly {
         t += &format!(
             "mldsa_public_key = \"{}\"\n",
@@ -134,16 +128,9 @@ fn servers() -> &'static [Server; 4] {
 }
 
 fn fill_client_template(template: &str) -> String {
-    let mut t = template.replace(
+    let t = template.replace(
         X25519_PRIVATE_KEY_PLACEHOLDER,
         &format!("private_key = \"{}\"", identity(CLIENT_C).secret_b64()),
-    );
-    t = t.replace(
-        MLKEM_PRIVATE_KEY_PLACEHOLDER,
-        &format!(
-            "pq_private_key = \"{}\"",
-            base64::encode(&identity(CLIENT_C).mlkem_secret)
-        ),
     );
     t.replace(
         MLDSA_PRIVATE_KEY_PLACEHOLDER,

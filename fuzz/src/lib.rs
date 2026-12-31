@@ -632,7 +632,6 @@ pub fn broker_config(
         listen_udp: "127.0.0.1:0".parse().unwrap(),
         listen_control: "127.0.0.1:0".parse().unwrap(),
         private_key: server.secret_bytes,
-        pq_private_key: (mode != OperatingMode::Classic).then(|| server.mlkem_secret.clone()),
         mldsa_private_key: (mode == OperatingMode::PqOnly).then(|| server.mldsa_secret()),
         mode,
         authorized_connectors: [
@@ -671,7 +670,6 @@ pub fn now_unix() -> u64 {
 pub fn connector_registration_signature(
     nonce: &[u8; 32],
     public_key: &[u8; 32],
-    pq_public_key: Option<&str>,
     advertised_routes: &[String],
     service_name: &str,
     timestamp: u64,
@@ -680,7 +678,6 @@ pub fn connector_registration_signature(
     let msg = registration_signing_message(&RegistrationFields {
         nonce,
         public_key,
-        pq_public_key,
         advertised_routes,
         service_name,
         timestamp,
@@ -697,15 +694,13 @@ pub fn connector_registration_signature(
 pub fn connector_register_line(nonce: &[u8; 32], with_signature: bool) -> String {
     use dybervpn_tunnel::connector::ControlMessage;
     let public_key = identity(CONNECTOR).public_bytes();
-    let advertised_routes: Vec<String> =
-        vec!["192.168.1.0/24".into(), "192.168.200.0/24".into()];
+    let advertised_routes: Vec<String> = vec!["192.168.1.0/24".into(), "192.168.200.0/24".into()];
     let service_name = "intranet";
     let timestamp = now_unix();
     let signature = with_signature.then(|| {
         connector_registration_signature(
             nonce,
             &public_key,
-            None,
             &advertised_routes,
             service_name,
             timestamp,
@@ -713,7 +708,6 @@ pub fn connector_register_line(nonce: &[u8; 32], with_signature: bool) -> String
     });
     let msg = ControlMessage::Register {
         public_key: base64::encode(public_key),
-        pq_public_key: None,
         mldsa_signature: signature,
         advertised_routes,
         service_name: service_name.into(),
@@ -754,7 +748,10 @@ pub fn request_challenge(conn: &mut std::net::TcpStream) -> std::io::Result<[u8;
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "challenge nonce is not 32 bytes")),
         _ => Err(Error::new(
             ErrorKind::InvalidData,
-            format!("expected a Challenge, got {}", String::from_utf8_lossy(&line)),
+            format!(
+                "expected a Challenge, got {}",
+                String::from_utf8_lossy(&line)
+            ),
         )),
     }
 }
@@ -795,7 +792,6 @@ pub fn substitute_registration(data: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
         let sig = match serde_json::from_slice::<ControlMessage>(line) {
             Ok(ControlMessage::Register {
                 public_key,
-                pq_public_key,
                 advertised_routes,
                 service_name,
                 timestamp,
@@ -806,7 +802,6 @@ pub fn substitute_registration(data: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
                 connector_registration_signature(
                     &n,
                     &pk,
-                    pq_public_key.as_deref(),
                     &advertised_routes,
                     &service_name,
                     timestamp,

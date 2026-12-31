@@ -70,7 +70,7 @@ In classic and hybrid mode, peers authenticate with their X25519 static keys onl
 
 The contexts are defined in `crates/dybervpn-protocol/src/mldsa_context.rs`. DyberVPN v0.3 and earlier signed handshakes and connector registrations with the empty context, so v0.3 and v0.4 peers do not interoperate in PQ-only mode; the verification failure is logged with a hint that the peer may be running an older version. File signatures kept the empty context, so v0.3 release signatures still verify.
 
-No mode uses Ed25519: `dybervpn genkey` and `dybervpn init` no longer generate an Ed25519 key, and a `signing_private_key` line in an old config is ignored. ML-KEM-768 keys are generated per handshake; the static `pq_private_key` / `pq_public_key` config entries are still required by config validation in hybrid and PQ-only mode, but the handshake does not use them (CRYPTO-9).
+No mode uses Ed25519: `dybervpn genkey` and `dybervpn init` no longer generate an Ed25519 key, and a `signing_private_key` line in an old config is ignored. ML-KEM-768 keys are ephemeral, generated for each handshake, so there are no static ML-KEM keys either (CRYPTO-9): nothing generates, requires or uses `pq_private_key` / `pq_public_key` since v0.4. A DyberVPN 0.3 config that still has them loads, with a warning that they can be deleted, and the enrollment API ignores the `pq_public_key` a 0.3 client sends.
 
 ### Symmetric Encryption
 

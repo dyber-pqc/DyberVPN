@@ -9,7 +9,6 @@ name = "dvpn0"
 
 # Replace with your actual keys (dybervpn genkey -m pqonly)
 private_key = "REPLACE_WITH_YOUR_X25519_PRIVATE_KEY"
-pq_private_key = "REPLACE_WITH_YOUR_MLKEM768_PRIVATE_KEY"
 mldsa_private_key = "REPLACE_WITH_YOUR_MLDSA65_PRIVATE_KEY"
 
 listen_port = 51820
@@ -25,6 +24,5 @@ mode = "pqonly"  # pqonly (default since v0.4) | hybrid | classic
 # Uncomment and configure for each client:
 # [[peer]]
 # public_key = "CLIENT_X25519_PUBLIC_KEY"
-# pq_public_key = "CLIENT_MLKEM768_PUBLIC_KEY"
 # mldsa_public_key = "CLIENT_MLDSA65_PUBLIC_KEY"
 # allowed_ips = "10.0.0.2/32"

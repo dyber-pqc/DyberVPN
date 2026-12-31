@@ -31,7 +31,6 @@ mode = "pqonly"
 
 # Private keys (generate with: dybervpn genkey -m pqonly)
 private_key = "BASE64_X25519_PRIVATE_KEY"
-pq_private_key = "BASE64_MLKEM_PRIVATE_KEY"
 mldsa_private_key = "BASE64_MLDSA_PRIVATE_KEY"   # pqonly only
 
 # Route between clients and to networks behind the server (off by default)
@@ -41,7 +40,6 @@ mldsa_private_key = "BASE64_MLDSA_PRIVATE_KEY"   # pqonly only
 [[peer]]
 # Peer's public keys
 public_key = "BASE64_X25519_PUBLIC_KEY"
-pq_public_key = "BASE64_MLKEM_PUBLIC_KEY"
 mldsa_public_key = "BASE64_MLDSA_PUBLIC_KEY"     # pqonly only
 
 # Allowed IP ranges for this peer
@@ -62,12 +60,10 @@ address = "10.200.200.2/24"
 mode = "pqonly"
 
 private_key = "BASE64_X25519_PRIVATE_KEY"
-pq_private_key = "BASE64_MLKEM_PRIVATE_KEY"
 mldsa_private_key = "BASE64_MLDSA_PRIVATE_KEY"
 
 [[peer]]
 public_key = "BASE64_SERVER_X25519_PUBLIC_KEY"
-pq_public_key = "BASE64_SERVER_MLKEM_PUBLIC_KEY"
 mldsa_public_key = "BASE64_SERVER_MLDSA_PUBLIC_KEY"
 
 # Server endpoint (required for client)
@@ -94,11 +90,14 @@ persistent_keepalive = 25
 | `address` | string | Yes | - | VPN IP address (CIDR notation) |
 | `mode` | string | No | `pqonly` | Operating mode: `pqonly` (also `pq-only`), `hybrid` or `classic` |
 | `private_key` | string | Yes | - | X25519 private key (base64) |
-| `pq_private_key` | string | Yes* | - | ML-KEM private key (base64) |
 | `mldsa_private_key` | string | pqonly | - | ML-DSA private key (base64) |
 | `forwarding` | bool | No | `false` | Route between clients and to other networks (see [Routing](#routing-and-ip-forwarding)) |
 
-*Required for `hybrid` and `pqonly` modes.
+Configs written by DyberVPN 0.3 also have `pq_private_key` in `[interface]`
+and `pq_public_key` in each `[[peer]]`: static ML-KEM-768 keys. Nothing uses
+them since v0.4, because every hybrid and pq-only handshake generates a fresh
+(ephemeral) ML-KEM-768 key pair. Such a config still loads, with one warning
+that lists the keys, and the lines can be deleted.
 
 `dns` (list of IP addresses, optional) names the tunnel's DNS servers; DNS
 leak protection makes them the system resolvers.
@@ -146,7 +145,6 @@ Client tunnels only. Each value can also be turned on with the matching
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `public_key` | string | Yes | - | Peer's X25519 public key |
-| `pq_public_key` | string | Yes* | - | Peer's ML-KEM public key |
 | `mldsa_public_key` | string | pqonly | - | Peer's ML-DSA public key |
 | `allowed_ips` | string | Yes | - | Comma-separated CIDR ranges |
 | `endpoint` | string | Client | - | Peer's endpoint (host:port) |
@@ -237,8 +235,9 @@ Output (includes ML-DSA keys):
 [interface]
 mode = "pqonly"
 private_key = "..."
-pq_private_key = "..."
+# public_key = "..."
 mldsa_private_key = "..."
+# mldsa_public_key = "..."
 ```
 
 ### Generate Hybrid Keys
@@ -253,9 +252,10 @@ Output:
 mode = "hybrid"
 private_key = "..."
 # public_key = "..."
-pq_private_key = "..."
-# pq_public_key = "..."
 ```
+
+There is no ML-KEM key to generate: hybrid and pq-only handshakes generate a
+fresh ML-KEM-768 key pair every time.
 
 ## Validation
 
@@ -299,12 +299,10 @@ address = "10.0.0.1/24"
 mode = "pqonly"
 forwarding = true
 private_key = "SITE_A_PRIVATE"
-pq_private_key = "SITE_A_PQ_PRIVATE"
 mldsa_private_key = "SITE_A_MLDSA_PRIVATE"
 
 [[peer]]
 public_key = "SITE_B_PUBLIC"
-pq_public_key = "SITE_B_PQ_PUBLIC"
 mldsa_public_key = "SITE_B_MLDSA_PUBLIC"
 allowed_ips = "10.0.0.2/32, 192.168.2.0/24"
 ```
@@ -317,12 +315,10 @@ address = "10.0.0.2/24"
 mode = "pqonly"
 forwarding = true
 private_key = "SITE_B_PRIVATE"
-pq_private_key = "SITE_B_PQ_PRIVATE"
 mldsa_private_key = "SITE_B_MLDSA_PRIVATE"
 
 [[peer]]
 public_key = "SITE_A_PUBLIC"
-pq_public_key = "SITE_A_PQ_PUBLIC"
 mldsa_public_key = "SITE_A_MLDSA_PUBLIC"
 endpoint = "site-a.example.com:51820"
 allowed_ips = "10.0.0.1/32, 192.168.1.0/24"
@@ -340,12 +336,10 @@ name = "dvpn0"
 address = "10.200.200.50/24"
 mode = "pqonly"
 private_key = "..."
-pq_private_key = "..."
 mldsa_private_key = "..."
 
 [[peer]]
 public_key = "..."
-pq_public_key = "..."
 mldsa_public_key = "..."
 endpoint = "vpn.company.com:51820"
 allowed_ips = "0.0.0.0/0"  # Route all traffic
@@ -358,8 +352,8 @@ persistent_keepalive = 25
 
 1. **Invalid base64 key**: Ensure keys are properly base64 encoded
 2. **Mode mismatch**: Both endpoints must use the same mode
-3. **Missing PQ keys**: `hybrid` and `pqonly` modes require PQ keys; `pqonly`
-   (the default since v0.4) also requires ML-DSA keys
+3. **Missing ML-DSA keys**: `pqonly` (the default since v0.4) requires ML-DSA
+   keys; `hybrid` needs only the X25519 keys
 5. **Clients cannot reach each other or the LAN**: set `forwarding = true`
    (off by default since v0.4)
 4. **Port in use**: Check if another process is using the port

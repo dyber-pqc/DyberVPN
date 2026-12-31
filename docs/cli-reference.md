@@ -55,10 +55,6 @@ mode = "pqonly"
 private_key = "BASE64..."
 # public_key = "BASE64..."
 
-# Post-Quantum Keys (ML-KEM-768)
-pq_private_key = "BASE64..."
-# pq_public_key = "BASE64..."
-
 # Post-Quantum Signing Keys (ML-DSA-65)
 mldsa_private_key = "BASE64..."
 # mldsa_public_key = "BASE64..."
@@ -238,7 +234,7 @@ Summary:
 
 ```
 ✗ Configuration is invalid
-Error: Missing required field 'pq_private_key' for hybrid mode
+Error: mldsa_private_key is required for pq-only mode
 ```
 
 ---

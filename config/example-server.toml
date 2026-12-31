@@ -6,9 +6,6 @@
 # Classical X25519 private key (base64)
 private_key = "YOUR_X25519_PRIVATE_KEY_HERE"
 
-# Post-quantum private key (base64, ML-KEM-768) - hybrid and pq-only modes
-pq_private_key = "YOUR_MLKEM768_PRIVATE_KEY_HERE"
-
 # Post-quantum signing key (base64, ML-DSA-65) - pq-only mode
 mldsa_private_key = "YOUR_MLDSA65_PRIVATE_KEY_HERE"
 
@@ -38,8 +35,6 @@ backend = "auto"
 # [[peer]]
 # Peer's classical public key
 # public_key = "PEER_PUBLIC_KEY_HERE"
-# Peer's post-quantum public key (required for hybrid/pq-only modes)
-# pq_public_key = "PEER_PQ_PUBLIC_KEY_HERE"
 # Peer's ML-DSA-65 public key (required for pq-only mode)
 # mldsa_public_key = "PEER_MLDSA_PUBLIC_KEY_HERE"
 # Allowed IP ranges for this peer

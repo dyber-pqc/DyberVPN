@@ -46,7 +46,7 @@
 //!     curl -X POST https://server:8443/enroll \
 //!       -H "Authorization: Bearer your-secret-enrollment-token" \
 //!       -H "Content-Type: application/json" \
-//!       -d '{"name": "laptop", "public_key": "base64...", "pq_public_key": "base64..."}'
+//!       -d '{"name": "laptop", "public_key": "base64...", "mldsa_public_key": "base64..."}'
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dybervpn_protocol::types::{mldsa65, mlkem768};
+use dybervpn_protocol::types::mldsa65;
 use dybervpn_protocol::OperatingMode;
 use serde::{Deserialize, Serialize};
 
@@ -97,31 +97,25 @@ const CONFIG_LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
 /// present in the server config (see [`EnrollmentServer::set_max_enrollments`]).
 pub const DEFAULT_MAX_ENROLLMENTS: usize = 1000;
 
-/// Size of `dk_PKE` (384·k, k = 3) at the start of an ML-KEM-768
-/// decapsulation key (FIPS 203 §7.1).
-const MLKEM768_DK_PKE_SIZE: usize = 1152;
-
 /// Placeholder line for the client's X25519 private key in the returned
 /// client config template.
 pub const X25519_PRIVATE_KEY_PLACEHOLDER: &str = "# private_key = \"YOUR_X25519_PRIVATE_KEY\"";
-/// Placeholder line for the client's ML-KEM-768 private key (hybrid and
-/// pq-only modes).
-pub const MLKEM_PRIVATE_KEY_PLACEHOLDER: &str = "# pq_private_key = \"YOUR_MLKEM_PRIVATE_KEY\"";
 /// Placeholder line for the client's ML-DSA-65 private key (pq-only mode).
 pub const MLDSA_PRIVATE_KEY_PLACEHOLDER: &str = "# mldsa_private_key = \"YOUR_MLDSA_PRIVATE_KEY\"";
 
 // ─── Wire types ─────────────────────────────────────────────────────────────
 
 /// Enrollment request from client
+///
+/// A DyberVPN 0.3 client also sends `pq_public_key`, a static ML-KEM key
+/// nothing uses (ML-KEM keys are generated per handshake, audit CRYPTO-9);
+/// it is ignored.
 #[derive(Debug, Deserialize)]
 pub struct EnrollRequest {
     /// Client name (human-readable identifier)
     pub name: String,
     /// Client's X25519 public key (base64)
     pub public_key: String,
-    /// Client's ML-KEM-768 public key (base64, required for hybrid/pq-only)
-    #[serde(default)]
-    pub pq_public_key: Option<String>,
     /// Client's ML-DSA-65 public key (base64, required for pq-only)
     #[serde(default)]
     pub mldsa_public_key: Option<String>,
@@ -136,9 +130,6 @@ pub struct EnrollResponse {
     pub assigned_ip: String,
     /// Server's X25519 public key (base64)
     pub server_public_key: String,
-    /// Server's ML-KEM-768 public key (base64)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_pq_public_key: Option<String>,
     /// Server's ML-DSA-65 public key (base64, pq-only mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_mldsa_public_key: Option<String>,
@@ -226,40 +217,6 @@ fn is_valid_b64_key(s: &str, expected_len: usize) -> bool {
         return false;
     }
     matches!(dybervpn_protocol::b64::decode(s), Ok(bytes) if bytes.len() == expected_len)
-}
-
-/// Derive the ML-KEM-768 encapsulation (public) key from a decapsulation key.
-///
-/// FIPS 203 §7.1 lays the decapsulation key out as
-/// `dk_PKE (1152) ‖ ek (1184) ‖ H(ek) (32) ‖ z (32)`, so the public key is
-/// `dk[1152..2336]`. Taking the *last* 1184 bytes instead (the old code)
-/// yields `ek[64..] ‖ H(ek) ‖ z` — a broken key that also leaks the secret
-/// implicit-rejection seed `z` (security audit TUN-16).
-///
-/// Returns `None` unless `dk` is exactly 2400 bytes.
-pub fn mlkem768_public_key_from_secret(dk: &[u8]) -> Option<Vec<u8>> {
-    if dk.len() != mlkem768::SECRET_KEY_SIZE {
-        return None;
-    }
-    Some(dk[MLKEM768_DK_PKE_SIZE..MLKEM768_DK_PKE_SIZE + mlkem768::PUBLIC_KEY_SIZE].to_vec())
-}
-
-/// Check that an ML-KEM public key belongs to a secret key with an
-/// encapsulate/decapsulate round trip.
-fn mlkem_pair_matches(pk: &[u8], sk: &[u8]) -> bool {
-    let (Ok(pk), Ok(sk)) = (
-        dybervpn_protocol::MlKemPublicKey::from_bytes(pk),
-        dybervpn_protocol::MlKemSecretKey::from_bytes(sk),
-    ) else {
-        return false;
-    };
-    let backend = dybervpn_protocol::select_backend();
-    match backend.mlkem_encaps(&pk) {
-        Ok((ct, ss)) => {
-            matches!(backend.mlkem_decaps(&sk, &ct), Ok(ss2) if ss2.as_bytes() == ss.as_bytes())
-        }
-        Err(_) => false,
-    }
 }
 
 /// Check that an ML-DSA public key belongs to a secret key by signing and
@@ -1288,7 +1245,6 @@ struct ClientTemplate<'a> {
     subnet: &'a str,
     mode: OperatingMode,
     server_public_key: &'a str,
-    server_pq_public_key: Option<&'a str>,
     server_mldsa_public_key: Option<&'a str>,
 }
 
@@ -1300,8 +1256,7 @@ fn mode_name(mode: OperatingMode) -> String {
 /// Build the client config returned to the enrolling client.
 ///
 /// The client fills in the commented private-key placeholder lines
-/// ([`X25519_PRIVATE_KEY_PLACEHOLDER`], [`MLKEM_PRIVATE_KEY_PLACEHOLDER`],
-/// [`MLDSA_PRIVATE_KEY_PLACEHOLDER`]).
+/// ([`X25519_PRIVATE_KEY_PLACEHOLDER`], [`MLDSA_PRIVATE_KEY_PLACEHOLDER`]).
 fn build_client_config(t: &ClientTemplate<'_>) -> String {
     let mut c = format!(
         "# DyberVPN Client Configuration — {}\n\
@@ -1321,10 +1276,6 @@ fn build_client_config(t: &ClientTemplate<'_>) -> String {
         mode_name(t.mode),
         X25519_PRIVATE_KEY_PLACEHOLDER,
     );
-    if t.mode.uses_pq_kex() {
-        c.push_str(MLKEM_PRIVATE_KEY_PLACEHOLDER);
-        c.push('\n');
-    }
     if t.mode.uses_pq_auth() {
         c.push_str(MLDSA_PRIVATE_KEY_PLACEHOLDER);
         c.push('\n');
@@ -1334,9 +1285,6 @@ fn build_client_config(t: &ClientTemplate<'_>) -> String {
         "\n[[peer]]\npublic_key = \"{}\"\n",
         t.server_public_key
     ));
-    if let Some(pq) = t.server_pq_public_key {
-        c.push_str(&format!("pq_public_key = \"{}\"\n", pq));
-    }
     if let Some(mldsa) = t.server_mldsa_public_key {
         c.push_str(&format!("mldsa_public_key = \"{}\"\n", mldsa));
     }
@@ -1357,15 +1305,6 @@ fn check_client_template(template: &str, mode: OperatingMode) -> Result<(), Stri
             dybervpn_protocol::b64::encode([0x11u8; 32])
         ),
     );
-    if mode.uses_pq_kex() {
-        filled = filled.replace(
-            MLKEM_PRIVATE_KEY_PLACEHOLDER,
-            &format!(
-                "pq_private_key = \"{}\"",
-                dybervpn_protocol::b64::encode(vec![0u8; mlkem768::SECRET_KEY_SIZE])
-            ),
-        );
-    }
     if mode.uses_pq_auth() {
         filled = filled.replace(
             MLDSA_PRIVATE_KEY_PLACEHOLDER,
@@ -1704,13 +1643,6 @@ impl Inner {
         if client_key == [0u8; 32] {
             return Err(bad("public_key must not be all zeros"));
         }
-        if let Some(ref pq) = request.pq_public_key {
-            if !is_valid_b64_key(pq, mlkem768::PUBLIC_KEY_SIZE) {
-                return Err(bad(
-                    "pq_public_key must be base64 of a 1184-byte ML-KEM key",
-                ));
-            }
-        }
         if let Some(ref md) = request.mldsa_public_key {
             if !is_valid_b64_key(md, mldsa65::PUBLIC_KEY_SIZE) {
                 return Err(bad(
@@ -1720,21 +1652,12 @@ impl Inner {
         }
         // A key published in the project's git history (CICD-5) would also
         // make the server config unloadable on the next reload or restart.
-        let pq = request
-            .pq_public_key
-            .as_deref()
-            .and_then(|k| dybervpn_protocol::b64::decode(k).ok());
         let md = request
             .mldsa_public_key
             .as_deref()
             .and_then(|k| dybervpn_protocol::b64::decode(k).ok());
-        crate::leaked_keys::check_peer_keys(
-            "enrolling client",
-            &client_key,
-            pq.as_deref(),
-            md.as_deref(),
-        )
-        .map_err(|e| bad(&e))?;
+        crate::leaked_keys::check_peer_keys("enrolling client", &client_key, md.as_deref())
+            .map_err(|e| bad(&e))?;
 
         tracing::info!("Enrollment request: name='{}' from {}", request.name, addr);
 
@@ -1753,12 +1676,6 @@ impl Inner {
         let mode = server_config.interface.mode;
 
         // The keys the server's mode requires (TUN-6).
-        if mode.uses_pq_kex() && request.pq_public_key.is_none() {
-            return Err(bad(&format!(
-                "pq_public_key (ML-KEM-768) is required: server mode is {}",
-                mode_name(mode)
-            )));
-        }
         if mode.uses_pq_auth() && request.mldsa_public_key.is_none() {
             return Err(bad(
                 "mldsa_public_key (ML-DSA-65) is required: server mode is pqonly",
@@ -1777,24 +1694,6 @@ impl Inner {
         let server_public = x25519_dalek::PublicKey::from(&server_secret);
         let server_public_b64 = dybervpn_protocol::b64::encode(server_public.as_bytes());
 
-        let server_pq_public_b64 = match server_config.interface.pq_private_key.as_deref() {
-            Some(pq_priv) => {
-                let dk = dybervpn_protocol::b64::decode(pq_priv).unwrap_or_default();
-                match mlkem768_public_key_from_secret(&dk) {
-                    Some(ek) if !mode.uses_pq_kex() || mlkem_pair_matches(&ek, &dk) => {
-                        Some(dybervpn_protocol::b64::encode(ek))
-                    }
-                    _ => None,
-                }
-            }
-            None => None,
-        };
-        if mode.uses_pq_kex() && server_pq_public_b64.is_none() {
-            return Err((
-                500,
-                "cannot derive the server's ML-KEM public key from pq_private_key".to_string(),
-            ));
-        }
         let server_mldsa_public_b64 = if mode.uses_pq_auth() {
             Some(self.server_mldsa_public_key(&server_config, &current)?)
         } else {
@@ -1847,9 +1746,6 @@ impl Inner {
             addr.ip(),
             request.public_key,
         );
-        if let Some(ref pq_pk) = request.pq_public_key {
-            peer_block.push_str(&format!("pq_public_key = \"{}\"\n", pq_pk));
-        }
         if let Some(ref mldsa_pk) = request.mldsa_public_key {
             peer_block.push_str(&format!("mldsa_public_key = \"{}\"\n", mldsa_pk));
         }
@@ -1890,7 +1786,6 @@ impl Inner {
             subnet: &subnet,
             mode,
             server_public_key: &server_public_b64,
-            server_pq_public_key: server_pq_public_b64.as_deref(),
             server_mldsa_public_key: server_mldsa_public_b64.as_deref(),
         });
         check_client_template(&client_config, mode).map_err(|e| {
@@ -1928,7 +1823,6 @@ impl Inner {
             success: true,
             assigned_ip: client_ip.to_string(),
             server_public_key: server_public_b64,
-            server_pq_public_key: server_pq_public_b64,
             server_mldsa_public_key: server_mldsa_public_b64,
             client_config,
             mode: mode_name(mode),
@@ -1992,11 +1886,12 @@ mod tests {
 
     #[test]
     fn test_enroll_request_deserialize() {
+        // A DyberVPN 0.3 client also sends pq_public_key; it is ignored.
         let json = r#"{"name":"laptop","public_key":"abc123","pq_public_key":"def456"}"#;
         let req: EnrollRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.name, "laptop");
         assert_eq!(req.public_key, "abc123");
-        assert_eq!(req.pq_public_key, Some("def456".to_string()));
+        assert_eq!(req.mldsa_public_key, None);
     }
 
     // ─── C6 regression: enrollment field validation ──────────────────────────
@@ -2036,22 +1931,6 @@ mod tests {
                                                     // Injection attempts (non-base64 characters)
         assert!(!is_valid_b64_key("AAAA\"\nallowed_ips = \"0.0.0.0/0\"", 32));
         assert!(!is_valid_b64_key("has space", 32));
-    }
-
-    // ─── TUN-16: ML-KEM public key derivation ────────────────────────────────
-
-    #[test]
-    fn mlkem_public_key_derivation_matches_keypair() {
-        let backend = dybervpn_protocol::select_backend();
-        let (pk, sk) = backend.mlkem_keygen().unwrap();
-        let derived = mlkem768_public_key_from_secret(sk.as_bytes()).unwrap();
-        assert_eq!(derived, pk.as_bytes(), "derived key must equal the real ek");
-        // The old slice (last 1184 bytes) is wrong and contains the seed z.
-        let old = &sk.as_bytes()[sk.as_bytes().len() - mlkem768::PUBLIC_KEY_SIZE..];
-        assert_ne!(old, pk.as_bytes());
-        assert!(mlkem_pair_matches(&derived, sk.as_bytes()));
-        assert!(!mlkem_pair_matches(old, sk.as_bytes()));
-        assert!(mlkem768_public_key_from_secret(&sk.as_bytes()[1..]).is_none());
     }
 
     #[test]
@@ -2163,7 +2042,6 @@ mod tests {
 
     /// Server key material generated for a test config.
     struct TestKeys {
-        mlkem_pk: Option<Vec<u8>>,
         mldsa_pk: Option<Vec<u8>>,
     }
 
@@ -2186,19 +2064,8 @@ mod tests {
         let server_secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
         let server_private_b64 = dybervpn_protocol::b64::encode(server_secret.to_bytes());
 
-        let mut keys = TestKeys {
-            mlkem_pk: None,
-            mldsa_pk: None,
-        };
+        let mut keys = TestKeys { mldsa_pk: None };
         let mut pq_lines = String::new();
-        if mode == "hybrid" || mode == "pqonly" {
-            let (pk, sk) = backend.mlkem_keygen().unwrap();
-            pq_lines.push_str(&format!(
-                "pq_private_key = \"{}\"\n",
-                dybervpn_protocol::b64::encode(sk.as_bytes())
-            ));
-            keys.mlkem_pk = Some(pk.as_bytes().to_vec());
-        }
         if mode == "pqonly" {
             let (pk, sk) = backend.mldsa_keygen().unwrap();
             pq_lines.push_str(&format!(
@@ -2355,11 +2222,8 @@ mod tests {
         dybervpn_protocol::b64::encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
     }
 
-    fn enroll_body(name: &str, pk: &str, pq: Option<&[u8]>, mldsa: Option<&[u8]>) -> String {
+    fn enroll_body(name: &str, pk: &str, mldsa: Option<&[u8]>) -> String {
         let mut v = serde_json::json!({ "name": name, "public_key": pk });
-        if let Some(pq) = pq {
-            v["pq_public_key"] = dybervpn_protocol::b64::encode(pq).into();
-        }
         if let Some(md) = mldsa {
             v["mldsa_public_key"] = dybervpn_protocol::b64::encode(md).into();
         }
@@ -2617,12 +2481,7 @@ mod tests {
         assert_eq!(status, 400);
 
         // All-zero X25519 key → 400
-        let body = enroll_body(
-            "zero",
-            &dybervpn_protocol::b64::encode([0u8; 32]),
-            None,
-            None,
-        );
+        let body = enroll_body("zero", &dybervpn_protocol::b64::encode([0u8; 32]), None);
         let (status, _) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400);
     }
@@ -2642,17 +2501,17 @@ mod tests {
         let srv = TestServer::start(token, "classic", &extra, |_| {});
 
         // Same name (case-insensitive) as the comment → 409.
-        let body = enroll_body("alice", &x25519_public_b64(), None, None);
+        let body = enroll_body("alice", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 409, "{}", resp);
 
         // Same key under a new name → 409.
-        let body = enroll_body("alice2", &existing_key, None, None);
+        let body = enroll_body("alice2", &existing_key, None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 409, "{}", resp);
 
         // A fresh peer skips the taken .2 address.
-        let body = enroll_body("bob", &x25519_public_b64(), None, None);
+        let body = enroll_body("bob", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2663,10 +2522,10 @@ mod tests {
     fn enrollment_enforces_quota() {
         let token = "test-token-quota";
         let srv = TestServer::start(token, "classic", "", |s| s.set_max_enrollments(1));
-        let body = enroll_body("one", &x25519_public_b64(), None, None);
+        let body = enroll_body("one", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
-        let body = enroll_body("two", &x25519_public_b64(), None, None);
+        let body = enroll_body("two", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 403, "{}", resp);
         assert!(resp.contains("quota"));
@@ -2706,50 +2565,58 @@ mod tests {
         );
         let srv = TestServer::start(token, "classic", &extra, |_| {});
 
-        let body = enroll_body("new-laptop", &revoked_b64, None, None);
+        let body = enroll_body("new-laptop", &revoked_b64, None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 403, "{}", resp);
         assert!(!srv.config_text().contains(&revoked_b64));
 
-        let body = enroll_body("other-laptop", &x25519_public_b64(), None, None);
+        let body = enroll_body("other-laptop", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// CRYPTO-9: hybrid enrollment needs no ML-KEM key, and the static
+    /// `pq_public_key` a DyberVPN 0.3 client sends (even a malformed one) is
+    /// ignored: it is neither checked nor written to either config.
     #[test]
-    fn hybrid_enrollment_requires_pq_key_and_returns_real_server_key() {
+    fn hybrid_enrollment_needs_no_mlkem_key_and_ignores_a_v0_3_one() {
         let token = "test-token-hybrid";
         let srv = TestServer::start(token, "hybrid", "", |_| {});
-        let backend = dybervpn_protocol::select_backend();
-        let before = srv.config_text();
 
-        // Missing pq_public_key → 400, config untouched.
-        let body = enroll_body("h1", &x25519_public_b64(), None, None);
-        let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
-        assert_eq!(status, 400, "{}", resp);
-        assert!(resp.contains("pq_public_key"));
-
-        // Wrong-size pq_public_key → 400.
-        let body = enroll_body("h1", &x25519_public_b64(), Some(&[1u8; 1000]), None);
-        let (status, _) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
-        assert_eq!(status, 400);
-        assert_eq!(srv.config_text(), before);
-
-        // Correct request → 200 with the server's REAL ML-KEM public key.
-        let (client_pq, _) = backend.mlkem_keygen().unwrap();
-        let body = enroll_body("h1", &x25519_public_b64(), Some(client_pq.as_bytes()), None);
+        let body = enroll_body("h1", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
+        assert!(!resp.contains("pq_public_key"), "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
-        let server_pq =
-            dybervpn_protocol::b64::decode(resp.server_pq_public_key.as_ref().unwrap()).unwrap();
-        assert_eq!(Some(server_pq), srv.keys.mlkem_pk, "TUN-16: real ek");
-        assert!(resp.client_config.contains(MLKEM_PRIVATE_KEY_PLACEHOLDER));
+        assert!(
+            !resp.client_config.contains("pq_"),
+            "{}",
+            resp.client_config
+        );
         assert!(!resp.client_config.contains("mldsa"));
         assert_client_config_valid(&resp.client_config, OperatingMode::Hybrid);
-        dybervpn_protocol::Config::from_str(&srv.config_text()).expect("server config valid");
+
+        let mut v0_3 = serde_json::json!({ "name": "h2", "public_key": x25519_public_b64() });
+        v0_3["pq_public_key"] = "not an ML-KEM key".into();
+        let (status, resp) = http_request(
+            srv.addr,
+            "POST",
+            "/enroll",
+            Some(token),
+            Some(&v0_3.to_string()),
+        );
+        assert_eq!(status, 200, "{}", resp);
+
+        let server_config = srv.config_text();
+        assert!(
+            !server_config.contains("pq_public_key"),
+            "{}",
+            server_config
+        );
+        let parsed = dybervpn_protocol::Config::from_str(&server_config).expect("valid");
+        assert_eq!(parsed.peer.len(), 2);
     }
 
     #[test]
@@ -2759,22 +2626,16 @@ mod tests {
         let backend = dybervpn_protocol::select_backend();
         let before = srv.config_text();
 
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
 
         // Missing client ML-DSA key → 400.
-        let body = enroll_body("p1", &x25519_public_b64(), Some(pq.as_bytes()), None);
+        let body = enroll_body("p1", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400, "{}", resp);
         assert!(resp.contains("mldsa_public_key"));
 
         // Server ML-DSA key unknown → refused with a clear error.
-        let body = enroll_body(
-            "p1",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("p1", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 500, "{}", resp);
         assert!(
@@ -2794,14 +2655,8 @@ mod tests {
         let srv = TestServer::start(token, "pqonly", "", move |s| {
             s.set_server_mldsa_public_key(Some(wrong_b64))
         });
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "p1",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("p1", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 500, "{}", resp);
         assert!(resp.contains("does not match"), "{}", resp);
@@ -2825,14 +2680,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let backend = dybervpn_protocol::select_backend();
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "pq-laptop",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("pq-laptop", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2842,10 +2691,10 @@ mod tests {
             Some(server_mldsa_b64.as_str())
         );
 
-        // [interface]: the ML-DSA placeholder directly follows the ML-KEM one.
+        // [interface]: the ML-DSA placeholder directly follows the X25519 one.
         let expected = format!(
             "{}\n{}\n",
-            MLKEM_PRIVATE_KEY_PLACEHOLDER, MLDSA_PRIVATE_KEY_PLACEHOLDER
+            X25519_PRIVATE_KEY_PLACEHOLDER, MLDSA_PRIVATE_KEY_PLACEHOLDER
         );
         assert!(
             resp.client_config.contains(&expected),
@@ -2892,14 +2741,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let backend = dybervpn_protocol::select_backend();
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "pq-phone",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("pq-phone", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2918,7 +2761,7 @@ mod tests {
         let handles: Vec<_> = (0..6)
             .map(|i| {
                 std::thread::spawn(move || {
-                    let body = enroll_body(&format!("c{}", i), &x25519_public_b64(), None, None);
+                    let body = enroll_body(&format!("c{}", i), &x25519_public_b64(), None);
                     http_request(addr, "POST", "/enroll", Some(token), Some(&body)).0
                 })
             })
@@ -3054,7 +2897,7 @@ mod tests {
     fn repeated_auth_failures_are_rate_limited() {
         let token = "test-token-ratelimit";
         let srv = TestServer::start(token, "classic", "", |_| {});
-        let body = enroll_body("x", &x25519_public_b64(), None, None);
+        let body = enroll_body("x", &x25519_public_b64(), None);
         for _ in 0..AUTH_FAIL_LIMIT {
             let (status, _) = http_request(srv.addr, "POST", "/enroll", Some("wrong"), Some(&body));
             assert_eq!(status, 401);
@@ -3079,7 +2922,7 @@ mod tests {
         let token = "test-token-leaked";
         let srv = TestServer::start(token, "classic", "", |_| {});
         let before = srv.config_text();
-        let body = enroll_body("reused", &leaked, None, None);
+        let body = enroll_body("reused", &leaked, None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400, "{}", resp);
         assert!(resp.contains("git history"), "{}", resp);
@@ -3164,7 +3007,7 @@ mod tests {
             https_request(srv.addr, "POST", "/enroll", Some("wrong"), Some("{}")).unwrap();
         assert_eq!(status, 401);
 
-        let request = enroll_body("tls-client", &x25519_public_b64(), None, None);
+        let request = enroll_body("tls-client", &x25519_public_b64(), None);
         let (status, body) =
             https_request(srv.addr, "POST", "/enroll", Some(token), Some(&request)).unwrap();
         assert_eq!(status, 200, "{}", body);
