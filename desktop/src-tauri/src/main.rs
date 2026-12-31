@@ -122,7 +122,8 @@ struct CliStatusOutput {
 pub struct PeerInfo {
     pub index: usize,
     pub public_key: String,
-    pub pq_public_key: Option<String>,
+    /// The peer's ML-DSA-65 public key (pq-only mode).
+    pub mldsa_public_key: Option<String>,
     pub allowed_ips: String,
     pub endpoint: Option<String>,
     pub keepalive: u16,
@@ -1564,8 +1565,8 @@ async fn get_peers(
                         .and_then(|v| v.as_str())
                         .unwrap_or("—")
                         .to_string(),
-                    pq_public_key: p
-                        .get("pq_public_key")
+                    mldsa_public_key: p
+                        .get("mldsa_public_key")
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     allowed_ips: p

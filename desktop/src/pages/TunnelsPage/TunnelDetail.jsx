@@ -197,7 +197,7 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
                   <div className={styles.peerGrid}>
                     {[
                       ["Public Key", truncKey(peer.public_key), true],
-                      ["PQ Public Key", peer.pq_public_key ? `ML-KEM-768: ${truncKey(peer.pq_public_key)}` : "\u2014", true],
+                      ["ML-DSA Public Key", peer.mldsa_public_key ? `ML-DSA-65: ${truncKey(peer.mldsa_public_key)}` : "\u2014", true],
                       ["Allowed IPs", peer.allowed_ips, false],
                       ["Latency", isConnected && peerLatency != null ? `${Math.round(peerLatency)} ms` : "\u2014", false],
                       ["Handshake Protocol", tunnel.mode === "classic" ? "Noise IK" : "Hybrid PQ Noise", false],
@@ -234,7 +234,6 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
             <div>mode = <span className={styles.configString}>"{tunnel.mode}"</span></div>
             {tunnel.address && <div>address = <span className={styles.configString}>"{tunnel.address}"</span></div>}
             <div>private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>
-            {tunnel.mode !== "classic" && <div>pq_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
             {tunnel.mode === "pqonly" && <div>mldsa_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
             {(peers.length > 0 ? peers : [{ index: 0, endpoint: tunnel.endpoint }]).map(p => (
               <div key={p.index}>

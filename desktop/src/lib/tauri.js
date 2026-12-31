@@ -82,13 +82,11 @@ export async function invoke(cmd, args = {}) {
       return s + "=";
     };
     // Mirrors the real `dybervpn genkey -m <mode>` TOML output.
-    const mode = args.mode || "hybrid";
+    // No ML-KEM or Ed25519 keys: since v0.4 hybrid and pq-only generate a fresh
+    // ML-KEM key pair per handshake, and pq-only authenticates with ML-DSA.
+    const mode = args.mode || "pqonly";
     let out = `# DyberVPN Key Pair\n# Mode: ${mode}\n# Generated: ${new Date().toISOString()}\n\n[interface]\n`;
-    out += `private_key = "${b64(43)}"\n# public_key = "${b64(43)}"\n\n`;
-    out += `# Signing Keys\nsigning_private_key = "${b64(43)}"\n# signing_public_key = "${b64(43)}"\n`;
-    if (mode === "hybrid" || mode === "pqonly") {
-      out += `\n# Post-Quantum Keys (ML-KEM-768)\npq_private_key = "${b64(86)}"\n# pq_public_key = "${b64(86)}"\n`;
-    }
+    out += `mode = "${mode}"\nprivate_key = "${b64(43)}"\n# public_key = "${b64(43)}"\n`;
     if (mode === "pqonly") {
       out += `\n# Post-Quantum Signing Keys (ML-DSA-65)\nmldsa_private_key = "${b64(120)}"\n# mldsa_public_key = "${b64(86)}"\n`;
     }
@@ -112,7 +110,7 @@ export async function invoke(cmd, args = {}) {
     return [{
       index: 0,
       public_key: "aB3x9kQw2mN7pL4jR8vY5tHs6wE1dFg0",
-      pq_public_key: "7Fj2kL9mNx4pQr5tBv8wAy3zCd6eGh0i",
+      mldsa_public_key: "7Fj2kL9mNx4pQr5tBv8wAy3zCd6eGh0i",
       allowed_ips: "10.200.200.0/24",
       endpoint: "10.200.200.1:51820",
       keepalive: 25,
