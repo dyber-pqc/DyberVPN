@@ -7,25 +7,100 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release closes the open findings of the December 2026 security audit
+(docs/security-audit-2026-12.md). It changes the wire protocol and several
+defaults, so read "Upgrading from 0.3" first.
+
+### Upgrading from 0.3
+
+- **Upgrade every node together.** pq-only handshakes, and connector
+  registration with the Broker, do not work between 0.3 and 0.4. The logs say
+  the other side may be running an older DyberVPN.
+- **pq-only is the default mode.** A config without a `mode` line now needs
+  ML-DSA keys (`dybervpn genkey -m pqonly`) or `mode = "hybrid"`; it fails to
+  load with a message saying so. The same applies to the Broker, which also
+  needs an `mldsa_public_key` on every `[[broker.authorized_client]]` and
+  `[[broker.authorized_connector]]` in pq-only mode.
+- **Servers no longer route by default.** Without `[interface] forwarding =
+  true`, a server only accepts traffic addressed to itself and leaves
+  `net.ipv4.ip_forward` alone. Set it on servers that connect clients to each
+  other or to a LAN, or that act as a full-tunnel gateway.
+- **The enrollment API needs TLS on a network.** `dybervpn up` refuses to serve
+  it as plaintext HTTP on a non-loopback address. Set `[enrollment] tls_cert`
+  and `tls_key`, put it behind a TLS proxy on a loopback address, or opt into
+  cleartext with `insecure = true` / `--insecure`.
+- **Keys published in this repository's git history are refused.** Replace any
+  deployed key that came from commits 067e0ee, 4d6c2c5, e8bdb1a or 6598606.
+- **The Broker expires keys after 720 hours** (`[broker] key_max_age_hours`,
+  0 disables), like the tunnel daemon.
+- `dybervpn genkey` and `init` no longer print an Ed25519 key pair; no mode
+  ever used it.
+
+### Security
+
+- ML-DSA-65 signatures are bound to their purpose with FIPS 204 context
+  strings (`dybervpn/v2/handshake-init`, `dybervpn/v2/handshake-resp`,
+  `dybervpn/v2/connector-register`, `dybervpn/v2/key-check`), so a signature
+  made for one purpose never verifies for another (CRYPTO-6). Release and
+  `dybervpn sign` signatures keep the empty context, so 0.3 release signatures
+  still verify.
+- Secret keys and intermediate secrets are wiped from memory when no longer
+  needed: X25519, ML-DSA and ML-KEM secret keys, shared secrets, Noise chaining
+  keys, preshared keys and the data-plane ChaCha20-Poly1305 keys (CRYPTO-8).
+  There is no per-packet cost.
+- Connector registration can no longer be replayed (BRK-2). The Broker sends a
+  single-use 32-byte challenge on each control connection, and the
+  connector's ML-DSA signature covers it together with every registration
+  field (control protocol v2).
+- The Broker drops packets from and to a revoked, suspended or expired key from
+  the first packet after the revocation state changes, and checks the CRL file
+  every 5 seconds (BRK-8).
+- The audit log is tamper-evident (TUN-12). Records are hash-chained (`seq`,
+  `prev_hash`) across restarts and log rotation, and `dybervpn audit verify`
+  names the first edited, deleted, inserted or reordered record.
+- The enrollment API serves HTTPS itself (rustls), so enrollment tokens and
+  issued configs no longer need a separate proxy to be protected.
+- IP forwarding is opt-in (TUN-17); see "Upgrading from 0.3".
+- The daemon, `dybervpn broker`, `dybervpn check` and the enrollment API refuse
+  the keys that were published in the project's git history (CICD-5).
+
+### Added
+
+- `dybervpn audit verify [--rotated] [--json] <FILE>...`.
+- `[enrollment] tls_cert`, `tls_key` and `insecure`; `dybervpn up --insecure`.
+- `[interface] forwarding`.
+- `[broker] key_max_age_hours`.
+- `"pq-only"` is accepted as a spelling of `"pqonly"`.
+- Windows installers can be Authenticode-signed with an EV certificate on a
+  YubiKey: `scripts/windows-sign.ps1` and `scripts/build-desktop-windows.ps1`.
+  The release process is in docs/releasing.md.
+
+### Changed
+
+- `dybervpn genkey`, `init` and `enroll` produce pq-only configurations, and
+  the example configs are pq-only.
+- The NIST ACVP runner sends ML-DSA vectors with non-empty contexts through
+  DyberVPN's own crypto backend as well.
+- Documentation no longer says that classic and hybrid mode authenticate with
+  Ed25519 (they use X25519 static keys) or that the handshake KDF is
+  HKDF-SHA256 (it is HMAC-BLAKE2s).
+- Dependency updates, including thiserror 2, toml 1, nix 0.31, socket2 0.6,
+  axum 0.8, prometheus-client 0.26, dashmap 6, etherparse 0.21 and base64
+  0.23. Base64 input is still accepted with or without `=` padding, as before.
+
 ### Fixed
 
 - Metrics: counters were exported with a doubled suffix, for example
   `dybervpn_handshakes_total_total`. They are now exported under the names in
   docs/deployment.md (`dybervpn_handshakes_total`, `dybervpn_bytes_sent_total`
   and so on). Update dashboards or alerts that used the doubled names.
-
-### Changed
-
-- Dependency updates, including thiserror 2, toml 1, nix 0.31, socket2 0.6,
-  axum 0.8, prometheus-client 0.26, dashmap 6, etherparse 0.21 and base64
-  0.23. Base64 input is still accepted with or without `=` padding, as before.
+- `dybervpn init` wrote `allowed_ips` as a list, which the config parser
+  rejected.
 
 ### Planned
 
 - QUAC 100 hardware acceleration
 - FIPS 140-3 validated crypto module
-- macOS client support
-- Windows client support (TAP adapter)
 - iOS/Android mobile clients
 - Enterprise fleet management
 - Certificate-based authentication
