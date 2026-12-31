@@ -1,1 +1,6 @@
+# Scripts that run on Linux must keep LF endings, even when checked out on
+# Windows with core.autocrlf=true (a CR breaks the shebang and bash).
 scripts/*.sh text eol=lf
+tests/e2e/*.sh text eol=lf
+tests/e2e/*.py text eol=lf
+tests/e2e/*.lua text eol=lf
