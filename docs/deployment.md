@@ -116,6 +116,10 @@ sudo systemctl stop dybervpn
 docker pull ghcr.io/dyber-pqc/dybervpn:latest
 ```
 
+Tags: `:0.3.0` is one exact release; `:0.3` and `:0` follow the newest release
+in that line; `:latest` is the newest release. Pre-releases only get their exact
+tag. Pin an exact version in production.
+
 ### Run Container
 
 ```bash

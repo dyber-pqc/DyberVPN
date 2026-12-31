@@ -5,6 +5,26 @@ All notable changes to DyberVPN will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Container images: a release now also moves the rolling tags `:X.Y`, `:X`
+  and `:latest`, each only when it is the newest final release that tag
+  covers. Before this, `:0` and `:0.1` had pointed at 0.1.3 since that
+  release. The new Container Tags workflow repairs the tags of a release
+  that is already published.
+
+### Planned
+
+- QUAC 100 hardware acceleration
+- FIPS 140-3 validated crypto module
+- macOS client support
+- Windows client support (TAP adapter)
+- iOS/Android mobile clients
+- Enterprise fleet management
+- Certificate-based authentication
+
 ## [0.3.0] - 2026-12-31
 
 Security release. It fixes the findings of the December 2026 audit ([docs/security-audit-2026-12.md](docs/security-audit-2026-12.md)): 66 findings, 56 fixed, 7 partly fixed, 3 open (all Low or Info). Read **Upgrade notes** below before upgrading: several defaults now fail closed.
@@ -179,20 +199,6 @@ The full list is in the audit report under "Upgrade notes".
 - ML-DSA-65: ~291 µs keygen, ~328 µs sign, ~166 µs verify
 - Full hybrid handshake: ~250-300 µs
 - Full PQ-only handshake: ~2-3 ms
-
-## [Unreleased]
-
-### Planned
-
-- QUAC 100 hardware acceleration
-- FIPS 140-3 validated crypto module
-- macOS client support
-- Windows client support (TAP adapter)
-- iOS/Android mobile clients
-- Enterprise fleet management
-- Certificate-based authentication
-
----
 
 ## Version History
 
