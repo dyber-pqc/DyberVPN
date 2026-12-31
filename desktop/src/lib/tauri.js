@@ -44,8 +44,36 @@ export async function invoke(cmd, args = {}) {
   if (cmd === "import_config") {
     return { name: args.path?.split(/[\\/]/).pop()?.replace(".toml", "") || "Imported", endpoint: "10.200.200.1:51820", mode: "hybrid" };
   }
-  if (cmd === "connect_tunnel") { await new Promise(r => setTimeout(r, 1800)); return null; }
+  if (cmd === "connect_tunnel") {
+    // Demo: echo the requested protections the way `dybervpn up` reports them.
+    // Nothing is enforced in a browser.
+    await new Promise(r => setTimeout(r, 1800));
+    const p = args.protection || {};
+    const lockdown = !!window._demoLockdown?.enabled;
+    return {
+      interface: "dvpn0", os_interface: "dvpn0",
+      kill_switch: !!p.killSwitch, dns_leak_protection: !!p.dnsLeakProtection,
+      allow_lan: !!(p.killSwitch && p.allowLan), lockdown,
+      blocking: !!p.killSwitch || lockdown,
+      dns_servers: p.dnsLeakProtection ? ["10.200.200.1"] : [],
+    };
+  }
   if (cmd === "disconnect_tunnel") { await new Promise(r => setTimeout(r, 500)); return null; }
+  if (cmd === "get_lockdown_status" || cmd === "set_lockdown") {
+    if (cmd === "set_lockdown") {
+      await new Promise(r => setTimeout(r, 400));
+      window._demoLockdown = { enabled: !!args.enabled, allowLan: !!args.allowLan };
+    }
+    const l = window._demoLockdown || {};
+    return {
+      enabled: !!l.enabled, allow_lan: !!(l.enabled && l.allowLan), survives_reboot: !!l.enabled,
+      persistence: l.enabled ? "demo mode: nothing is enforced in a browser" : "",
+      firewall_active: false, blocking: false, tunnels: [],
+    };
+  }
+  if (cmd === "release_protection") return null;
+  if (cmd === "get_start_at_login") return !!window._demoStartAtLogin;
+  if (cmd === "set_start_at_login") { window._demoStartAtLogin = !!args.enabled; return !!args.enabled; }
   if (cmd === "generate_keys") {
     await new Promise(r => setTimeout(r, 600));
     const b64 = (len) => {

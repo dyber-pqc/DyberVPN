@@ -44,6 +44,31 @@ pub struct Config {
     /// Peer configurations
     #[serde(default)]
     pub peer: Vec<PeerConfig>,
+
+    /// Kill switch / DNS leak protection (optional, clients only)
+    #[serde(default)]
+    pub protection: ProtectionConfig,
+}
+
+/// Network protections a client tunnel turns on while it is up
+/// (`[protection]`). Each can also be enabled with the matching `dybervpn up`
+/// flag; the flag and the config key are OR'ed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionConfig {
+    /// Block all traffic that does not go through the tunnel while it is up
+    /// or reconnecting (and after a crash, until `dybervpn down`).
+    #[serde(default)]
+    pub kill_switch: bool,
+
+    /// Use the `[interface] dns` servers as the system resolvers while the
+    /// tunnel is up and block DNS (port 53) to any other server.
+    #[serde(default)]
+    pub dns_leak_protection: bool,
+
+    /// With the kill switch, still allow traffic to and from local networks
+    /// (RFC 1918, link-local, local multicast).
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 /// Interface (local) configuration
@@ -690,8 +715,31 @@ mode = "classic"
         assert_eq!(config.interface.mode, OperatingMode::Classic);
         assert_eq!(config.interface.mtu, 1420);
         assert_eq!(config.interface.name, "dvpn0");
+        assert_eq!(config.protection, ProtectionConfig::default());
         // When [hardware] section is omitted, we get Default which has empty string
         // This is fine - the application treats empty as "auto"
+    }
+
+    #[test]
+    fn test_protection_section() {
+        let config_str = format!(
+            r#"
+[interface]
+private_key = "{}"
+address = "10.0.0.2/24"
+mode = "classic"
+dns = ["10.0.0.1"]
+
+[protection]
+kill_switch = true
+dns_leak_protection = true
+"#,
+            TEST_PRIVATE_KEY
+        );
+        let config = Config::from_str(&config_str).unwrap();
+        assert!(config.protection.kill_switch);
+        assert!(config.protection.dns_leak_protection);
+        assert!(!config.protection.allow_lan);
     }
 
     #[test]

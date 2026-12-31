@@ -101,8 +101,43 @@ impl MacOsTun {
             )));
         }
 
-        // Get actual device name
-        let actual_name = format!("utun{}", unit - 1);
+        // Get the actual device name. With unit 0 the kernel picks the
+        // number, so ask it (UTUN_OPT_IFNAME) instead of computing
+        // `unit - 1`, which underflowed for auto-assigned units; the
+        // firewall rules need the real name.
+        let actual_name = {
+            const UTUN_OPT_IFNAME: libc::c_int = 2;
+            let mut buf = [0u8; libc::IFNAMSIZ];
+            let mut len = buf.len() as libc::socklen_t;
+            // SAFETY: `buf` is valid for `len` bytes and `len` is a valid
+            // in/out pointer.
+            let ret = unsafe {
+                libc::getsockopt(
+                    fd,
+                    SYSPROTO_CONTROL,
+                    UTUN_OPT_IFNAME,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            let queried = (ret == 0)
+                .then(|| {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    String::from_utf8_lossy(&buf[..end]).into_owned()
+                })
+                .filter(|n| n.starts_with("utun"));
+            match queried {
+                Some(n) => n,
+                None if unit > 0 => format!("utun{}", unit - 1),
+                None => {
+                    unsafe { libc::close(fd) };
+                    return Err(TunnelError::DeviceCreation(format!(
+                        "Failed to read the utun interface name: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+        };
 
         tracing::info!("Created TUN device: {}", actual_name);
 

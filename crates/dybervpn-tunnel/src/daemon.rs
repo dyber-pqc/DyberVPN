@@ -2094,6 +2094,12 @@ impl Daemon {
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown)
     }
+
+    /// OS name of the TUN device once [`Daemon::init`] has created it (on
+    /// macOS the kernel picks the `utunN` name).
+    pub fn interface_name(&self) -> Option<&str> {
+        self.tun.as_ref().map(|t| t.name())
+    }
 }
 
 /// Fuzzing entry points (feature `fuzzing`, used by `fuzz/`; not a stable

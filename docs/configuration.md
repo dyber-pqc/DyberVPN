@@ -100,6 +100,9 @@ persistent_keepalive = 25
 
 *Required for `hybrid` and `pqonly` modes.
 
+`dns` (list of IP addresses, optional) names the tunnel's DNS servers; DNS
+leak protection makes them the system resolvers.
+
 > **Since v0.4 the default mode is `pqonly`.** A config that does not set
 > `mode` and has no ML-DSA keys fails to load with
 > `mldsa_private_key is required for pq-only mode (since v0.4 the default
@@ -126,6 +129,17 @@ server routes:
 
 Set `forwarding = true` for site-to-site links, full-tunnel (`0.0.0.0/0`)
 clients, and any server that gives clients access to a LAN.
+
+### [protection] Section
+
+Client tunnels only. Each value can also be turned on with the matching
+`dybervpn up` flag. See [Network Protection](network-protection.md).
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `kill_switch` | bool | No | false | Block all traffic outside the tunnel while it runs and after it drops, until `dybervpn down` |
+| `dns_leak_protection` | bool | No | false | Use `[interface] dns` as the system resolvers and block DNS to any other server |
+| `allow_lan` | bool | No | false | Let local-network traffic through the kill switch |
 
 ### [[peer]] Section
 

@@ -17,6 +17,7 @@
 mod enroll;
 mod peers;
 mod pidfile;
+mod protect;
 mod secure_fs;
 
 use anyhow::{Context, Result};
@@ -81,6 +82,9 @@ enum Commands {
         /// and without tls_cert / tls_key, the daemon refuses to start.
         #[arg(long)]
         insecure: bool,
+
+        #[command(flatten)]
+        protection: protect::ProtectionArgs,
     },
 
     /// Stop the VPN tunnel
@@ -371,6 +375,13 @@ enum Commands {
         config: PathBuf,
     },
 
+    /// Lockdown mode: block all traffic outside DyberVPN tunnels, even while
+    /// no tunnel is connected
+    Lockdown {
+        #[command(subcommand)]
+        action: protect::LockdownAction,
+    },
+
     /// Audit log tools
     Audit {
         #[command(subcommand)]
@@ -423,7 +434,9 @@ fn main() -> Result<()> {
             config,
             foreground,
             insecure,
-        } => cmd_up(&config, foreground, insecure),
+            protection,
+        } => cmd_up(&config, foreground, insecure, protection),
+        Commands::Lockdown { action } => protect::cmd_lockdown(action),
         Commands::Down { interface } => cmd_down(&interface),
         Commands::Status { interface, json } => cmd_status(interface.as_deref(), json),
         Commands::Check { config } => cmd_check(&config),
@@ -1162,7 +1175,12 @@ fn interface_name_hint(config_path: &Path) -> String {
 }
 
 /// Start the VPN tunnel
-fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()> {
+fn cmd_up(
+    config_path: &PathBuf,
+    foreground: bool,
+    insecure: bool,
+    protection: protect::ProtectionArgs,
+) -> Result<()> {
     let config_str = std::fs::read_to_string(config_path).context("Failed to read config file")?;
 
     let config: Config = toml::from_str(&config_str).context("Failed to parse config file")?;
@@ -1170,6 +1188,9 @@ fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()>
     config.validate().context("Invalid configuration")?;
 
     let interface_name = config.interface.name.clone();
+
+    // Kill switch / DNS leak protection: checked before daemonizing.
+    let protection_plan = protect::plan_up(&config, protection)?;
 
     // BRK-15: an unparseable enrollment listen address is a hard error (it
     // used to silently become 0.0.0.0:8443). Checked before daemonizing.
@@ -1388,6 +1409,12 @@ fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()>
         }
     }
 
+    // Kill switch / DNS leak protection; prints the DYBERVPN_READY line.
+    if let Err(e) = protect::on_tunnel_up(&protection_plan, daemon.interface_name()) {
+        remove_pid_file(&pid_path_clone);
+        return Err(e).context("Failed to enable network protection");
+    }
+
     // Start enrollment API if enabled
     if let Some(enrollment_listen) = enrollment_listen {
         // Use the configured token, or generate a strong one. Generation uses
@@ -1488,6 +1515,11 @@ fn cmd_up(config_path: &PathBuf, foreground: bool, insecure: bool) -> Result<()>
 
     // Run the event loop
     let result = daemon.run();
+    if result.is_ok() {
+        // Clean stop: lift the kill switch and restore DNS. After an error
+        // they stay on (fail closed) until `dybervpn down`.
+        protect::on_tunnel_stopped(&interface_name);
+    }
 
     // Clean up PID file
     remove_pid_file(&pid_path);
@@ -1680,8 +1712,15 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
     Ok(tunnel_config)
 }
 
-/// Stop the VPN tunnel
+/// Stop the VPN tunnel, then remove the network protections it left behind
+/// (they outlive a crashed or killed daemon).
 fn cmd_down(interface: &str) -> Result<()> {
+    let stopped = cmd_down_process(interface);
+    let released = protect::on_down(interface);
+    stopped.and(released)
+}
+
+fn cmd_down_process(interface: &str) -> Result<()> {
     pidfile::validate_interface_arg(interface)?;
 
     let pid_file_to_use = match pidfile::find_pid_file(interface) {
