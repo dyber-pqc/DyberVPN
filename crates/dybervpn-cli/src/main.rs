@@ -1220,6 +1220,10 @@ fn cmd_up(
     let current_pid = std::process::id();
     write_pid_file(&pid_path, current_pid)?;
     tracing::info!("PID {} written to {}", current_pid, pid_path.display());
+    // For `dybervpn status`; the tunnel runs without it.
+    if let Err(e) = pidfile::write_mode_file(&pid_path, config_mode_name(config.interface.mode)) {
+        tracing::warn!("{:#}", e);
+    }
 
     // Set up cleanup on exit
     let pid_path_clone = pid_path.clone();
@@ -1846,9 +1850,11 @@ fn show_interface_status(interface: &str, json: bool) -> Result<()> {
     let mut state = "unknown";
     let mut pid: Option<i32> = None;
     let mut address: Option<String> = None;
+    let mut mode: Option<String> = None;
 
     // Check for PID file (trusted runtime directories only, BRK-13)
     if let Some(pf) = pidfile::find_pid_file(interface) {
+        mode = pidfile::read_mode_file(&pf);
         match pidfile::read_pid_file(&pf) {
             Ok(p) => match pidfile::process_state(p) {
                 pidfile::ProcessState::Dybervpn | pidfile::ProcessState::Unknown => {
@@ -1894,7 +1900,9 @@ fn show_interface_status(interface: &str, json: bool) -> Result<()> {
     let status = StatusOutput {
         interface: interface.to_string(),
         state: state.to_string(),
-        mode: "hybrid".to_string(), // TODO: Read from config
+        // Recorded by `dybervpn up`; "unknown" for a tunnel started by an
+        // older version or without a PID file.
+        mode: mode.unwrap_or_else(|| "unknown".to_string()),
         address,
         pid,
     };
