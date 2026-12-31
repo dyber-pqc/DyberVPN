@@ -15,9 +15,10 @@ use dashmap::DashMap;
 use dybervpn_protocol::{MlDsaPublicKey, OperatingMode};
 use dybervpn_tunnel::audit::{AuditLogger, EventCategory, EventOutcome, EventType};
 use dybervpn_tunnel::policy::PolicyEngine;
-use dybervpn_tunnel::revocation::RevocationEngine;
+use dybervpn_tunnel::revocation::{KeyStatus, RevocationEngine, SecurityConfig};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -66,8 +67,15 @@ pub(crate) struct BrokerState {
 
     /// Access control policy engine
     pub(crate) policy: RwLock<PolicyEngine>,
-    /// Key revocation engine (reloaded periodically, BRK-8)
-    pub(crate) revocation: RwLock<RevocationEngine>,
+    /// Key revocation engine: the CRL and key-age expiry (reloaded
+    /// periodically, BRK-8). Write it only through
+    /// [`BrokerState::revocation_write`], which moves `revocation_epoch` on.
+    revocation: RwLock<RevocationEngine>,
+    /// Moves on after every change to `revocation` and on every maintenance
+    /// pass (so key-age expiry is re-evaluated as time passes). Each peer
+    /// caches its key's status per epoch, which makes the per-packet check
+    /// one atomic load (BRK-8).
+    revocation_epoch: AtomicU64,
     /// Structured audit logger
     pub(crate) audit: RwLock<AuditLogger>,
 
@@ -116,6 +124,15 @@ impl BrokerState {
             client_entries.insert(entry.public_key, entry.clone());
         }
 
+        // Key-age expiry applies even before a CRL engine is installed (the
+        // first-seen times then stay in memory until an engine with a
+        // persistence path is set with `Broker::set_revocation`).
+        let revocation = RevocationEngine::new(SecurityConfig {
+            crl_path: None,
+            key_max_age_hours: config.key_max_age_hours,
+            ..SecurityConfig::default()
+        });
+
         Ok(Self {
             config,
             static_secret,
@@ -127,7 +144,9 @@ impl BrokerState {
             client_ip_map: DashMap::new(),
             registry: ServiceRegistry::new(),
             policy: RwLock::new(PolicyEngine::disabled()),
-            revocation: RwLock::new(RevocationEngine::disabled()),
+            revocation: RwLock::new(revocation),
+            // Peers start at epoch 0, so their first packet evaluates the key.
+            revocation_epoch: AtomicU64::new(1),
             audit: RwLock::new(AuditLogger::disabled()),
             authorized_clients,
             client_entries,
@@ -151,8 +170,14 @@ impl BrokerState {
         self.revocation.read().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn revocation_write(&self) -> RwLockWriteGuard<'_, RevocationEngine> {
-        self.revocation.write().unwrap_or_else(|p| p.into_inner())
+    /// Write access to the revocation engine. When the guard is dropped the
+    /// revocation epoch moves on, so every peer's cached key status is
+    /// re-evaluated on its next packet.
+    pub(crate) fn revocation_write(&self) -> RevocationWriteGuard<'_> {
+        RevocationWriteGuard {
+            guard: self.revocation.write().unwrap_or_else(|p| p.into_inner()),
+            epoch: &self.revocation_epoch,
+        }
     }
 
     pub(crate) fn audit(&self) -> AuditLogger {
@@ -167,9 +192,85 @@ impl BrokerState {
 
     // ─── Identity / authorization ───────────────────────────────────────
 
-    /// Whether `key` is revoked or suspended in the current CRL.
-    pub(crate) fn is_revoked(&self, key: &[u8; 32]) -> bool {
-        self.revocation_read().is_revoked(key)
+    /// Why `key` must not be used right now — revoked or suspended in the
+    /// CRL, or older than `key_max_age_hours` — or `None` if it may.
+    pub(crate) fn key_block_reason(&self, key: &[u8; 32]) -> Option<String> {
+        match self.revocation_read().check_key(key, None) {
+            KeyStatus::Valid => None,
+            KeyStatus::Revoked(reason) => Some(format!("key revoked ({})", reason)),
+            KeyStatus::Suspended(detail) => Some(format!("key suspended ({})", detail)),
+            KeyStatus::Expired(detail) => Some(format!("key expired ({})", detail)),
+        }
+    }
+
+    /// The per-packet revocation check (BRK-8): whether `peer`'s key is
+    /// revoked, suspended or expired. The answer is cached on the peer and
+    /// re-evaluated only when the revocation epoch has moved on, so the usual
+    /// cost is one atomic load: no lock and no allocation.
+    ///
+    /// The caller holds `peer` (a peer-map guard); this may briefly take the
+    /// revocation read lock. Nothing ever acquires a peer-map guard while
+    /// holding a revocation lock, so the order is deadlock-free.
+    pub(crate) fn peer_is_blocked(&self, peer: &mut BrokerPeer) -> bool {
+        let epoch = self.revocation_epoch.load(Ordering::Acquire);
+        if peer.revocation_epoch != epoch {
+            // Read under the lock after loading the epoch: a writer moves the
+            // epoch on while it still holds the write lock, so either this
+            // read sees its change or the next packet re-evaluates.
+            peer.key_blocked = self.revocation_read().is_blocked(&peer.public_key);
+            peer.revocation_epoch = epoch;
+        }
+        peer.key_blocked
+    }
+
+    /// Reload the CRL if its file changed since it was last examined (one
+    /// metadata read when it did not). Returns whether a new list was loaded;
+    /// the revocation epoch then moves on, so every peer's next packet
+    /// re-checks its key. A changed file that cannot be loaded keeps the
+    /// previous list.
+    pub(crate) fn poll_crl(&self) -> bool {
+        let mut engine = self.revocation.write().unwrap_or_else(|p| p.into_inner());
+        match engine.reload_if_changed() {
+            Ok(Some(_)) => {
+                // Still under the write lock, as in `RevocationWriteGuard`.
+                self.revocation_epoch.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!("{}", e);
+                false
+            }
+        }
+    }
+
+    /// Record that `key` was admitted (client handshake or connector
+    /// registration), so its age counts from now if it was never seen
+    /// before. The engine persists first-seen times when it has a path for
+    /// them. This cannot change any key's status, so the epoch stays.
+    pub(crate) fn note_key_admitted(&self, key: &[u8; 32]) {
+        self.revocation
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .register_peer(key);
+    }
+
+    /// Remove a peer whose key may no longer be used and audit why. Returns
+    /// whether a peer was removed.
+    pub(crate) fn evict_peer(&self, key: &[u8; 32], reason: &str) -> bool {
+        match self.remove_peer(key) {
+            Some(peer) => {
+                tracing::warn!(
+                    "Evicted {:?} {}: {}",
+                    peer.role,
+                    hex::encode(&key[..4]),
+                    reason
+                );
+                self.audit_disconnect(key, &peer, reason);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether `key` may connect as a client (BRK-1: fail-closed unless
@@ -415,6 +516,35 @@ impl BrokerState {
             peer.tx_bytes,
             peer.rx_bytes,
         );
+    }
+}
+
+/// Write guard of the revocation engine that moves the revocation epoch on
+/// when it is dropped (see [`BrokerState::revocation_write`]).
+pub(crate) struct RevocationWriteGuard<'a> {
+    guard: RwLockWriteGuard<'a, RevocationEngine>,
+    epoch: &'a AtomicU64,
+}
+
+impl Deref for RevocationWriteGuard<'_> {
+    type Target = RevocationEngine;
+
+    fn deref(&self) -> &RevocationEngine {
+        &self.guard
+    }
+}
+
+impl DerefMut for RevocationWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut RevocationEngine {
+        &mut self.guard
+    }
+}
+
+impl Drop for RevocationWriteGuard<'_> {
+    fn drop(&mut self) {
+        // This runs before the inner guard is released, so a reader that sees
+        // the new epoch waits for the lock and then reads the new state.
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
 

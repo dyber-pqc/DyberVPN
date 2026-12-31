@@ -7,6 +7,7 @@ max_clients = 100
 session_timeout = 300
 heartbeat_timeout = 120
 allow_all_traffic = true
+key_max_age_hours = 720
 authorized_clients = ["A+0Gr7dwF3rQZF2C9hy3X9+JhWTGVbylq9RWX4TUakU="]
 
 [[broker.authorized_client]]

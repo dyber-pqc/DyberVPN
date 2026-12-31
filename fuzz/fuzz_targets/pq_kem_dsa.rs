@@ -11,7 +11,7 @@
 //!   3  ML-DSA-65 verification with an arbitrary public key (a configured
 //!      peer key or a connector key from a config file)
 //!   4  the Broker's connector-registration check
-//!      (`dybervpn_broker::auth::verify_mldsa_auth`)
+//!      (`dybervpn_broker::auth::verify_registration`)
 //!   5  an ML-DSA-65 secret key from a config file
 //!      (`MlDsaKeyPair::from_secret_key_bytes` + `sign`)
 //!
@@ -87,11 +87,21 @@ fuzz_target!(|data: &[u8]| {
                 .unwrap()
                 .as_secs();
             let ts = now.wrapping_add_signed(i64::from(input.u16() as i16));
-            let key = exact(input.bytes(32), 32);
-            let key: [u8; 32] = key.try_into().unwrap();
+            let nonce: [u8; 32] = exact(input.bytes(32), 32).try_into().unwrap();
+            let key: [u8; 32] = exact(input.bytes(32), 32).try_into().unwrap();
+            let service_name = String::from_utf8_lossy(input.chunk()).into_owned();
+            let routes = vec![String::from_utf8_lossy(input.chunk()).into_owned()];
             let pk = input.chunk().to_vec();
             let sig = input.rest();
-            let _ = dybervpn_broker::auth::verify_mldsa_auth(&pk, &key, ts, sig);
+            let fields = dybervpn_broker::auth::RegistrationFields {
+                nonce: &nonce,
+                public_key: &key,
+                pq_public_key: None,
+                advertised_routes: &routes,
+                service_name: &service_name,
+                timestamp: ts,
+            };
+            let _ = dybervpn_broker::auth::verify_registration(&pk, &fields, sig);
         }
         _ => {
             let sk = exact(rest, MLDSA_SECRET_KEY_SIZE);

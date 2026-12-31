@@ -7,9 +7,18 @@
 //! 3. Routes handshake initiations by the initiator's *static key* (so an
 //!    existing session's `Tunn`, with its replay protection, is always used)
 //!    and everything else by endpoint
-//! 4. For data packets: decrypt → anti-spoofing → policy → re-encrypt
-//! 5. Spawns the control plane TCP server for Connector registration and a
-//!    maintenance task (rate-limiter reset, stale-peer reaping, revocation)
+//! 4. For data packets: revocation check → decrypt → anti-spoofing → policy
+//!    → revocation check of the destination → re-encrypt
+//! 5. Spawns the control plane TCP server for Connector registration, a CRL
+//!    watcher (every 5 s) and a maintenance task (rate-limiter reset,
+//!    stale-peer reaping, revocation)
+//!
+//! Revocation (security audit BRK-8): a key that is revoked or suspended in
+//! the CRL, or older than `key_max_age_hours`, is refused at handshake and
+//! registration, and every packet from or to it is dropped as soon as the
+//! revocation state says so; its peer is then evicted. The per-packet check
+//! is a per-peer flag cached against a revocation epoch, so it costs one
+//! atomic load per packet.
 
 use crate::config::{ip_in_any, BrokerConfig};
 use crate::control;
@@ -58,6 +67,8 @@ const MIN_ENCAP_BUF_SZ: usize = 8192;
 
 /// How often the stale-peer reaper and revocation sweep run.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the CRL file is checked for changes (as the tunnel daemon does).
+const CRL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the shared rate limiter's counter is reset (boringtun expects
 /// the owner of a shared limiter to drive this, ~1 s).
 const RATE_LIMITER_RESET_INTERVAL: Duration = Duration::from_secs(1);
@@ -217,7 +228,12 @@ impl Broker {
         *self.state.policy_write() = engine;
     }
 
-    /// Set the revocation engine
+    /// Set the revocation engine: the CRL, and the key-age limit with its
+    /// first-seen store. Build it from
+    /// [`BrokerConfig::revocation_config`] so that `key_max_age_hours`
+    /// applies; the engine's own settings are what the broker enforces.
+    /// Packets from peers whose keys the new engine blocks are dropped from
+    /// the next packet on.
     pub fn set_revocation(&mut self, engine: RevocationEngine) {
         *self.state.revocation_write() = engine;
     }
@@ -269,8 +285,9 @@ impl Broker {
     }
 
     /// Run one maintenance pass: reap stale peers, reload the CRL and evict
-    /// peers whose key is now revoked (security audit BRK-8). Runs
-    /// automatically every 30 s while [`Broker::run`] is active.
+    /// peers whose key is now revoked, suspended or older than
+    /// `key_max_age_hours` (security audit BRK-8). Runs automatically every
+    /// 30 s while [`Broker::run`] is active.
     pub fn run_maintenance(&self) {
         maintenance_pass(&self.state);
     }
@@ -325,6 +342,20 @@ impl Broker {
             loop {
                 tick.tick().await;
                 rl_state.rate_limiter.reset_count();
+            }
+        }));
+
+        // CRL watcher (BRK-8): a changed CRL file takes effect within
+        // CRL_POLL_INTERVAL, from each peer's next packet; blocked peers are
+        // then evicted.
+        let crl_state = Arc::clone(&self.state);
+        tasks.0.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(CRL_POLL_INTERVAL);
+            loop {
+                tick.tick().await;
+                if crl_state.poll_crl() {
+                    evict_blocked(&crl_state);
+                }
             }
         }));
 
@@ -438,6 +469,22 @@ impl Broker {
                     return out;
                 }
             };
+
+            // BRK-8: nothing from a revoked, suspended or expired key is
+            // processed, from the first packet after the revocation state
+            // changed (not only once the maintenance pass evicts the peer).
+            if st.peer_is_blocked(&mut peer) {
+                drop(peer);
+                tracing::debug!(
+                    "Dropping type-{} packet from blocked key {}",
+                    msg_type,
+                    hex::encode(&peer_key[..4])
+                );
+                if let Some(reason) = st.key_block_reason(&peer_key) {
+                    st.evict_peer(&peer_key, &reason);
+                }
+                return out;
+            }
 
             let result = decap_owned(peer.tunn.decapsulate(Some(src.ip()), packet, &mut buf));
             let mut authenticated = false;
@@ -723,6 +770,18 @@ impl Broker {
                 return out;
             }
         };
+        // BRK-8: never forward to a revoked, suspended or expired key.
+        if st.peer_is_blocked(&mut dst_peer) {
+            drop(dst_peer);
+            tracing::debug!(
+                "Dropping packet to blocked key {}",
+                hex::encode(&dst_key[..4])
+            );
+            if let Some(reason) = st.key_block_reason(&dst_key) {
+                st.evict_peer(&dst_key, &reason);
+            }
+            return out;
+        }
         let endpoint = dst_peer.endpoint;
         match dst_peer.tunn.encapsulate(plaintext, &mut buf) {
             TunnResult::WriteToNetwork(data) => {
@@ -778,17 +837,16 @@ impl Broker {
             }
         };
 
-        // BRK-8: revocation is checked on every handshake; a live peer whose
-        // key has since been revoked is evicted.
-        if st.is_revoked(&peer_key) {
+        // BRK-8: revocation and key age are checked on every handshake; a
+        // live peer whose key has since been revoked or expired is evicted.
+        if let Some(reason) = st.key_block_reason(&peer_key) {
             tracing::warn!(
-                "Rejected handshake from revoked key {}",
-                hex::encode(&peer_key[..4])
+                "Rejected handshake from {}: {}",
+                hex::encode(&peer_key[..4]),
+                reason
             );
-            if let Some(peer) = st.remove_peer(&peer_key) {
-                st.audit_disconnect(&peer_key, &peer, "key revoked");
-            }
-            st.audit_handshake(&peer_key, None, src, false, "key revoked");
+            st.evict_peer(&peer_key, &reason);
+            st.audit_handshake(&peer_key, None, src, false, &reason);
             return Vec::new();
         }
 
@@ -937,6 +995,8 @@ impl Broker {
             }
         }
         st.update_endpoint_mapping(&peer_key, None, src);
+        // BRK-8: the key's age counts from its first admission.
+        st.note_key_admitted(&peer_key);
 
         tracing::info!(
             "Client {} registered from {} (handshake response sent)",
@@ -949,7 +1009,7 @@ impl Broker {
 }
 
 /// One maintenance pass: reap stale peers, then reload the CRL and evict
-/// peers whose key is revoked.
+/// peers whose key is revoked, suspended or expired.
 fn maintenance_pass(state: &BrokerState) {
     for (key, peer) in reap_stale_peers(
         &state.peers,
@@ -961,30 +1021,29 @@ fn maintenance_pass(state: &BrokerState) {
     ) {
         state.audit_disconnect(&key, &peer, "idle timeout");
     }
-    evict_revoked_peers(state);
+    evict_blocked_peers(state);
 }
 
 /// BRK-8: reload the CRL from disk (if configured) and evict every peer whose
-/// key is now revoked or suspended.
-fn evict_revoked_peers(state: &BrokerState) {
+/// key is now revoked, suspended or older than `key_max_age_hours`.
+///
+/// The write access moves the revocation epoch on even when the CRL did not
+/// change, so every peer's cached status (and with it key-age expiry) is
+/// re-evaluated at least once per pass.
+fn evict_blocked_peers(state: &BrokerState) {
     if let Err(e) = state.revocation_write().reload() {
-        tracing::debug!("CRL reload failed (keeping previous list): {}", e);
+        tracing::warn!("CRL reload failed (keeping previous list): {}", e);
     }
+    evict_blocked(state);
+}
 
+/// Evict every peer whose key is revoked, suspended or expired.
+fn evict_blocked(state: &BrokerState) {
+    // Collect first: no revocation lock is held while touching the peer map.
     let keys: Vec<[u8; 32]> = state.peers.iter().map(|e| *e.key()).collect();
-    let revoked: Vec<[u8; 32]> = {
-        let rev = state.revocation_read();
-        keys.into_iter().filter(|k| rev.is_revoked(k)).collect()
-    };
-
-    for key in revoked {
-        if let Some(peer) = state.remove_peer(&key) {
-            tracing::warn!(
-                "Evicted {:?} {}: key revoked",
-                peer.role,
-                hex::encode(&key[..4])
-            );
-            state.audit_disconnect(&key, &peer, "key revoked");
+    for key in keys {
+        if let Some(reason) = state.key_block_reason(&key) {
+            state.evict_peer(&key, &reason);
         }
     }
 }
