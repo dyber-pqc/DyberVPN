@@ -6,11 +6,16 @@
 
 [interface]
 name = "dvpn0"
-private_key = "GENERATE_WITH_dybervpn_genkey_m_hybrid"
-pq_private_key = "GENERATE_WITH_dybervpn_genkey_m_hybrid"
+private_key = "GENERATE_WITH_dybervpn_genkey_m_pqonly"
+pq_private_key = "GENERATE_WITH_dybervpn_genkey_m_pqonly"
+mldsa_private_key = "GENERATE_WITH_dybervpn_genkey_m_pqonly"
 listen_port = 51820
 address = "10.200.200.1/24"
-mode = "hybrid"   # hybrid | pq-only | classic
+mode = "pqonly"   # pqonly (default since v0.4) | hybrid | classic
+
+# Route clients to the networks below (TUN-17: off unless set). The
+# [access_control] policy restricts what each role may reach.
+forwarding = true
 
 # ─── Hardware Acceleration (optional) ─────────────────────────────────────────
 [hardware]
@@ -21,6 +26,10 @@ backend = "auto"          # auto | software | quac100
 enabled = false
 # listen = "0.0.0.0:8443"
 # token = "CHANGE_ME_strong_random_token"
+# HTTPS (required for a non-loopback listen address since v0.4, unless
+# insecure = true): PEM certificate chain and private key
+# tls_cert = "/etc/dybervpn/enroll-fullchain.pem"
+# tls_key = "/etc/dybervpn/enroll-key.pem"
 
 # ─── Security / Key Lifecycle ─────────────────────────────────────────────────
 # Controls key revocation, age limits, and session expiry.
@@ -102,6 +111,7 @@ events = ["connection", "handshake", "policy", "key_management", "admin"]
 name = "alice-laptop"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
 pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.2/32"
 
 # Peer: bob-workstation (Engineering)
@@ -109,6 +119,7 @@ allowed_ips = "10.200.200.2/32"
 name = "bob-workstation"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
 pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.3/32"
 
 # Peer: charlie-admin (DevOps)
@@ -116,6 +127,7 @@ allowed_ips = "10.200.200.3/32"
 name = "charlie-admin"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
 pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.10/32"
 
 # Peer: contractor-01 (Contractors)
@@ -123,4 +135,5 @@ allowed_ips = "10.200.200.10/32"
 name = "contractor-01"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
 pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.50/32"

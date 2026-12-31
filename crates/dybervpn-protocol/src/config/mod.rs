@@ -82,6 +82,15 @@ pub struct InterfaceConfig {
     /// Interface name (optional, default "dvpn0")
     #[serde(default = "default_interface_name")]
     pub name: String,
+
+    /// Route traffic between clients, and from clients to other networks
+    /// (server only; security audit TUN-17). Off by default since v0.4:
+    /// clients then reach only this node's tunnel address, and the daemon
+    /// leaves the host's IP-forwarding sysctl alone. When on, the daemon
+    /// forwards client-to-client traffic and enables `net.ipv4.ip_forward`
+    /// on Linux; restrict it with an `[access_control]` policy.
+    #[serde(default)]
+    pub forwarding: bool,
 }
 
 fn default_mtu() -> u16 {
@@ -479,12 +488,21 @@ impl Config {
             )));
         }
 
+        // Appended to pq-only "key missing" errors: a pre-0.4 config without
+        // `mode` was hybrid and is pq-only now.
+        let pq_only_hint = if self.interface.mode.uses_pq_auth() {
+            format!(" ({})", crate::types::PQ_ONLY_DEFAULT_HINT)
+        } else {
+            String::new()
+        };
+
         // For hybrid/pq-only modes, PQ key is required
         if self.interface.mode.uses_pq_kex() {
             if self.interface.pq_private_key.is_none() {
-                return Err(ConfigError::MissingField(
-                    "pq_private_key is required for hybrid/pq-only modes".into(),
-                ));
+                return Err(ConfigError::MissingField(format!(
+                    "pq_private_key is required for hybrid/pq-only modes{}",
+                    pq_only_hint
+                )));
             }
 
             // Validate PQ private key
@@ -505,9 +523,10 @@ impl Config {
         // For pq-only mode, ML-DSA signing key is required
         if self.interface.mode.uses_pq_auth() {
             if self.interface.mldsa_private_key.is_none() {
-                return Err(ConfigError::MissingField(
-                    "mldsa_private_key is required for pq-only mode".into(),
-                ));
+                return Err(ConfigError::MissingField(format!(
+                    "mldsa_private_key is required for pq-only mode{}",
+                    pq_only_hint
+                )));
             }
 
             // Validate ML-DSA private key
@@ -543,8 +562,8 @@ impl Config {
             if self.interface.mode.uses_pq_kex() {
                 if peer.pq_public_key.is_none() {
                     return Err(ConfigError::MissingField(format!(
-                        "peer[{}].pq_public_key is required for hybrid/pq-only modes",
-                        i
+                        "peer[{}].pq_public_key is required for hybrid/pq-only modes{}",
+                        i, pq_only_hint
                     )));
                 }
 
@@ -570,8 +589,8 @@ impl Config {
             if self.interface.mode.uses_pq_auth() {
                 if peer.mldsa_public_key.is_none() {
                     return Err(ConfigError::MissingField(format!(
-                        "peer[{}].mldsa_public_key is required for pq-only mode",
-                        i
+                        "peer[{}].mldsa_public_key is required for pq-only mode{}",
+                        i, pq_only_hint
                     )));
                 }
 
@@ -745,5 +764,86 @@ mode = "classic"
 
         let result = Config::from_str(config_str);
         assert!(result.is_err());
+    }
+
+    /// v0.4: a config without `mode` is pq-only and needs ML-DSA keys; the
+    /// error says so and names the fix.
+    #[test]
+    fn test_default_mode_is_pq_only_with_clear_error() {
+        let pq_sk = crate::b64::encode(vec![1u8; crate::types::mlkem768::SECRET_KEY_SIZE]);
+        let config_str = format!(
+            "[interface]\nprivate_key = \"{}\"\npq_private_key = \"{}\"\n\
+             address = \"10.0.0.1/24\"\n",
+            TEST_PRIVATE_KEY, pq_sk
+        );
+        let err = Config::from_str(&config_str).unwrap_err().to_string();
+        assert!(err.contains("mldsa_private_key is required"), "{}", err);
+        assert!(
+            err.contains("since v0.4 the default mode is pq-only"),
+            "{}",
+            err
+        );
+        assert!(err.contains("dybervpn genkey -m pqonly"), "{}", err);
+        assert!(err.contains("mode = \"hybrid\""), "{}", err);
+
+        // An explicit hybrid config without ML-DSA keys still loads.
+        let hybrid = format!("{}mode = \"hybrid\"\n", config_str);
+        assert_eq!(
+            Config::from_str(&hybrid).unwrap().interface.mode,
+            OperatingMode::Hybrid
+        );
+
+        // With ML-DSA keys the default-mode config loads, and a peer without
+        // an ML-DSA public key gets the same hint.
+        let mldsa_sk = crate::b64::encode(vec![2u8; crate::types::mldsa65::SECRET_KEY_SIZE]);
+        let mlkem_pk = crate::b64::encode(vec![3u8; crate::types::mlkem768::PUBLIC_KEY_SIZE]);
+        let with_mldsa = format!("{}mldsa_private_key = \"{}\"\n", config_str, mldsa_sk);
+        let config = Config::from_str(&with_mldsa).unwrap();
+        assert_eq!(config.interface.mode, OperatingMode::PqOnly);
+        let with_peer = format!(
+            "{}[[peer]]\npublic_key = \"{}\"\npq_public_key = \"{}\"\n\
+             allowed_ips = \"10.0.0.2/32\"\n",
+            with_mldsa, TEST_PUBLIC_KEY, mlkem_pk
+        );
+        let err = Config::from_str(&with_peer).unwrap_err().to_string();
+        assert!(
+            err.contains("peer[0].mldsa_public_key is required"),
+            "{}",
+            err
+        );
+        assert!(err.contains("since v0.4"), "{}", err);
+    }
+
+    #[test]
+    fn test_forwarding_is_opt_in() {
+        let base = format!(
+            "[interface]\nprivate_key = \"{}\"\naddress = \"10.0.0.1/24\"\n\
+             mode = \"classic\"\nlisten_port = 51820\n",
+            TEST_PRIVATE_KEY
+        );
+        assert!(!Config::from_str(&base).unwrap().interface.forwarding);
+        let on = format!("{}forwarding = true\n", base);
+        assert!(Config::from_str(&on).unwrap().interface.forwarding);
+    }
+
+    #[test]
+    fn test_enrollment_tls_keys_come_in_pairs() {
+        let base = format!(
+            "[interface]\nprivate_key = \"{}\"\naddress = \"10.0.0.1/24\"\n\
+             mode = \"classic\"\nlisten_port = 51820\n[enrollment]\nenabled = true\n",
+            TEST_PRIVATE_KEY
+        );
+        let config = Config::from_str(&base).unwrap();
+        assert!(config.enrollment.tls_cert.is_none() && !config.enrollment.insecure);
+        let both = format!(
+            "{}tls_cert = \"c.pem\"\ntls_key = \"k.pem\"\ninsecure = true\n",
+            base
+        );
+        let config = Config::from_str(&both).unwrap();
+        assert_eq!(config.enrollment.tls_cert.as_deref(), Some("c.pem"));
+        assert!(config.enrollment.insecure);
+        let half = format!("{}tls_cert = \"c.pem\"\n", base);
+        let err = Config::from_str(&half).unwrap_err().to_string();
+        assert!(err.contains("tls_cert and tls_key"), "{}", err);
     }
 }

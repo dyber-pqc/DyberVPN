@@ -4,21 +4,18 @@
 [interface]
 name = "dvpn0"
 address = "10.200.200.2/24"
-mode = "hybrid"  # or "pqonly" for full PQ auth
+mode = "pqonly"  # default since v0.4; or "hybrid" (no ML-DSA keys)
 
-# Generate with: dybervpn genkey -m hybrid
+# Generate with: dybervpn genkey -m pqonly
 private_key = "YOUR_PRIVATE_KEY_HERE"
 pq_private_key = "YOUR_PQ_PRIVATE_KEY_HERE"
-
-# Only needed for pqonly mode:
-# mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
+mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
 
 [[peer]]
 # Server's public keys
 public_key = "SERVER_PUBLIC_KEY_HERE"
 pq_public_key = "SERVER_PQ_PUBLIC_KEY_HERE"
-# Only needed for pqonly mode:
-# mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY_HERE"
+mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY_HERE"
 allowed_ips = "10.200.200.0/24"
 endpoint = "dybervpn-server:51820"  # Docker service name
 persistent_keepalive = 25

@@ -24,38 +24,44 @@ dybervpn genkey [OPTIONS]
 
 | Option | Short | Values | Default | Description |
 |--------|-------|--------|---------|-------------|
-| `--mode` | `-m` | `hybrid`, `pqonly`, `classic` | `hybrid` | Key generation mode |
+| `--mode` | `-m` | `pqonly` (or `pq-only`), `hybrid`, `classic` | `pq-only` | Key generation mode; pq-only (the default since v0.4) adds ML-DSA-65 keys |
+| `--format` | `-f` | `toml`, `wg` | `toml` | Output format (`wg` prints only the X25519 private key) |
 
 **Examples:**
 
 ```bash
+# Generate PQ-only keys (ML-KEM + X25519 + ML-DSA), the default
+dybervpn genkey
+
 # Generate hybrid keys (ML-KEM + X25519)
 dybervpn genkey -m hybrid
-
-# Generate PQ-only keys (includes ML-DSA)
-dybervpn genkey -m pqonly
 
 # Generate classic WireGuard keys
 dybervpn genkey -m classic
 
 # Save to file
-dybervpn genkey -m hybrid > server_keys.txt
+dybervpn genkey > server_keys.txt
 ```
 
 **Output:**
 
 ```toml
 # DyberVPN Key Pair
-# Mode: Hybrid
-# Generated: 2026-02-24T12:00:00Z
+# Mode: PqOnly
+# Generated: 2026-12-31T12:00:00Z
 
 [interface]
+mode = "pqonly"
 private_key = "BASE64..."
 # public_key = "BASE64..."
 
 # Post-Quantum Keys (ML-KEM-768)
 pq_private_key = "BASE64..."
 # pq_public_key = "BASE64..."
+
+# Post-Quantum Signing Keys (ML-DSA-65)
+mldsa_private_key = "BASE64..."
+# mldsa_public_key = "BASE64..."
 ```
 
 ---

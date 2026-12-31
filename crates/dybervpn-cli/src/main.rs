@@ -53,8 +53,9 @@ struct Cli {
 enum Commands {
     /// Generate a new key pair (classical + post-quantum)
     Genkey {
-        /// Operating mode (hybrid, pq-only, classic)
-        #[arg(short, long, default_value = "hybrid")]
+        /// Operating mode (pq-only, hybrid, classic). pq-only, the default
+        /// since v0.4, adds ML-DSA-65 signing keys.
+        #[arg(short, long, default_value = "pq-only")]
         mode: String,
 
         /// Output format (toml, wg)
@@ -243,8 +244,9 @@ enum Commands {
         #[arg(short, long)]
         name: String,
 
-        /// Operating mode (hybrid, pq-only, classic)
-        #[arg(short, long, default_value = "hybrid")]
+        /// Operating mode (pq-only, hybrid, classic); must match the
+        /// server's. pq-only is the default since v0.4.
+        #[arg(short, long, default_value = "pq-only")]
         mode: String,
 
         /// Output directory for client config
@@ -580,6 +582,15 @@ fn cmd_audit_verify(files: &[PathBuf], rotated: bool, json: bool) -> Result<()> 
 }
 
 /// Generate a new key pair
+/// `mode` as written in config files (the serde form).
+fn config_mode_name(mode: OperatingMode) -> &'static str {
+    match mode {
+        OperatingMode::Hybrid => "hybrid",
+        OperatingMode::PqOnly => "pqonly",
+        OperatingMode::Classic => "classic",
+    }
+}
+
 fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
     let mode: OperatingMode = mode.parse().context("Invalid mode")?;
     let backend = select_backend();
@@ -601,6 +612,7 @@ fn cmd_genkey(mode: &str, format: &str) -> Result<()> {
             println!("# Generated: {}", chrono::Utc::now().to_rfc3339());
             println!();
             println!("[interface]");
+            println!("mode = \"{}\"", config_mode_name(mode));
             println!(
                 "private_key = \"{}\"",
                 dybervpn_protocol::b64::encode(x25519_priv)
@@ -1599,6 +1611,7 @@ fn convert_config(config: &Config) -> Result<TunnelConfig> {
         handshake_timeout: std::time::Duration::from_secs(5),
         verbose: false,
         connector,
+        forwarding: config.interface.forwarding,
     };
 
     // Convert peers
@@ -1978,10 +1991,11 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
 fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> {
     let backend = select_backend();
 
-    // Generate keys
+    // Generate keys: pq-only, the default mode since v0.4, needs ML-DSA-65
+    // signing keys on top of the X25519 and ML-KEM-768 keys.
     let (x25519_pub, x25519_priv) = backend.x25519_keygen()?;
-    let (_ed25519_pub, _ed25519_priv) = backend.ed25519_keygen()?;
     let (mlkem_pub, mlkem_priv) = backend.mlkem_keygen()?;
+    let (mldsa_pub, mldsa_priv) = backend.mldsa_keygen()?;
 
     let config_name = if server { "server.toml" } else { "client.toml" };
     let config_path = output.join(config_name);
@@ -1995,19 +2009,26 @@ fn cmd_init(server: bool, client: Option<&str>, output: &PathBuf) -> Result<()> 
 name = "dvpn0"
 private_key = "{}"
 pq_private_key = "{}"
+mldsa_private_key = "{}"
 listen_port = 51820
 address = "10.0.0.1/24"
-mode = "hybrid"
+mode = "pqonly"
 
-# Add peers below:
+# Route between clients and to other networks (off by default; restrict
+# it with an [access_control] policy when you turn it on):
+# forwarding = true
+
+# Add peers below (pq-only peers need all three public keys):
 # [[peer]]
 # public_key = "..."
 # pq_public_key = "..."
-# allowed_ips = ["10.0.0.2/32"]
+# mldsa_public_key = "..."
+# allowed_ips = "10.0.0.2/32"
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
             dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
         )
     } else {
         let server_addr = client.unwrap_or("SERVER_IP");
@@ -2019,20 +2040,23 @@ mode = "hybrid"
 name = "dvpn0"
 private_key = "{}"
 pq_private_key = "{}"
+mldsa_private_key = "{}"
 address = "10.0.0.2/24"
-mode = "hybrid"
+mode = "pqonly"
 
 [[peer]]
 # Replace with server's public keys
 public_key = "SERVER_PUBLIC_KEY"
 pq_public_key = "SERVER_PQ_PUBLIC_KEY"
+mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY"
 endpoint = "{}:51820"
-allowed_ips = ["0.0.0.0/0"]
+allowed_ips = "0.0.0.0/0"
 persistent_keepalive = 25
 "#,
             chrono::Utc::now().to_rfc3339(),
             dybervpn_protocol::b64::encode(x25519_priv),
             dybervpn_protocol::b64::encode(mlkem_priv.as_bytes()),
+            dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
             server_addr,
         )
     };
@@ -2047,8 +2071,12 @@ persistent_keepalive = 25
         dybervpn_protocol::b64::encode(x25519_pub)
     );
     println!(
-        "  ML-KEM:    {}...",
-        &dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())[..40]
+        "  ML-KEM:    {}",
+        dybervpn_protocol::b64::encode(mlkem_pub.as_bytes())
+    );
+    println!(
+        "  ML-DSA:    {}",
+        dybervpn_protocol::b64::encode(mldsa_pub.as_bytes())
     );
     println!();
 
@@ -2063,8 +2091,9 @@ persistent_keepalive = 25
         println!("Next steps:");
         println!("  1. Replace SERVER_PUBLIC_KEY with the server's X25519 public key");
         println!("  2. Replace SERVER_PQ_PUBLIC_KEY with the server's ML-KEM public key");
-        println!("  3. Replace SERVER_IP with the server's IP address");
-        println!("  4. Connect: dybervpn up -c {}", config_path.display());
+        println!("  3. Replace SERVER_MLDSA_PUBLIC_KEY with the server's ML-DSA public key");
+        println!("  4. Replace SERVER_IP with the server's IP address");
+        println!("  5. Connect: dybervpn up -c {}", config_path.display());
     }
 
     Ok(())
@@ -3866,6 +3895,31 @@ mod tests {
         );
         let err = get_crl_path(&without).unwrap_err().to_string();
         assert!(err.contains("crl_path"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_writes_pq_only_configs_with_mldsa_keys() {
+        use dybervpn_protocol::OperatingMode;
+
+        let dir = temp_dir("init");
+        super::cmd_init(true, None, &dir).unwrap();
+        let server: Config =
+            toml::from_str(&std::fs::read_to_string(dir.join("server.toml")).unwrap()).unwrap();
+        assert_eq!(server.interface.mode, OperatingMode::PqOnly);
+        assert!(!server.interface.forwarding);
+        server.validate().unwrap();
+
+        super::cmd_init(false, Some("203.0.113.7"), &dir).unwrap();
+        let client: Config =
+            toml::from_str(&std::fs::read_to_string(dir.join("client.toml")).unwrap()).unwrap();
+        assert_eq!(client.interface.mode, OperatingMode::PqOnly);
+        assert!(client.interface.mldsa_private_key.is_some());
+        assert_eq!(
+            client.peer[0].mldsa_public_key.as_deref(),
+            Some("SERVER_MLDSA_PUBLIC_KEY")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

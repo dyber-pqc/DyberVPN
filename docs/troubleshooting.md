@@ -128,7 +128,7 @@ Error: Key length mismatch
 
 ```bash
 # Regenerate keys
-dybervpn genkey -m hybrid > new_keys.txt
+dybervpn genkey -m pqonly > new_keys.txt
 
 # Verify key format
 echo "KEY_HERE" | base64 -d | wc -c
@@ -156,19 +156,27 @@ Both endpoints MUST use the same mode:
 
 ```toml
 # Server
-mode = "hybrid"
+mode = "pqonly"
 
 # Client (must match)
-mode = "hybrid"
+mode = "pqonly"
 ```
+
+A config without a `mode` line is `pqonly` since v0.4 (it was `hybrid`
+before), so an upgraded endpoint can stop matching a peer that still runs an
+older release. Set `mode` explicitly on both sides.
 
 ### 7. PQ-Only Mode Errors
 
 **Symptoms:**
 ```
-Error: Missing mldsa_private_key for pqonly mode
+Error: mldsa_private_key is required for pq-only mode (since v0.4 the default mode is pq-only: ...)
 Error: ML-DSA signature verification failed
 ```
+
+The first error after an upgrade to v0.4 means the config has no `mode`
+line: it used to be hybrid. Either add ML-DSA keys as below, or add
+`mode = "hybrid"` to keep the old mode.
 
 **Solutions:**
 
@@ -203,7 +211,12 @@ ip route | grep dvpn0
 # Check allowed_ips
 # Must include destination IP range
 
-# Enable IP forwarding (for routing)
+# Routing is off unless the server config sets forwarding = true (v0.4+);
+# the startup log says "Routing is off (forwarding = false)"
+grep forwarding /etc/dybervpn/server.toml
+
+# Enable IP forwarding (for client-to-LAN routing; the daemon does this
+# itself with forwarding = true unless its systemd unit forbids it)
 echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward
 
 # Check NAT (if routing to internet)
