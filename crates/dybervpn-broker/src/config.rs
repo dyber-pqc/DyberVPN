@@ -40,9 +40,6 @@ pub struct BrokerConfig {
     /// Broker's X25519 private key
     pub private_key: [u8; 32],
 
-    /// Broker's ML-KEM-768 private key (for hybrid/pq-only modes)
-    pub pq_private_key: Option<Vec<u8>>,
-
     /// Broker's ML-DSA-65 private key (required in pq-only mode: it signs the
     /// broker's handshake responses)
     pub mldsa_private_key: Option<Vec<u8>>,
@@ -156,7 +153,6 @@ impl Default for BrokerConfig {
             listen_udp: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51820),
             listen_control: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51821),
             private_key: [0u8; 32],
-            pq_private_key: None,
             mldsa_private_key: None,
             mode: DEFAULT_MODE,
             policy_file: None,
@@ -360,6 +356,12 @@ impl BrokerConfig {
     /// afterwards.
     pub fn from_section(section: &BrokerSection) -> BrokerResult<Self> {
         let private_key = decode_key32(&section.private_key, "private_key")?;
+        if section.legacy_pq_private_key.is_some() {
+            tracing::warn!(
+                "{}: [broker] pq_private_key",
+                dybervpn_protocol::config::UNUSED_MLKEM_KEYS_WARNING
+            );
+        }
 
         let listen_udp: SocketAddr = section
             .listen_udp
@@ -404,7 +406,6 @@ impl BrokerConfig {
             listen_udp,
             listen_control,
             private_key,
-            pq_private_key: decode_opt(&section.pq_private_key, "pq_private_key")?,
             mldsa_private_key: decode_opt(&section.mldsa_private_key, "mldsa_private_key")?,
             mode: section.mode,
             policy_file: section.policy_file.as_ref().map(PathBuf::from),
@@ -607,9 +608,12 @@ pub struct BrokerSection {
     /// X25519 private key (base64)
     pub private_key: String,
 
-    /// ML-KEM-768 private key (base64, optional)
-    #[serde(default)]
-    pub pq_private_key: Option<String>,
+    /// A DyberVPN 0.3 `pq_private_key` (static ML-KEM key). Unused and
+    /// ignored: ML-KEM keys are generated per handshake (audit CRYPTO-9).
+    /// Only its presence is kept, for the warning in
+    /// [`BrokerConfig::from_section`].
+    #[serde(default, rename = "pq_private_key")]
+    pub legacy_pq_private_key: Option<serde::de::IgnoredAny>,
 
     /// ML-DSA-65 private key (base64; required in pq-only mode)
     #[serde(default)]
@@ -1025,6 +1029,24 @@ mod tests {
         let rev = cfg.revocation_config();
         assert_eq!(rev.key_max_age_hours, 24);
         assert_eq!(rev.crl_path, None);
+    }
+
+    /// CRYPTO-9: a DyberVPN 0.3 broker config with its unused static ML-KEM
+    /// key (even a malformed one) still loads; the key is ignored.
+    #[test]
+    fn v0_3_pq_private_key_is_ignored() {
+        let toml_str = format!(
+            "[broker]\nprivate_key = \"{}\"\npq_private_key = \"not a key\"\nmode = \"classic\"\n",
+            dybervpn_protocol::b64::encode([9u8; 32]),
+        );
+        let file: BrokerConfigFile = toml::from_str(&toml_str).unwrap();
+        assert!(file.broker.legacy_pq_private_key.is_some());
+        let cfg = BrokerConfig::from_section(&file.broker).unwrap();
+        assert_eq!(cfg.private_key, [9u8; 32]);
+
+        let without = toml_str.replace("pq_private_key = \"not a key\"\n", "");
+        let file: BrokerConfigFile = toml::from_str(&without).unwrap();
+        assert!(file.broker.legacy_pq_private_key.is_none());
     }
 
     #[test]

@@ -122,7 +122,6 @@ mod tests {
     fn register_msg(pk: [u8; 32], routes: &[&str], name: &str, nonce: &[u8; 32]) -> ControlMessage {
         ControlMessage::Register {
             public_key: dybervpn_protocol::b64::encode(pk),
-            pq_public_key: None,
             mldsa_signature: None,
             advertised_routes: routes.iter().map(|r| r.to_string()).collect(),
             service_name: name.to_string(),
@@ -435,7 +434,6 @@ mod tests {
                     &RegistrationFields {
                         nonce,
                         public_key: &conn_pk,
-                        pq_public_key: None,
                         advertised_routes,
                         service_name,
                         timestamp,

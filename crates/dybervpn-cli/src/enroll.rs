@@ -570,20 +570,21 @@ fn post_enroll(
 pub struct ClientKeys {
     /// X25519 private key.
     pub x25519: String,
-    /// ML-KEM-768 decapsulation key (hybrid / pq-only).
-    pub mlkem: Option<String>,
     /// ML-DSA-65 signing key (pq-only).
     pub mldsa: Option<String>,
 }
 
-const KEY_NAMES: [&str; 3] = ["private_key", "pq_private_key", "mldsa_private_key"];
+const KEY_NAMES: [&str; 2] = ["private_key", "mldsa_private_key"];
+
+/// The static ML-KEM key slot of a DyberVPN 0.3 server's template. No
+/// static ML-KEM key exists any more (CRYPTO-9), so it is dropped.
+const UNUSED_KEY_NAME: &str = "pq_private_key";
 
 impl ClientKeys {
     fn get(&self, slot: usize) -> Option<&str> {
         match slot {
             0 => Some(self.x25519.as_str()),
-            1 => self.mlkem.as_deref(),
-            2 => self.mldsa.as_deref(),
+            1 => self.mldsa.as_deref(),
             _ => None,
         }
     }
@@ -623,17 +624,20 @@ pub fn check_allowed_sections(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// If `line` assigns (or is a commented-out placeholder for) one of the
-/// private-key fields, return its index into [`KEY_NAMES`].
-fn key_slot(line: &str) -> Option<usize> {
+/// The key `line` assigns, or is a commented-out placeholder for.
+fn assigned_key(line: &str) -> Option<&str> {
     let s = line.trim_start().trim_start_matches('#').trim_start();
     let key_end = s
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(s.len());
     let (key, rest) = s.split_at(key_end);
-    if !rest.trim_start().starts_with('=') {
-        return None;
-    }
+    rest.trim_start().starts_with('=').then_some(key)
+}
+
+/// If `line` assigns (or is a commented-out placeholder for) one of the
+/// private-key fields, return its index into [`KEY_NAMES`].
+fn key_slot(line: &str) -> Option<usize> {
+    let key = assigned_key(line)?;
     KEY_NAMES.iter().position(|k| *k == key)
 }
 
@@ -644,12 +648,12 @@ fn is_placeholder_banner(line: &str) -> bool {
 
 /// Put the locally generated private keys into the `[interface]` section.
 ///
-/// Any existing assignment or commented placeholder for `private_key`,
-/// `pq_private_key` or `mldsa_private_key` (e.g.
-/// `# mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY"`) is replaced in place;
-/// duplicates are dropped. A key with no placeholder is inserted after the
-/// preceding key (`pq_private_key` after `private_key`, `mldsa_private_key`
-/// after `pq_private_key`), or at the end of `[interface]`.
+/// Any existing assignment or commented placeholder for `private_key` or
+/// `mldsa_private_key` (e.g. `# mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY"`)
+/// is replaced in place; duplicates are dropped. A key with no placeholder is
+/// inserted after the preceding key (`mldsa_private_key` after
+/// `private_key`), or at the end of `[interface]`. The `pq_private_key`
+/// line of a DyberVPN 0.3 server's template is dropped.
 pub fn inject_private_keys(template: &str, keys: &ClientKeys) -> Result<String> {
     let lines: Vec<&str> = template.lines().collect();
     let mut start = None;
@@ -679,9 +683,9 @@ pub fn inject_private_keys(template: &str, keys: &ClientKeys) -> Result<String> 
         Slot(usize),
     }
     let mut body: Vec<Entry> = Vec::new();
-    let mut seen = [false; 3];
+    let mut seen = [false; KEY_NAMES.len()];
     for l in &lines[start + 1..end] {
-        if is_placeholder_banner(l) {
+        if is_placeholder_banner(l) || assigned_key(l) == Some(UNUSED_KEY_NAME) {
             continue;
         }
         if let Some(k) = key_slot(l) {
@@ -772,7 +776,6 @@ pub fn validate_enrolled_config(
         );
     }
     if cfg.interface.private_key != keys.x25519
-        || cfg.interface.pq_private_key.as_deref() != keys.mlkem.as_deref()
         || cfg.interface.mldsa_private_key.as_deref() != keys.mldsa.as_deref()
     {
         bail!("Server-supplied config overrides the locally generated private keys — refusing it");
@@ -845,19 +848,12 @@ pub fn run(args: &EnrollArgs) -> Result<()> {
     let (x25519_pub, x25519_priv) = backend.x25519_keygen().context("X25519 keygen failed")?;
     let mut keys = ClientKeys {
         x25519: dybervpn_protocol::b64::encode(x25519_priv),
-        mlkem: None,
         mldsa: None,
     };
     let mut request = serde_json::json!({
         "name": args.name,
         "public_key": dybervpn_protocol::b64::encode(x25519_pub),
     });
-    if mode.uses_pq_kex() {
-        let (pk, sk) = backend.mlkem_keygen().context("ML-KEM keygen failed")?;
-        request["pq_public_key"] =
-            serde_json::Value::String(dybervpn_protocol::b64::encode(pk.as_bytes()));
-        keys.mlkem = Some(dybervpn_protocol::b64::encode(sk.as_bytes()));
-    }
     if mode.uses_pq_auth() {
         // CRYPTO-3: keep the ML-DSA private key — it goes into the config.
         let (pk, sk) = backend.mldsa_keygen().context("ML-DSA keygen failed")?;
@@ -961,16 +957,16 @@ mod tests {
 
     const X25519: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
-    fn keys(mlkem: bool, mldsa: bool) -> ClientKeys {
+    fn keys(mldsa: bool) -> ClientKeys {
         ClientKeys {
             x25519: X25519.to_string(),
-            mlkem: mlkem.then(|| "TUxLRU0=".to_string()),
             mldsa: mldsa.then(|| "TUxEU0E=".to_string()),
         }
     }
 
-    /// Template as produced by the enrollment server (pq-only variant with
-    /// the ML-DSA placeholder the updated server emits).
+    /// Template as produced by a DyberVPN 0.3 enrollment server (pq-only
+    /// variant with the ML-DSA placeholder, plus the static ML-KEM
+    /// placeholder and key that 0.4 no longer uses).
     const PQ_ONLY_TEMPLATE: &str = "# DyberVPN Client Configuration — laptop\n\
 # Enrolled: 2026-01-01T00:00:00Z\n\
 # Server: 203.0.113.1:51820\n\
@@ -994,33 +990,33 @@ persistent_keepalive = 25\n";
 
     #[test]
     fn placeholders_are_replaced_including_mldsa() {
-        let k = keys(true, true);
+        let k = keys(true);
         let out = inject_private_keys(PQ_ONLY_TEMPLATE, &k).unwrap();
         assert!(!out.contains("YOUR_"));
         assert!(!out.contains("IMPORTANT"));
+        assert!(!out.contains("pq_private_key"), "{}", out);
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.interface.private_key, X25519);
-        assert_eq!(cfg.interface.pq_private_key.as_deref(), Some("TUxLRU0="));
         assert_eq!(cfg.interface.mldsa_private_key.as_deref(), Some("TUxEU0E="));
         assert_eq!(cfg.peer[0].mldsa_public_key.as_deref(), Some("TURTQQ=="));
         validate_enrolled_config(&out, "10.0.0.2".parse().unwrap(), &k).unwrap();
     }
 
     #[test]
-    fn mldsa_key_inserted_after_pq_key_when_no_placeholder() {
-        // Current server output: no ML-DSA placeholder at all.
+    fn mldsa_key_inserted_after_x25519_key_when_no_placeholder() {
+        // Older server output: no ML-DSA placeholder at all.
         let template =
             PQ_ONLY_TEMPLATE.replace("# mldsa_private_key = \"YOUR_MLDSA_PRIVATE_KEY\"\n", "");
-        let out = inject_private_keys(&template, &keys(true, true)).unwrap();
+        let out = inject_private_keys(&template, &keys(true)).unwrap();
         let lines: Vec<&str> = out.lines().collect();
-        let pq = lines
+        let x = lines
             .iter()
-            .position(|l| l.starts_with("pq_private_key"))
+            .position(|l| l.starts_with("private_key"))
             .unwrap();
-        assert!(lines[pq + 1].starts_with("mldsa_private_key = \"TUxEU0E=\""));
+        assert!(lines[x + 1].starts_with("mldsa_private_key = \"TUxEU0E=\""));
         // Still inside [interface] (before the [[peer]] header).
         let peer = lines.iter().position(|l| *l == "[[peer]]").unwrap();
-        assert!(pq + 1 < peer);
+        assert!(x + 1 < peer);
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.interface.mldsa_private_key.as_deref(), Some("TUxEU0E="));
     }
@@ -1038,12 +1034,12 @@ mode = \"hybrid\"\n\
 [[peer]]\n\
 public_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\
 allowed_ips = \"10.0.0.0/24\"\n";
-        let k = keys(true, false);
+        let k = keys(false);
         let out = inject_private_keys(template, &k).unwrap();
         assert!(!out.contains("U0VSVkVSQ0hPU0VO"));
+        assert!(!out.contains("pq_private_key"), "{}", out);
         let cfg = validate_enrolled_config(&out, "10.0.0.7".parse().unwrap(), &k).unwrap();
         assert_eq!(cfg.interface.private_key, X25519);
-        assert_eq!(cfg.interface.pq_private_key.as_deref(), Some("TUxLRU0="));
         assert!(cfg.interface.mldsa_private_key.is_none());
 
         // Completely absent keys are appended to the end of [interface].
@@ -1051,7 +1047,6 @@ allowed_ips = \"10.0.0.0/24\"\n";
         let out = inject_private_keys(bare, &k).unwrap();
         let cfg: Config = toml::from_str(&out).unwrap();
         assert_eq!(cfg.interface.private_key, X25519);
-        assert_eq!(cfg.interface.pq_private_key.as_deref(), Some("TUxLRU0="));
         assert_eq!(cfg.peer.len(), 1);
     }
 
@@ -1060,10 +1055,10 @@ allowed_ips = \"10.0.0.0/24\"\n";
         let template = "[interface]\naddress = \"10.0.0.2/24\"\nmode = \"classic\"\n\
 # private_key = \"YOUR_X25519_PRIVATE_KEY\"\n# pq_private_key = \"YOUR_MLKEM_PRIVATE_KEY\"\n\
 \n[[peer]]\npublic_key = \"k\"\nallowed_ips = \"10.0.0.0/24\"\n";
-        let out = inject_private_keys(template, &keys(false, false)).unwrap();
+        let out = inject_private_keys(template, &keys(false)).unwrap();
         assert!(!out.contains("pq_private_key"));
         let cfg: Config = toml::from_str(&out).unwrap();
-        assert!(cfg.interface.pq_private_key.is_none());
+        assert_eq!(cfg.interface.private_key, X25519);
     }
 
     #[test]
@@ -1086,7 +1081,7 @@ allowed_ips = \"10.0.0.0/24\"\n";
                 err
             );
             // Also rejected after key injection.
-            let k = keys(true, true);
+            let k = keys(true);
             let out = inject_private_keys(&text, &k).unwrap();
             assert!(validate_enrolled_config(&out, "10.0.0.2".parse().unwrap(), &k).is_err());
         }
@@ -1098,7 +1093,7 @@ allowed_ips = \"10.0.0.0/24\"\n";
 
     #[test]
     fn enrolled_config_must_match_assigned_ip_and_iface_name() {
-        let k = keys(true, true);
+        let k = keys(true);
         let out = inject_private_keys(PQ_ONLY_TEMPLATE, &k).unwrap();
         assert!(validate_enrolled_config(&out, "10.0.0.3".parse().unwrap(), &k).is_err());
         let bad_name = out.replace("name = \"dvpn0\"", "name = \"../../x\"");
@@ -1293,7 +1288,6 @@ allowed_ips = \"10.0.0.0/24\"\n";
 
         let backend = select_backend();
         let (_, x_priv) = backend.x25519_keygen().unwrap();
-        let (_, pq_priv) = backend.mlkem_keygen().unwrap();
         let (mldsa_pub, mldsa_priv) = backend.mldsa_keygen().unwrap();
         let mldsa_pub_b64 = dybervpn_protocol::b64::encode(mldsa_pub.as_bytes());
 
@@ -1311,11 +1305,10 @@ allowed_ips = \"10.0.0.0/24\"\n";
         std::fs::write(
             &server_config_path,
             format!(
-                "[interface]\nprivate_key = \"{}\"\npq_private_key = \"{}\"\n\
+                "[interface]\nprivate_key = \"{}\"\n\
                  mldsa_private_key = \"{}\"\nlisten_port = 51820\n\
                  address = \"10.77.0.1/24\"\nmode = \"{}\"\n",
                 dybervpn_protocol::b64::encode(x_priv),
-                dybervpn_protocol::b64::encode(pq_priv.as_bytes()),
                 dybervpn_protocol::b64::encode(mldsa_priv.as_bytes()),
                 mode
             ),
@@ -1401,11 +1394,9 @@ allowed_ips = \"10.0.0.0/24\"\n";
                     .len(),
                 32
             );
-            let pq = cfg.interface.pq_private_key.as_deref().expect("pq key");
-            assert_eq!(
-                dybervpn_protocol::b64::decode(pq).unwrap().len(),
-                dybervpn_protocol::types::mlkem768::SECRET_KEY_SIZE
-            );
+            // No static ML-KEM key (CRYPTO-9).
+            assert!(!text.contains("pq_private_key"), "{}", text);
+            assert!(!text.contains("pq_public_key"), "{}", text);
             if client_mode == "pq-only" {
                 // CRYPTO-3: the ML-DSA private key is kept and written.
                 let k = cfg

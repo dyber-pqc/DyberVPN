@@ -14,6 +14,12 @@
 //! reloads, the broker (`dybervpn broker`) and the enrollment API refuse them.
 //! (The Ed25519 "signing" keys in those commits are not used by any
 //! handshake, so they are not listed.)
+//!
+//! The ML-KEM-768 fingerprints stay on the list, but since v0.4 no config
+//! carries a static ML-KEM key (ML-KEM keys are generated per handshake,
+//! audit CRYPTO-9), so the checks below take none. A leaked config that
+//! still has its `pq_private_key` also has its leaked X25519 key, which is
+//! refused.
 
 use sha2::{Digest, Sha256};
 
@@ -150,10 +156,6 @@ const LEAKED: &[Leaked] = &[
     },
 ];
 
-/// Byte range of the encapsulation key inside an ML-KEM-768 decapsulation
-/// key (FIPS 203: `dk = dk_pke || ek || H(ek) || z`).
-const MLKEM768_EK_IN_DK: std::ops::Range<usize> = 1152..1152 + 1184;
-
 /// Where `public_key` was published, if it is on the denylist.
 pub fn leaked_source(kind: KeyKind, public_key: &[u8]) -> Option<&'static str> {
     let fingerprint = hex::encode(Sha256::digest(public_key));
@@ -181,20 +183,15 @@ pub fn check_public_key(kind: KeyKind, public_key: &[u8], role: &str) -> Result<
     }
 }
 
-/// Check our own keys: the public keys derived from the X25519, ML-KEM-768
-/// and (if any) ML-DSA-65 private keys.
+/// Check our own keys: the public keys derived from the X25519 and (if any)
+/// ML-DSA-65 private keys.
 pub fn check_private_keys(
     x25519_private: &[u8; 32],
-    mlkem_private: Option<&[u8]>,
     mldsa_private: Option<&[u8]>,
 ) -> Result<(), String> {
     let secret = x25519_dalek::StaticSecret::from(*x25519_private);
     let public = x25519_dalek::PublicKey::from(&secret);
     check_public_key(KeyKind::X25519, public.as_bytes(), "interface private_key")?;
-
-    if let Some(ek) = mlkem_private.and_then(|dk| dk.get(MLKEM768_EK_IN_DK)) {
-        check_public_key(KeyKind::MlKem768, ek, "interface pq_private_key")?;
-    }
 
     // A malformed ML-DSA key is reported by the regular validation.
     if let Some(pk) = mldsa_private.and_then(mldsa_public_from_secret) {
@@ -216,7 +213,6 @@ fn mldsa_public_from_secret(sk: &[u8]) -> Option<Vec<u8>> {
 pub fn check_peer_keys(
     role: &str,
     x25519_public: &[u8],
-    mlkem_public: Option<&[u8]>,
     mldsa_public: Option<&[u8]>,
 ) -> Result<(), String> {
     check_public_key(
@@ -224,9 +220,6 @@ pub fn check_peer_keys(
         x25519_public,
         &format!("{} public_key", role),
     )?;
-    if let Some(ek) = mlkem_public {
-        check_public_key(KeyKind::MlKem768, ek, &format!("{} pq_public_key", role))?;
-    }
     if let Some(pk) = mldsa_public {
         check_public_key(KeyKind::MlDsa65, pk, &format!("{} mldsa_public_key", role))?;
     }
@@ -294,7 +287,7 @@ mod tests {
             .find(|(k, _, _)| k == "x25519-private")
             .unwrap();
         let sk: [u8; 32] = sk.try_into().unwrap();
-        let err = check_private_keys(&sk, None, None).unwrap_err();
+        let err = check_private_keys(&sk, None).unwrap_err();
         assert!(err.contains("interface private_key"), "{}", err);
         assert!(
             err.contains("published in the DyberVPN git history"),
@@ -303,24 +296,6 @@ mod tests {
         );
         assert!(err.contains("4d6c2c5"), "{}", err);
         assert!(err.contains("must") || err.contains("Replace"), "{}", err);
-    }
-
-    #[test]
-    fn mlkem_encapsulation_key_is_taken_from_the_decapsulation_key() {
-        let (_, _, ek) = fixture()
-            .into_iter()
-            .find(|(k, c, _)| k == "mlkem768-public" && c == "e8bdb1a")
-            .unwrap();
-        let fresh = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng).to_bytes();
-        let mut dk = vec![7u8; 2400];
-        dk[MLKEM768_EK_IN_DK].copy_from_slice(&ek);
-        let err = check_private_keys(&fresh, Some(&dk), None).unwrap_err();
-        assert!(err.contains("pq_private_key"), "{}", err);
-
-        // A real fresh key pair passes, and its ek is where we look.
-        let (ek, dk) = dybervpn_protocol::select_backend().mlkem_keygen().unwrap();
-        assert_eq!(&dk.as_bytes()[MLKEM768_EK_IN_DK], ek.as_bytes());
-        check_private_keys(&fresh, Some(dk.as_bytes()), None).unwrap();
     }
 
     #[test]
@@ -382,17 +357,10 @@ mod tests {
     fn fresh_keys_pass() {
         let backend = dybervpn_protocol::select_backend();
         let (_, x) = backend.x25519_keygen().unwrap();
-        let (mlkem_pk, mlkem_sk) = backend.mlkem_keygen().unwrap();
         let (mldsa_pk, mldsa_sk) = backend.mldsa_keygen().unwrap();
-        check_private_keys(&x, Some(mlkem_sk.as_bytes()), Some(mldsa_sk.as_bytes())).unwrap();
+        check_private_keys(&x, Some(mldsa_sk.as_bytes())).unwrap();
         let (x_pub, _) = backend.x25519_keygen().unwrap();
-        check_peer_keys(
-            "peer 0",
-            &x_pub,
-            Some(mlkem_pk.as_bytes()),
-            Some(mldsa_pk.as_bytes()),
-        )
-        .unwrap();
+        check_peer_keys("peer 0", &x_pub, Some(mldsa_pk.as_bytes())).unwrap();
     }
 
     #[test]
@@ -408,13 +376,9 @@ mod tests {
             .x25519_keygen()
             .unwrap()
             .0;
-        let err = check_peer_keys("peer 1", &get("x25519-public"), None, None).unwrap_err();
+        let err = check_peer_keys("peer 1", &get("x25519-public"), None).unwrap_err();
         assert!(err.contains("peer 1 public_key"), "{}", err);
-        let err =
-            check_peer_keys("peer 1", &fresh_x, Some(&get("mlkem768-public")), None).unwrap_err();
-        assert!(err.contains("peer 1 pq_public_key"), "{}", err);
-        let err =
-            check_peer_keys("peer 1", &fresh_x, None, Some(&get("mldsa65-public"))).unwrap_err();
+        let err = check_peer_keys("peer 1", &fresh_x, Some(&get("mldsa65-public"))).unwrap_err();
         assert!(err.contains("peer 1 mldsa_public_key"), "{}", err);
     }
 }

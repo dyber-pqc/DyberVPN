@@ -379,7 +379,6 @@ impl Daemon {
                 // Connector allows all IPs through the Broker (0.0.0.0/0)
                 broker_peer.allowed_ips = vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)];
                 broker_peer.persistent_keepalive = Some(25);
-                broker_peer.pq_public_key = connector_cfg.broker_pq_public_key.clone();
                 broker_peer.mldsa_public_key = connector_cfg.broker_mldsa_public_key.clone();
                 self.config.peers.push(broker_peer);
             }
@@ -1055,6 +1054,7 @@ impl Daemon {
     fn reload_from_str(&mut self, text: &str, out_buf: &mut [u8]) -> TunnelResult<ReloadSummary> {
         let proto: dybervpn_protocol::Config =
             toml::from_str(text).map_err(|e| TunnelError::Config(format!("parse: {}", e)))?;
+        dybervpn_protocol::config::warn_unused_static_mlkem_keys(text);
         let peers = self.validate_reload_config(&proto)?;
         let summary = self.apply_peer_config(peers, out_buf);
         tracing::info!(
@@ -2158,7 +2158,6 @@ impl Drop for Daemon {
 fn needs_rebuild(old: &PeerConfig, new: &PeerConfig) -> bool {
     old.preshared_key != new.preshared_key
         || old.persistent_keepalive != new.persistent_keepalive
-        || old.pq_public_key != new.pq_public_key
         || old.mldsa_public_key != new.mldsa_public_key
 }
 
@@ -2205,14 +2204,6 @@ fn peer_from_proto(peer: &dybervpn_protocol::config::PeerConfig) -> Result<PeerC
         .as_deref()
         .map(|k| decode_key32(k, "preshared_key"))
         .transpose()?;
-    let pq_public_key = peer
-        .pq_public_key
-        .as_deref()
-        .map(|k| {
-            dybervpn_protocol::b64::decode(k)
-                .map_err(|_| "pq_public_key is not valid base64".to_string())
-        })
-        .transpose()?;
     let mldsa_public_key = peer
         .mldsa_public_key
         .as_deref()
@@ -2240,7 +2231,6 @@ fn peer_from_proto(peer: &dybervpn_protocol::config::PeerConfig) -> Result<PeerC
     Ok(PeerConfig {
         name: peer.name.clone(),
         public_key,
-        pq_public_key,
         mldsa_public_key,
         endpoint,
         allowed_ips,
@@ -2635,23 +2625,15 @@ mod tests {
         let client_sk = StaticSecret::random_from_rng(OsRng);
         let client_pk = PublicKey::from(&client_sk);
 
-        // For hybrid mode, TunnelConfig::validate() requires pq_private_key
-        // and peer.pq_public_key. These are not actually consumed by init_peers
-        // (the handshake generates ephemeral ML-KEM keys), but we need them to
-        // pass validation. Use placeholder bytes of the correct length.
-        let dummy_pq_key = vec![0xAB; 2400]; // ML-KEM-768 private key size
-
         // ── Server config ──────────────────────────────────────────────
         let server_config = TunnelConfig::new("test-svr", server_sk.to_bytes())
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(dummy_pq_key.clone())
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
                     .with_name("hybrid-client".to_string())
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 32),
             );
 
         let mut server = Daemon::new(server_config).unwrap();
@@ -2662,13 +2644,11 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(dummy_pq_key)
             .with_peer(
                 PeerConfig::new(server_pk.to_bytes())
                     .with_name("hybrid-server".to_string())
                     .with_endpoint(server_addr)
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 32),
             );
 
         let mut client = Daemon::new(client_config).unwrap();
@@ -2733,19 +2713,16 @@ mod tests {
         let client_pk = PublicKey::from(&client_sk);
         let server_mldsa = MlDsaKeyPair::generate().expect("ML-DSA keygen");
         let client_mldsa = MlDsaKeyPair::generate().expect("ML-DSA keygen");
-        let dummy_pq_key = vec![0xAB; 2400];
 
         let server_config = TunnelConfig::new("test-svr", server_sk.to_bytes())
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(dummy_pq_key.clone())
             .with_mldsa_private_key(server_mldsa.secret_key.as_bytes().to_vec())
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
                     .with_name("pq-client".to_string())
                     .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184])
                     .with_mldsa_public_key(client_mldsa.public_key.as_bytes().to_vec()),
             );
         let mut server = Daemon::new(server_config).unwrap();
@@ -2755,14 +2732,12 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 2)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(dummy_pq_key)
             .with_mldsa_private_key(client_mldsa.secret_key.as_bytes().to_vec())
             .with_peer(
                 PeerConfig::new(server_pk.to_bytes())
                     .with_name("pq-server".to_string())
                     .with_endpoint(server_addr)
                     .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 1)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184])
                     .with_mldsa_public_key(server_mldsa.public_key.as_bytes().to_vec()),
             );
         let mut client = Daemon::new(client_config).unwrap();
@@ -2810,11 +2785,9 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 2)), 32),
             );
         let mut server = Daemon::new(server_config).unwrap();
         init_daemon_test_mode(&mut server);
@@ -2846,20 +2819,17 @@ mod tests {
         let own = MlDsaKeyPair::generate().unwrap();
         let config = TunnelConfig::new("t", StaticSecret::random_from_rng(OsRng).to_bytes())
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_mldsa_private_key(own.secret_key.as_bytes().to_vec());
         let mut daemon = Daemon::new(config).unwrap();
-        daemon.config.peers.push(
-            PeerConfig::new(PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes())
-                .with_pq_public_key(vec![0xCD; 1184]),
-        );
+        daemon.config.peers.push(PeerConfig::new(
+            PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes(),
+        ));
         assert!(daemon.init_peers().is_err());
         assert!(daemon.peers.is_empty());
 
         // And an unusable own key is rejected when the daemon is created.
         let bad = TunnelConfig::new("t", StaticSecret::random_from_rng(OsRng).to_bytes())
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_mldsa_private_key(vec![0u8; 12]);
         assert!(Daemon::new(bad).is_err());
     }

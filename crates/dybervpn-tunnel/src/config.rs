@@ -13,9 +13,6 @@ pub struct TunnelConfig {
     /// Private key (X25519)
     pub private_key: [u8; 32],
 
-    /// Post-quantum private key (ML-KEM-768)
-    pub pq_private_key: Option<Vec<u8>>,
-
     /// ML-DSA-65 signing private key (for pq-only mode authentication)
     pub mldsa_private_key: Option<Vec<u8>>,
 
@@ -64,7 +61,6 @@ impl Default for TunnelConfig {
         Self {
             device_name: "dvpn0".to_string(),
             private_key: [0u8; 32],
-            pq_private_key: None,
             mldsa_private_key: None,
             listen_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51820),
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
@@ -93,9 +89,6 @@ pub struct PeerConfig {
     /// Peer's public key (X25519)
     pub public_key: [u8; 32],
 
-    /// Peer's post-quantum public key (ML-KEM-768)
-    pub pq_public_key: Option<Vec<u8>>,
-
     /// Peer's ML-DSA-65 verification public key (for pq-only mode)
     pub mldsa_public_key: Option<Vec<u8>>,
 
@@ -118,7 +111,6 @@ impl PeerConfig {
         Self {
             name: None,
             public_key,
-            pq_public_key: None,
             mldsa_public_key: None,
             endpoint: None,
             allowed_ips: Vec::new(),
@@ -151,12 +143,6 @@ impl PeerConfig {
         self
     }
 
-    /// Set PQ public key
-    pub fn with_pq_public_key(mut self, key: Vec<u8>) -> Self {
-        self.pq_public_key = Some(key);
-        self
-    }
-
     /// Set ML-DSA public key (for pq-only mode)
     pub fn with_mldsa_public_key(mut self, key: Vec<u8>) -> Self {
         self.mldsa_public_key = Some(key);
@@ -175,9 +161,6 @@ pub struct ConnectorConfig {
 
     /// Broker's X25519 public key
     pub broker_public_key: [u8; 32],
-
-    /// Broker's ML-KEM-768 public key (for hybrid/pq-only modes)
-    pub broker_pq_public_key: Option<Vec<u8>>,
 
     /// Broker's ML-DSA-65 public key (for pq-only mode)
     pub broker_mldsa_public_key: Option<Vec<u8>>,
@@ -201,7 +184,6 @@ impl Default for ConnectorConfig {
             broker_endpoint: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51820),
             broker_control: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51821),
             broker_public_key: [0u8; 32],
-            broker_pq_public_key: None,
             broker_mldsa_public_key: None,
             advertised_routes: Vec::new(),
             service_name: "default".to_string(),
@@ -258,12 +240,6 @@ impl TunnelConfig {
         self
     }
 
-    /// Set PQ private key
-    pub fn with_pq_private_key(mut self, key: Vec<u8>) -> Self {
-        self.pq_private_key = Some(key);
-        self
-    }
-
     /// Set ML-DSA private key (for pq-only mode)
     pub fn with_mldsa_private_key(mut self, key: Vec<u8>) -> Self {
         self.mldsa_private_key = Some(key);
@@ -280,11 +256,6 @@ impl TunnelConfig {
         // Check MTU is reasonable
         if self.mtu < 576 || self.mtu > 9000 {
             return Err(format!("MTU {} is out of range (576-9000)", self.mtu));
-        }
-
-        // Check PQ key if hybrid mode
-        if self.mode.uses_pq_kex() && self.pq_private_key.is_none() {
-            return Err("PQ private key required for hybrid/pq-only mode".into());
         }
 
         // Check ML-DSA key if pq-only mode
@@ -312,14 +283,12 @@ impl TunnelConfig {
         // Keys published in the project's git history (CICD-5).
         crate::leaked_keys::check_private_keys(
             &self.private_key,
-            self.pq_private_key.as_deref(),
             self.mldsa_private_key.as_deref(),
         )?;
         if let Some(ref connector) = self.connector {
             crate::leaked_keys::check_peer_keys(
                 "connector broker",
                 &connector.broker_public_key,
-                connector.broker_pq_public_key.as_deref(),
                 connector.broker_mldsa_public_key.as_deref(),
             )?;
         }
@@ -341,13 +310,6 @@ impl TunnelConfig {
             if !seen.insert(peer.public_key) {
                 return Err(format!(
                     "Peer {} duplicates the public key of an earlier peer",
-                    i
-                ));
-            }
-
-            if self.mode.uses_pq_kex() && peer.pq_public_key.is_none() {
-                return Err(format!(
-                    "Peer {} requires PQ public key for hybrid/pq-only mode",
                     i
                 ));
             }
@@ -393,7 +355,6 @@ impl TunnelConfig {
             crate::leaked_keys::check_peer_keys(
                 &role,
                 &peer.public_key,
-                peer.pq_public_key.as_deref(),
                 peer.mldsa_public_key.as_deref(),
             )?;
         }

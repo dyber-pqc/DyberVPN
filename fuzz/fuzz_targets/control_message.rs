@@ -30,7 +30,6 @@ fuzz_target!(|data: &[u8]| {
 
         if let ControlMessage::Register {
             public_key,
-            pq_public_key,
             advertised_routes,
             service_name,
             timestamp,
@@ -43,7 +42,6 @@ fuzz_target!(|data: &[u8]| {
                 let fields = RegistrationFields {
                     nonce: &nonce,
                     public_key: &key,
-                    pq_public_key: pq_public_key.as_deref(),
                     advertised_routes,
                     service_name,
                     timestamp: *timestamp,

@@ -92,10 +92,10 @@ sudo cp target/release/dybervpn /usr/local/bin/
 ### Generate Keys
 
 ```bash
-# Generate hybrid (ML-KEM + X25519) key pair
+# Generate hybrid keys (X25519; ML-KEM-768 keys are generated per handshake)
 dybervpn genkey -m hybrid
 
-# Generate PQ-only (ML-KEM + ML-DSA) key pair
+# Generate PQ-only keys (X25519 + ML-DSA-65)
 dybervpn genkey -m pqonly
 ```
 
@@ -111,12 +111,10 @@ address = "10.200.200.1/24"
 mode = "pqonly"  # or "hybrid" for Ed25519 auth
 
 private_key = "<your_x25519_private_key>"
-pq_private_key = "<your_mlkem_private_key>"
 mldsa_private_key = "<your_mldsa_private_key>"  # Required for pqonly mode
 
 [[peer]]
 public_key = "<client_x25519_public_key>"
-pq_public_key = "<client_mlkem_public_key>"
 mldsa_public_key = "<client_mldsa_public_key>"  # Required for pqonly mode
 allowed_ips = "10.200.200.2/32"
 ```
@@ -138,12 +136,10 @@ address = "10.200.200.2/24"
 mode = "pqonly"
 
 private_key = "<your_x25519_private_key>"
-pq_private_key = "<your_mlkem_private_key>"
 mldsa_private_key = "<your_mldsa_private_key>"
 
 [[peer]]
 public_key = "<server_x25519_public_key>"
-pq_public_key = "<server_mlkem_public_key>"
 mldsa_public_key = "<server_mldsa_public_key>"
 allowed_ips = "10.200.200.0/24"
 endpoint = "server_ip:51820"
@@ -214,7 +210,6 @@ Create `connector.toml`:
 name = "dvpn-conn0"
 mode = "hybrid"
 private_key = "<connector_x25519_private_key>"
-pq_private_key = "<connector_mlkem_private_key>"
 
 [connector]
 broker_endpoint = "broker.example.com:51820"

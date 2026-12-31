@@ -9,7 +9,6 @@ mode = "pqonly"  # default since v0.4; or "hybrid" (no ML-DSA keys)
 
 # Generate with: dybervpn genkey -m pqonly
 private_key = "YOUR_PRIVATE_KEY_HERE"
-pq_private_key = "YOUR_PQ_PRIVATE_KEY_HERE"
 mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
 
 # Route between clients and to networks behind this server (TUN-17). Off by
@@ -21,6 +20,5 @@ mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
 [[peer]]
 # Client's public keys
 public_key = "CLIENT_PUBLIC_KEY_HERE"
-pq_public_key = "CLIENT_PQ_PUBLIC_KEY_HERE"
 mldsa_public_key = "CLIENT_MLDSA_PUBLIC_KEY_HERE"
 allowed_ips = "10.200.200.2/32"

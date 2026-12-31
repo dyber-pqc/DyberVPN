@@ -187,7 +187,6 @@ if [ ! -f "$CONFIG_DIR/config.toml" ]; then
 name = "dvpn0"
 # Generate with: dybervpn genkey -m pqonly
 private_key = "YOUR_PRIVATE_KEY_HERE"
-pq_private_key = "YOUR_PQ_PRIVATE_KEY_HERE"
 mldsa_private_key = "YOUR_MLDSA_PRIVATE_KEY_HERE"
 listen_port = 51820
 address = "10.0.0.1/24"
@@ -198,7 +197,6 @@ mode = "pqonly"  # pqonly (default since v0.4), hybrid, or classic
 # Add peers below
 # [[peer]]
 # public_key = "PEER_PUBLIC_KEY"
-# pq_public_key = "PEER_PQ_PUBLIC_KEY"
 # mldsa_public_key = "PEER_MLDSA_PUBLIC_KEY"
 # allowed_ips = "10.0.0.2/32"
 # endpoint = "peer.example.com:51820"  # optional for clients

@@ -276,12 +276,10 @@ data:
     address = "10.200.200.1/24"
     mode = "pqonly"
     private_key = "${PRIVATE_KEY}"
-    pq_private_key = "${PQ_PRIVATE_KEY}"
     mldsa_private_key = "${MLDSA_PRIVATE_KEY}"
     
     [[peer]]
     public_key = "${PEER_PUBLIC_KEY}"
-    pq_public_key = "${PEER_PQ_PUBLIC_KEY}"
     mldsa_public_key = "${PEER_MLDSA_PUBLIC_KEY}"
     allowed_ips = "10.200.200.2/32"
 ```
@@ -296,7 +294,6 @@ metadata:
 type: Opaque
 stringData:
   private_key: "BASE64_PRIVATE_KEY"
-  pq_private_key: "BASE64_PQ_PRIVATE_KEY"
   mldsa_private_key: "BASE64_MLDSA_PRIVATE_KEY"
 ```
 

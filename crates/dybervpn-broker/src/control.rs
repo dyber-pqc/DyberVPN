@@ -221,7 +221,6 @@ where
 /// The fields of a `Register` message.
 struct RegisterRequest {
     public_key: String,
-    pq_public_key: Option<String>,
     mldsa_signature: Option<String>,
     advertised_routes: Vec<String>,
     service_name: String,
@@ -399,7 +398,6 @@ async fn handle_connector(
 
                 ControlMessage::Register {
                     public_key,
-                    pq_public_key,
                     mldsa_signature,
                     advertised_routes,
                     service_name,
@@ -408,7 +406,6 @@ async fn handle_connector(
                 } => {
                     let req = RegisterRequest {
                         public_key,
-                        pq_public_key,
                         mldsa_signature,
                         advertised_routes,
                         service_name,
@@ -656,7 +653,6 @@ fn process_register(
         let fields = RegistrationFields {
             nonce: &nonce,
             public_key: &pk,
-            pq_public_key: req.pq_public_key.as_deref(),
             advertised_routes: &req.advertised_routes,
             service_name: &req.service_name,
             timestamp: req.timestamp,

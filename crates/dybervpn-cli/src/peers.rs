@@ -91,21 +91,6 @@ pub fn toml_string(s: &str) -> String {
     out
 }
 
-/// Derive the ML-KEM-768 encapsulation (public) key from a FIPS 203
-/// decapsulation key: `dk = dk_pke (1152) || ek (1184) || H(ek) (32) || z (32)`.
-pub fn mlkem_public_from_secret(sk: &[u8]) -> Result<Vec<u8>> {
-    use dybervpn_protocol::types::mlkem768::{PUBLIC_KEY_SIZE, SECRET_KEY_SIZE};
-    const DK_PKE_LEN: usize = 1152;
-    if sk.len() != SECRET_KEY_SIZE {
-        bail!(
-            "pq_private_key has wrong size: {} bytes (expected {})",
-            sk.len(),
-            SECRET_KEY_SIZE
-        );
-    }
-    Ok(sk[DK_PKE_LEN..DK_PKE_LEN + PUBLIC_KEY_SIZE].to_vec())
-}
-
 /// Inclusive IPv4 range covered by a CIDR.
 fn v4_range(ip: Ipv4Addr, prefix: u8) -> (u32, u32) {
     let mask: u32 = if prefix == 0 {
@@ -416,17 +401,6 @@ mod tests {
             assert_eq!(t.len(), 1, "no injected keys for {:?}", s);
             assert_eq!(t["v"].as_str().unwrap(), s);
         }
-    }
-
-    #[test]
-    fn mlkem_public_key_derivation_matches_keygen() {
-        let backend = dybervpn_protocol::select_backend();
-        let (pk, sk) = backend.mlkem_keygen().unwrap();
-        assert_eq!(
-            mlkem_public_from_secret(sk.as_bytes()).unwrap(),
-            pk.as_bytes()
-        );
-        assert!(mlkem_public_from_secret(&[0u8; 100]).is_err());
     }
 
     #[test]

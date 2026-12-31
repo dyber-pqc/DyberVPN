@@ -6,9 +6,6 @@
 # Classical X25519 private key (base64)
 private_key = "YOUR_X25519_PRIVATE_KEY_HERE"
 
-# Post-quantum private key (base64, ML-KEM-768) - hybrid and pq-only modes
-pq_private_key = "YOUR_MLKEM768_PRIVATE_KEY_HERE"
-
 # Post-quantum signing key (base64, ML-DSA-65) - pq-only mode
 mldsa_private_key = "YOUR_MLDSA65_PRIVATE_KEY_HERE"
 
@@ -25,9 +22,6 @@ dns = ["10.0.0.1", "1.1.1.1"]
 [[peer]]
 # Server's classical public key - REPLACE WITH SERVER'S KEY
 public_key = "SERVER_X25519_PUBLIC_KEY_HERE"
-
-# Server's post-quantum public key (required for hybrid/pq-only modes)
-pq_public_key = "SERVER_MLKEM768_PUBLIC_KEY_HERE"
 
 # Server's ML-DSA-65 public key (required for pq-only mode)
 mldsa_public_key = "SERVER_MLDSA65_PUBLIC_KEY_HERE"
