@@ -76,7 +76,6 @@ key_field() {
     printf '%s' "$v"
 }
 
-uses_pq_kex() { [ "$1" = hybrid ] || [ "$1" = pqonly ]; }
 uses_pq_auth() { [ "$1" = pqonly ]; }
 
 # strongest <mode> <mode>: the mode whose keys are a superset of both.
@@ -90,8 +89,9 @@ strongest() {
 #              <peer name> <peer keys file> <allowed_ips> <endpoint|""> <keepalive>
 #              [peer mldsa_public_key override] [extra TOML]
 #
-# Only the keys the mode needs are written, so a classic config holds no PQ
-# keys and a hybrid config no ML-DSA keys.
+# Only the keys the mode needs are written: ML-DSA keys go into pq-only
+# configs alone. There are no static ML-KEM keys; every hybrid and pq-only
+# handshake generates a fresh ML-KEM-768 key pair.
 write_config() {
     local file=$1 mode=$2 iface=$3 addr=$4 port=$5 own=$6
     local pname=$7 peer=$8 allowed=$9 endpoint=${10} keepalive=${11}
@@ -104,9 +104,6 @@ write_config() {
         echo "address = \"$addr\""
         [ -z "$port" ] || echo "listen_port = $port"
         echo "private_key = \"$(key_field "$own" private_key)\""
-        if uses_pq_kex "$mode"; then
-            echo "pq_private_key = \"$(key_field "$own" pq_private_key)\""
-        fi
         if uses_pq_auth "$mode"; then
             echo "mldsa_private_key = \"$(key_field "$own" mldsa_private_key)\""
         fi
@@ -114,9 +111,6 @@ write_config() {
         echo "[[peer]]"
         echo "name = \"$pname\""
         echo "public_key = \"$(key_field "$peer" public_key)\""
-        if uses_pq_kex "$mode"; then
-            echo "pq_public_key = \"$(key_field "$peer" pq_public_key)\""
-        fi
         if uses_pq_auth "$mode"; then
             echo "mldsa_public_key = \"${mldsa_override:-$(key_field "$peer" mldsa_public_key)}\""
         fi
@@ -140,7 +134,7 @@ public_keys() {
     while [ $# -ge 2 ]; do
         name=$1 keys=$2
         shift 2
-        for field in public_key pq_public_key mldsa_public_key; do
+        for field in public_key mldsa_public_key; do
             if grep -Eq "^(# )?$field = " "$keys"; then
                 printf '%s.%s = %s\n' "$name" "$field" "$(key_field "$keys" "$field")" >>"$out"
             fi

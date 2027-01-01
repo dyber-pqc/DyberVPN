@@ -130,9 +130,6 @@ fn daemon_toml(mode: OperatingMode, extra: &str) -> String {
         "[interface]\nname = \"dvpn0\"\nprivate_key = \"{}\"\n",
         s.secret_b64()
     );
-    if mode != OperatingMode::Classic {
-        t += &format!("pq_private_key = \"{}\"\n", b64(&s.mlkem_secret));
-    }
     if mode == OperatingMode::PqOnly {
         t += &format!("mldsa_private_key = \"{}\"\n", b64(&s.mldsa_secret()));
     }
@@ -147,9 +144,6 @@ fn daemon_toml(mode: OperatingMode, extra: &str) -> String {
     ] {
         let c = identity(id);
         t += &format!("\n[[peer]]\npublic_key = \"{}\"\n", c.public_b64());
-        if mode != OperatingMode::Classic {
-            t += &format!("pq_public_key = \"{}\"\n", b64(&c.mlkem_public));
-        }
         if mode == OperatingMode::PqOnly {
             t += &format!("mldsa_public_key = \"{}\"\n", b64(&c.mldsa_public()));
         }
@@ -168,17 +162,19 @@ fn broker_toml(mode: OperatingMode) -> String {
         s.secret_b64(),
         mode_name(mode)
     );
-    if mode != OperatingMode::Classic {
-        t += &format!("pq_private_key = \"{}\"\n", b64(&s.mlkem_secret));
-    }
     if mode == OperatingMode::PqOnly {
         t += &format!("mldsa_private_key = \"{}\"\n", b64(&s.mldsa_secret()));
     }
     t += "max_clients = 100\nsession_timeout = 300\nheartbeat_timeout = 120\nallow_all_traffic = true\n";
-    t += &format!(
-        "authorized_clients = [\"{}\"]\n",
-        identity(CLIENT_C).public_b64()
-    );
+    t += "key_max_age_hours = 720\n";
+    // pq-only needs an ML-DSA key for every listed client, which the bare
+    // list cannot carry.
+    if mode != OperatingMode::PqOnly {
+        t += &format!(
+            "authorized_clients = [\"{}\"]\n",
+            identity(CLIENT_C).public_b64()
+        );
+    }
     t += &format!(
         "\n[[broker.authorized_client]]\npublic_key = \"{}\"\nmldsa_public_key = \"{}\"\nallowed_ips = [\"10.0.0.2/32\"]\n",
         identity(CLIENT_A).public_b64(),
@@ -369,7 +365,10 @@ fn main() {
     {
         c.put("pq_kem_dsa", "decaps-real-ct", &cat(&[&[1], &ct]));
     }
-    let sig = a.mldsa.sign(b"hello").unwrap();
+    let sig = a
+        .mldsa
+        .sign(b"hello", dybervpn_protocol::mldsa_context::HANDSHAKE_INIT)
+        .unwrap();
     c.put(
         "pq_kem_dsa",
         "verify-real-sig",
@@ -385,7 +384,10 @@ fn main() {
         "broker-auth",
         &cat(&[
             &[4, 0, 0],
+            &[7u8; 32],
             &identity(CONNECTOR).public_bytes(),
+            &chunk(b"intranet"),
+            &chunk(b"192.168.1.0/24"),
             &chunk(&identity(CONNECTOR).mldsa_public()),
             sig.as_bytes(),
         ]),
@@ -552,31 +554,60 @@ fn main() {
         );
     }
 
-    // ── control plane ────────────────────────────────────────────────────
+    // ── control plane (protocol v2) ──────────────────────────────────────
+    // `@NONCE@` makes the broker_control harness ask for a challenge first;
+    // `@SIG@` becomes the connector's signature over its Register line.
     let conn = identity(CONNECTOR);
     let reg = format!(
-        r#"{{"type":"Register","public_key":"{}","mldsa_signature":"@SIG@","advertised_routes":["192.168.1.0/24","10.0.0.0/8"],"service_name":"intranet","timestamp":@TS@}}"#,
+        r#"{{"type":"Register","public_key":"{}","mldsa_signature":"@SIG@","advertised_routes":["192.168.1.0/24","10.0.0.0/8"],"service_name":"intranet","timestamp":@TS@,"nonce":"@NONCE@"}}"#,
         conn.public_b64()
     );
     let reg_nopq = format!(
-        r#"{{"type":"Register","public_key":"{}","advertised_routes":["172.16.5.0/24"],"service_name":"legacy-app","timestamp":@TS@}}"#,
+        r#"{{"type":"Register","public_key":"{}","advertised_routes":["172.16.5.0/24"],"service_name":"legacy-app","timestamp":@TS@,"nonce":"@NONCE@"}}"#,
         identity(CONNECTOR_NO_PQ).public_b64()
     );
+    // What a DyberVPN 0.3 connector sends first: no Hello, no nonce.
+    let reg_v1 = format!(
+        r#"{{"type":"Register","public_key":"{}","mldsa_signature":"AAAA","advertised_routes":["192.168.1.0/24"],"service_name":"intranet","timestamp":@TS@}}"#,
+        conn.public_b64()
+    );
+    let hello = r#"{"type":"Hello","protocol_version":2}"#;
     let hb = r#"{"type":"Heartbeat","timestamp":@TS@}"#;
     let bye = r#"{"type":"Disconnect","reason":"maintenance"}"#;
     for (i, sel) in [0u8, 1, 2].iter().enumerate() {
         let n = mode_name(MODES[i]);
+        let sel = *sel as char;
         c.put(
             "broker_control",
             &format!("{}-register", n),
-            format!("{}{}\n{}\n{}\n{}\n", *sel as char, reg, hb, reg, bye).as_bytes(),
+            format!("{}{}\n{}\n{}\n", sel, reg, hb, bye).as_bytes(),
+        );
+        c.put(
+            "broker_control",
+            &format!("{}-register-replay", n),
+            format!("{}{}\n{}\n{}\n{}\n", sel, reg, hb, hello, reg).as_bytes(),
         );
         c.put(
             "broker_control",
             &format!("{}-register-nopq", n),
-            format!("{}{}\n{}\n", *sel as char, reg_nopq, hb).as_bytes(),
+            format!("{}{}\n{}\n", sel, reg_nopq, hb).as_bytes(),
         );
     }
+    c.put(
+        "broker_control",
+        "v1-register",
+        format!("\x02{}\n", reg_v1).as_bytes(),
+    );
+    c.put(
+        "broker_control",
+        "hello-only",
+        format!("\x01{}\n", hello).as_bytes(),
+    );
+    c.put(
+        "broker_control",
+        "hello-wrong-version",
+        b"\x00{\"type\":\"Hello\",\"protocol_version\":1}\n",
+    );
     c.put(
         "broker_control",
         "heartbeat-first",
@@ -588,13 +619,22 @@ fn main() {
         b"\x01{\"type\":\"Register\",\"public_key\":1}\n",
     );
 
+    let challenge = format!(
+        r#"{{"type":"Challenge","protocol_version":2,"nonce":"{}"}}"#,
+        b64(&[7u8; 32])
+    );
     let lines = [
         r#"{"type":"RegisterAck","success":true}"#.to_string(),
         r#"{"type":"RegisterAck","success":false,"error":"connector not authorized"}"#.to_string(),
         r#"{"type":"Heartbeat","timestamp":1767225600}"#.to_string(),
         r#"{"type":"HeartbeatAck","timestamp":1767225600}"#.to_string(),
         r#"{"type":"Disconnect","reason":"registration no longer active"}"#.to_string(),
-        reg.replace("@TS@", "1767225600").replace("@SIG@", "AAAA"),
+        reg.replace("@TS@", "1767225600")
+            .replace("@SIG@", "AAAA")
+            .replace("@NONCE@", &b64(&[7u8; 32])),
+        hello.to_string(),
+        challenge.clone(),
+        reg_v1.replace("@TS@", "1767225600"),
     ];
     for (i, l) in lines.iter().enumerate() {
         c.put("control_message", &format!("msg{}", i), l.as_bytes());
@@ -603,13 +643,33 @@ fn main() {
     c.put(
         "connector_control",
         "register-ok",
-        format!("\x03{}\n{}\n{}\n", lines[0], lines[2], lines[3]).as_bytes(),
+        format!(
+            "\x03{}\n{}\n{}\n{}\n",
+            challenge, lines[0], lines[2], lines[3]
+        )
+        .as_bytes(),
     );
     c.put(
         "connector_control",
         "register-rejected",
-        format!("\x01{}\n", lines[1]).as_bytes(),
+        format!("\x01{}\n{}\n", challenge, lines[1]).as_bytes(),
     );
+    c.put(
+        "connector_control",
+        "hello-refused",
+        b"\x01{\"type\":\"RegisterAck\",\"success\":false,\"error\":\"control protocol version mismatch\"}\n",
+    );
+    c.put(
+        "connector_control",
+        "challenge-wrong-version",
+        format!(
+            "\x03{}\n",
+            challenge.replace("\"protocol_version\":2", "\"protocol_version\":3")
+        )
+        .as_bytes(),
+    );
+    // A 0.3 Broker cannot parse Hello and closes the connection.
+    c.put("connector_control", "v1-broker", b"\x01");
     c.put(
         "connector_control",
         "poll",
@@ -619,9 +679,11 @@ fn main() {
     // ── enrollment ───────────────────────────────────────────────────────
     let token = "fuzz-enrollment-token-0123456789";
     let cc = identity(CLIENT_C);
-    let enroll = |pq: bool, dsa: bool, name: &str, key: &str| {
+    // `legacy_pq`: also send the static ML-KEM key a DyberVPN 0.3 client
+    // sends, which the server ignores.
+    let enroll = |legacy_pq: bool, dsa: bool, name: &str, key: &str| {
         let mut j = format!(r#"{{"name":"{}","public_key":"{}""#, name, key);
-        if pq {
+        if legacy_pq {
             j += &format!(r#","pq_public_key":"{}""#, b64(&cc.mlkem_public));
         }
         if dsa {
@@ -660,6 +722,18 @@ fn main() {
             &http(
                 "POST /enroll",
                 Some(token),
+                Some(&enroll(false, false, "bob-laptop", &ck)),
+            ),
+        ]),
+    );
+    c.put(
+        "enrollment_request",
+        "hybrid-v0.3-client",
+        &cat(&[
+            &[1],
+            &http(
+                "POST /enroll",
+                Some(token),
                 Some(&enroll(true, false, "bob-laptop", &ck)),
             ),
         ]),
@@ -672,7 +746,7 @@ fn main() {
             &http(
                 "POST /enroll",
                 Some(token),
-                Some(&enroll(true, true, "bob.laptop", &ck)),
+                Some(&enroll(false, true, "bob.laptop", &ck)),
             ),
         ]),
     );
@@ -684,7 +758,7 @@ fn main() {
             &http(
                 "POST /enroll",
                 Some(token),
-                Some(&enroll(true, true, "bob_2", &ck)),
+                Some(&enroll(false, true, "bob_2", &ck)),
             ),
         ]),
     );
@@ -754,6 +828,45 @@ fn main() {
             broker_toml(mode).as_bytes(),
         );
     }
+    // DyberVPN 0.3 configs carried static ML-KEM keys; they still load (the
+    // keys are ignored).
+    let s = identity(SERVER);
+    let legacy = |text: String| {
+        text.replacen(
+            "\nlisten_port",
+            &format!(
+                "\npq_private_key = \"{}\"\nlisten_port",
+                b64(&s.mlkem_secret)
+            ),
+            1,
+        )
+        .replace(
+            "\nallowed_ips",
+            &format!(
+                "\npq_public_key = \"{}\"\nallowed_ips",
+                b64(&s.mlkem_public)
+            ),
+        )
+    };
+    c.put(
+        "config_toml",
+        "daemon-hybrid-v0.3",
+        legacy(daemon_toml(OperatingMode::Hybrid, "")).as_bytes(),
+    );
+    c.put(
+        "broker_config",
+        "broker-hybrid-v0.3",
+        broker_toml(OperatingMode::Hybrid)
+            .replacen(
+                "\nmax_clients",
+                &format!(
+                    "\npq_private_key = \"{}\"\nmax_clients",
+                    b64(&s.mlkem_secret)
+                ),
+                1,
+            )
+            .as_bytes(),
+    );
     c.put(
         "config_toml",
         "daemon-enterprise",

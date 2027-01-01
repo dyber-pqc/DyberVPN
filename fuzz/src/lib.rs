@@ -615,7 +615,8 @@ pub const CONNECTOR_NO_PQ_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(172, 16, 0, 0), 1
 
 /// A Broker config on loopback ephemeral ports: clients A (allowed source
 /// 10.0.0.2/32) and C (any source), the connector with an ML-DSA key
-/// (192.168.0.0/16) and one without (172.16.0.0/12).
+/// (192.168.0.0/16) and, except in pq-only mode (which requires ML-DSA keys
+/// for every listed peer), one without (172.16.0.0/12).
 pub fn broker_config(
     mode: OperatingMode,
     allow_all_traffic: bool,
@@ -631,10 +632,9 @@ pub fn broker_config(
         listen_udp: "127.0.0.1:0".parse().unwrap(),
         listen_control: "127.0.0.1:0".parse().unwrap(),
         private_key: server.secret_bytes,
-        pq_private_key: (mode != OperatingMode::Classic).then(|| server.mlkem_secret.clone()),
         mldsa_private_key: (mode == OperatingMode::PqOnly).then(|| server.mldsa_secret()),
         mode,
-        authorized_connectors: vec![
+        authorized_connectors: [
             AuthorizedConnector {
                 public_key: identity(CONNECTOR).public_bytes(),
                 mldsa_public_key: Some(identity(CONNECTOR).mldsa_public()),
@@ -645,7 +645,10 @@ pub fn broker_config(
                 mldsa_public_key: None,
                 allowed_routes: vec![(IpAddr::V4(CONNECTOR_NO_PQ_NET.0), CONNECTOR_NO_PQ_NET.1)],
             },
-        ],
+        ]
+        .into_iter()
+        .filter(|c| mode != OperatingMode::PqOnly || c.mldsa_public_key.is_some())
+        .collect(),
         authorized_client_entries: vec![
             client(CLIENT_A, vec![(IpAddr::V4(CLIENT_A_IP), 32)]),
             client(CLIENT_C, Vec::new()),
@@ -662,57 +665,157 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
-/// A timestamp near now and the connector's ML-DSA registration signature
-/// over it (base64). Cached for a minute: signing is slow, and the Broker
-/// accepts timestamps within five minutes.
-pub fn connector_registration_proof() -> (u64, String) {
-    static CACHE: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    let now = now_unix();
-    if let Some((ts, ref sig)) = *cache {
-        if now.abs_diff(ts) < 60 {
-            return (ts, sig.clone());
-        }
-    }
-    let pk = identity(CONNECTOR).public_bytes();
-    let msg = dybervpn_tunnel::connector::registration_auth_message(&pk, now);
+/// The connector's ML-DSA signature (base64) over a registration answering
+/// `nonce` (control protocol v2: domain tag, nonce and every field).
+pub fn connector_registration_signature(
+    nonce: &[u8; 32],
+    public_key: &[u8; 32],
+    advertised_routes: &[String],
+    service_name: &str,
+    timestamp: u64,
+) -> String {
+    use dybervpn_tunnel::connector::{registration_signing_message, RegistrationFields};
+    let msg = registration_signing_message(&RegistrationFields {
+        nonce,
+        public_key,
+        advertised_routes,
+        service_name,
+        timestamp,
+    });
     let sig = identity(CONNECTOR)
         .mldsa
-        .sign(&msg)
+        .sign(&msg, dybervpn_protocol::mldsa_context::CONNECTOR_REGISTER)
         .expect("sign registration");
-    let sig = base64::encode(sig.as_bytes());
-    *cache = Some((now, sig.clone()));
-    (now, sig)
+    base64::encode(sig.as_bytes())
 }
 
-/// The NDJSON Register line a real connector sends.
-pub fn connector_register_line(with_signature: bool) -> String {
+/// The NDJSON Register line a real connector sends in answer to the
+/// challenge `nonce`.
+pub fn connector_register_line(nonce: &[u8; 32], with_signature: bool) -> String {
     use dybervpn_tunnel::connector::ControlMessage;
-    let (timestamp, sig) = connector_registration_proof();
+    let public_key = identity(CONNECTOR).public_bytes();
+    let advertised_routes: Vec<String> = vec!["192.168.1.0/24".into(), "192.168.200.0/24".into()];
+    let service_name = "intranet";
+    let timestamp = now_unix();
+    let signature = with_signature.then(|| {
+        connector_registration_signature(
+            nonce,
+            &public_key,
+            &advertised_routes,
+            service_name,
+            timestamp,
+        )
+    });
     let msg = ControlMessage::Register {
-        public_key: identity(CONNECTOR).public_b64(),
-        pq_public_key: None,
-        mldsa_signature: with_signature.then_some(sig),
-        advertised_routes: vec!["192.168.1.0/24".into(), "192.168.200.0/24".into()],
-        service_name: "intranet".into(),
+        public_key: base64::encode(public_key),
+        mldsa_signature: signature,
+        advertised_routes,
+        service_name: service_name.into(),
         timestamp,
+        nonce: Some(base64::encode(nonce)),
     };
     let mut line = serde_json::to_string(&msg).unwrap();
     line.push('\n');
     line
 }
 
-/// Replace the placeholders `@TS@` (a current unix timestamp) and `@SIG@`
-/// (the connector's valid registration signature for that timestamp) in a
-/// control-plane input, so stored inputs stay inside the Broker's
-/// five-minute replay window.
-pub fn substitute_proof(data: &[u8]) -> Vec<u8> {
-    if !contains(data, b"@TS@") && !contains(data, b"@SIG@") {
-        return data.to_vec();
+/// Send `Hello` on a fresh control connection and read the Broker's
+/// `Challenge` line, byte by byte so that nothing after it is consumed.
+/// Returns the challenge nonce.
+pub fn request_challenge(conn: &mut std::net::TcpStream) -> std::io::Result<[u8; 32]> {
+    use dybervpn_tunnel::connector::{ControlMessage, CONTROL_PROTOCOL_VERSION};
+    use std::io::{Error, ErrorKind, Read, Write};
+    let hello = ControlMessage::Hello {
+        protocol_version: CONTROL_PROTOCOL_VERSION,
+    };
+    conn.write_all(format!("{}\n", serde_json::to_string(&hello).unwrap()).as_bytes())?;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while line.len() < 4096 {
+        match conn.read(&mut byte)? {
+            0 => break,
+            _ if byte[0] == b'\n' => break,
+            _ => line.push(byte[0]),
+        }
     }
-    let (ts, sig) = connector_registration_proof();
-    let out = replace_all(data, b"@TS@", ts.to_string().as_bytes());
-    replace_all(&out, b"@SIG@", sig.as_bytes())
+    match serde_json::from_slice::<ControlMessage>(&line) {
+        Ok(ControlMessage::Challenge {
+            protocol_version,
+            nonce,
+        }) if protocol_version == CONTROL_PROTOCOL_VERSION => base64::decode(nonce)
+            .ok()
+            .and_then(|n| <[u8; 32]>::try_from(n.as_slice()).ok())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "challenge nonce is not 32 bytes")),
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "expected a Challenge, got {}",
+                String::from_utf8_lossy(&line)
+            ),
+        )),
+    }
+}
+
+/// Whether a control-plane input uses the challenge placeholders (see
+/// [`substitute_registration`]).
+pub fn wants_challenge(data: &[u8]) -> bool {
+    contains(data, b"@NONCE@") || contains(data, b"@SIG@")
+}
+
+/// Fill in the placeholders of a control-plane input so stored inputs keep
+/// registering: `@TS@` becomes a current unix timestamp, `@NONCE@` the
+/// challenge nonce the harness obtained on this connection (base64), and
+/// `@SIG@` the connector's valid signature over the Register line it is in
+/// (over the line's own nonce, key, routes, service name and timestamp; a
+/// line that does not parse as a Register gets an invalid signature).
+pub fn substitute_registration(data: &[u8], nonce: &[u8; 32]) -> Vec<u8> {
+    use dybervpn_tunnel::connector::ControlMessage;
+    let data = replace_all(data, b"@TS@", now_unix().to_string().as_bytes());
+    let data = replace_all(&data, b"@NONCE@", base64::encode(nonce).as_bytes());
+    if !contains(&data, b"@SIG@") {
+        return data;
+    }
+    let mut out = Vec::with_capacity(data.len() + 4500);
+    for (i, line) in data.split(|&b| b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        if !contains(line, b"@SIG@") {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let key32 = |b64: &str| {
+            base64::decode(b64)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        };
+        let sig = match serde_json::from_slice::<ControlMessage>(line) {
+            Ok(ControlMessage::Register {
+                public_key,
+                advertised_routes,
+                service_name,
+                timestamp,
+                nonce: line_nonce,
+                ..
+            }) => key32(&public_key).map(|pk| {
+                let n = line_nonce.as_deref().and_then(key32).unwrap_or(*nonce);
+                connector_registration_signature(
+                    &n,
+                    &pk,
+                    &advertised_routes,
+                    &service_name,
+                    timestamp,
+                )
+            }),
+            _ => None,
+        };
+        out.extend_from_slice(&replace_all(
+            line,
+            b"@SIG@",
+            sig.as_deref().unwrap_or("AAAA").as_bytes(),
+        ));
+    }
+    out
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {

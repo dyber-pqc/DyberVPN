@@ -20,6 +20,8 @@ boringtun = { path = "../../boringtun" }
 
 # Crypto
 x25519-dalek.workspace = true
+# Audit-log hash chain (security audit TUN-12) and the leaked-key denylist
+sha2.workspace = true
 
 # Async runtime
 tokio.workspace = true
@@ -44,6 +46,9 @@ anyhow.workspace = true
 
 # Networking
 socket2.workspace = true
+# HTTPS for the enrollment API (security audit BRK-3/DESK-2), the same
+# rustls build (ring provider) as the `dybervpn enroll` client.
+rustls.workspace = true
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
@@ -51,6 +56,19 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5"
+# Windows Filtering Platform (kill switch / DNS leak protection / lockdown)
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    # Routes for allowed_ips (IP Helper) and the stale-route check
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Rpc",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio-test = "0.4"

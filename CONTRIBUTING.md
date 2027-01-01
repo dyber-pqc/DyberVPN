@@ -262,8 +262,8 @@ fn test_pqonly_wrong_signature_rejected() {
 ```rust
 /// Generates a hybrid key pair for DyberVPN.
 ///
-/// This generates both classical (X25519/Ed25519) and post-quantum
-/// (ML-KEM-768) key pairs suitable for hybrid mode operation.
+/// This generates the X25519 static key pair the Noise handshake
+/// authenticates with. ML-KEM-768 keys are generated per handshake.
 ///
 /// # Examples
 ///

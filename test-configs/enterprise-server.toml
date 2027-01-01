@@ -6,11 +6,15 @@
 
 [interface]
 name = "dvpn0"
-private_key = "GENERATE_WITH_dybervpn_genkey"
-pq_private_key = "GENERATE_WITH_dybervpn_genkey"
+private_key = "GENERATE_WITH_dybervpn_genkey_m_pqonly"
+mldsa_private_key = "GENERATE_WITH_dybervpn_genkey_m_pqonly"
 listen_port = 51820
 address = "10.200.200.1/24"
-mode = "hybrid"
+mode = "pqonly"   # pqonly (default since v0.4) | hybrid | classic
+
+# Route clients to the networks below (TUN-17: off unless set). The
+# [access_control] policy restricts what each role may reach.
+forwarding = true
 dns = "1.1.1.1"
 
 # ── Zero Trust Access Control ──────────────────────────────────────────────
@@ -90,26 +94,26 @@ events = ["connection", "handshake", "policy", "key_management", "admin"]
 [[peer]]
 name = "alice-laptop"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
-pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.2/32"
 
 # Peer: bob-workstation (Engineering)
 [[peer]]
 name = "bob-workstation"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
-pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.3/32"
 
 # Peer: carol-admin (Admin)
 [[peer]]
 name = "carol-admin"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
-pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.10/32"
 
 # Peer: dave-contractor (Contractor)
 [[peer]]
 name = "dave-contractor"
 public_key = "REPLACE_WITH_PEER_PUBLIC_KEY"
-pq_public_key = "REPLACE_WITH_PEER_PQ_PUBLIC_KEY"
+mldsa_public_key = "REPLACE_WITH_PEER_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.50/32"

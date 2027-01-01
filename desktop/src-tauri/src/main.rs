@@ -6,11 +6,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod protection;
+
+use protection::{LockdownStatus, ProtectionRequest, ReadyReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
@@ -71,12 +75,30 @@ pub struct TunnelLogEvent {
 pub struct TunnelExitedEvent {
     pub tunnel_id: String,
     pub reason: String,
+    /// The tunnel's kill switch or DNS leak protection is still in force
+    /// (fail closed) until the user disconnects or it reconnects.
+    pub blocking: bool,
+}
+
+/// Payload emitted on `tunnel-reconnecting` before each always-on attempt
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelReconnectingEvent {
+    pub tunnel_id: String,
+    pub attempt: u32,
+    pub delay_secs: u64,
+    pub reason: String,
+    pub blocking: bool,
+}
+
+/// Payload emitted on `tunnel-reconnected` when always-on brought a tunnel back
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelReconnectedEvent {
+    pub tunnel_id: String,
+    pub protection: ReadyReport,
 }
 
 /// Lines of tunnel output kept per tunnel for error reporting
 const LOG_TAIL_LINES: usize = 20;
-/// How long `connect_tunnel` watches a new process for an immediate failure
-const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 type LogTail = Arc<std::sync::Mutex<VecDeque<String>>>;
 
@@ -100,7 +122,8 @@ struct CliStatusOutput {
 pub struct PeerInfo {
     pub index: usize,
     pub public_key: String,
-    pub pq_public_key: Option<String>,
+    /// The peer's ML-DSA-65 public key (pq-only mode).
+    pub mldsa_public_key: Option<String>,
     pub allowed_ips: String,
     pub endpoint: Option<String>,
     pub keepalive: u16,
@@ -117,6 +140,16 @@ struct AppState {
     interface_names: Mutex<HashMap<String, String>>,
     /// Recent output of each tunnel process (for error messages)
     log_tails: Mutex<HashMap<String, LogTail>>,
+    /// What `dybervpn up` confirmed for each tunnel. Kept after an
+    /// unexpected exit while the protections still hold, until `down`.
+    protections: Mutex<HashMap<String, ReadyReport>>,
+    /// Config of each tunnel the user connected and has not disconnected
+    /// (used by always-on to reconnect).
+    config_paths: Mutex<HashMap<String, PathBuf>>,
+    /// Cancel flags of running always-on reconnect loops.
+    reconnects: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Serialises connect / disconnect / reconnect of one tunnel.
+    tunnel_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serialises read-modify-write of the settings file.
     settings_lock: Mutex<()>,
     /// Path to the dybervpn binary
@@ -132,9 +165,38 @@ impl AppState {
             connect_times: Mutex::new(HashMap::new()),
             interface_names: Mutex::new(HashMap::new()),
             log_tails: Mutex::new(HashMap::new()),
+            protections: Mutex::new(HashMap::new()),
+            config_paths: Mutex::new(HashMap::new()),
+            reconnects: Mutex::new(HashMap::new()),
+            tunnel_locks: Mutex::new(HashMap::new()),
             settings_lock: Mutex::new(()),
             dybervpn_bin: bin,
         }
+    }
+
+    async fn tunnel_lock(&self, tunnel_id: &str) -> Arc<Mutex<()>> {
+        self.tunnel_locks
+            .lock()
+            .await
+            .entry(tunnel_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Stop an always-on reconnect loop for this tunnel, if one runs.
+    async fn cancel_reconnect(&self, tunnel_id: &str) {
+        if let Some(flag) = self.reconnects.lock().await.remove(tunnel_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The tunnel's protections hold without a running process.
+    async fn holds_traffic(&self, tunnel_id: &str) -> bool {
+        self.protections
+            .lock()
+            .await
+            .get(tunnel_id)
+            .is_some_and(ReadyReport::holds_traffic)
     }
 }
 
@@ -256,7 +318,7 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// ([enrollment], [audit], [security], [access_control], [connector], ...) make
 /// the elevated CLI open listeners or write to paths named in the file, so a
 /// config carrying them is refused for import/connect (security audit DESK-3).
-const CLIENT_CONFIG_SECTIONS: &[&str] = &["interface", "peer", "hardware", "entropy"];
+const CLIENT_CONFIG_SECTIONS: &[&str] = &["interface", "peer", "hardware", "entropy", "protection"];
 
 fn is_unc_path(p: &str) -> bool {
     p.starts_with(r"\\") || p.starts_with("//")
@@ -852,13 +914,15 @@ fn strip_ansi(line: &str) -> String {
 /// Forward a tunnel process's output to the UI and keep a short tail of it.
 ///
 /// The process's stdout/stderr are pipes; they must be drained continuously or
-/// the tunnel blocks once the OS pipe buffer fills.
+/// the tunnel blocks once the OS pipe buffer fills. The `dybervpn up` ready
+/// line (see [`protection::READY_MARKER`]) goes to `ready` instead of the log.
 fn spawn_output_forwarder<R>(
     handle: AppHandle,
     tunnel_id: String,
     stream: &'static str,
     reader: R,
     tail: LogTail,
+    mut ready: Option<tokio::sync::oneshot::Sender<String>>,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -867,6 +931,12 @@ fn spawn_output_forwarder<R>(
         while let Ok(Some(raw)) = lines.next_line().await {
             let line = strip_ansi(&raw).trim_end().to_string();
             if line.is_empty() {
+                continue;
+            }
+            if ready.is_some() && protection::parse_ready_line(&line).is_some() {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(line);
+                }
                 continue;
             }
             if let Ok(mut t) = tail.lock() {
@@ -903,38 +973,99 @@ fn exit_reason(status: std::process::ExitStatus, tail: Option<&LogTail>) -> Stri
     }
 }
 
-/// Connect a tunnel by spawning `dybervpn up -c <config> -f`.
+/// Interface name of a client config (`[interface] name`, default `dvpn0`).
+fn config_interface_name(table: &toml::Table) -> String {
+    table
+        .get("interface")
+        .and_then(|i| i.get("name"))
+        .and_then(|v| v.as_str())
+        // Only trust names on the strict allowlist; otherwise fall back to
+        // the safe default rather than storing an injectable value (C5).
+        .filter(|n| valid_interface_name(n))
+        .unwrap_or("dvpn0")
+        .to_string()
+}
+
+/// Run `dybervpn down <iface>`: stops the tunnel and removes its kill switch
+/// and DNS changes, also when its process is already gone.
+async fn run_down(bin: &Path, iface: &str) -> Result<(), String> {
+    if !valid_interface_name(iface) {
+        return Err(format!("invalid interface name {:?}", iface));
+    }
+    let out = Command::new(bin)
+        .args(["down", iface])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run dybervpn down: {}", e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let last: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    Err(format!(
+        "dybervpn down {} failed ({}): {}",
+        iface,
+        out.status,
+        last.iter()
+            .rev()
+            .take(3)
+            .rev()
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ))
+}
+
+/// The CLI has a protection record for `iface` whose process is gone (its
+/// kill switch / DNS lock is holding). False if the status cannot be read.
+async fn cli_holds_traffic(bin: &Path, iface: &str) -> bool {
+    run_lockdown_status(bin).await.is_ok_and(|st| {
+        st.tunnels
+            .iter()
+            .any(|t| t.interface == iface && !t.running && (t.kill_switch || t.dns_leak_protection))
+    })
+}
+
+/// Start `dybervpn up -c <config> -f` with the requested protections and
+/// wait until it confirms them.
 ///
-/// Returns an error if the process cannot be started or exits during a short
-/// start-up window (bad config, missing privileges, port in use, ...), so the UI
-/// never reports a tunnel as up when it is not.
-#[tauri::command]
-async fn connect_tunnel(
-    app: AppHandle,
-    tunnel_id: String,
-    config_path: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<(), String> {
-    if tunnel_id.is_empty() || tunnel_id.len() > 128 {
-        return Err("invalid tunnel id".to_string());
-    }
-    if config_path.is_empty() {
-        return Err("this tunnel has no config file; import one first".to_string());
-    }
-    let config_path = resolve_config_path(&config_path).await?;
-    read_client_config(&config_path).await?;
+/// Succeeds only once the CLI printed its ready line and that line confirms
+/// every requested protection; otherwise the process is stopped and an error
+/// returned, so the UI never shows a tunnel (or a protection) that is not up.
+/// The caller holds the tunnel's lock.
+async fn start_tunnel(
+    app: &AppHandle,
+    state: &AppState,
+    tunnel_id: &str,
+    config_path: &Path,
+    request: ProtectionRequest,
+) -> Result<ReadyReport, String> {
+    let table = read_client_config(config_path).await?;
+    let config_iface = config_interface_name(&table);
+    // A tunnel whose protections hold after a crash (in this app session or
+    // an earlier one) keeps them if this start fails: the new process
+    // inherits the record, and a failed start must not reopen the leak.
+    let running = state.processes.lock().await.contains_key(tunnel_id);
+    let held = (!running && state.holds_traffic(tunnel_id).await)
+        || cli_holds_traffic(&state.dybervpn_bin, &config_iface).await;
 
     // Stop any existing process for this tunnel first.
-    if let Some(mut child) = state.processes.lock().await.remove(&tunnel_id) {
+    if let Some(mut child) = state.processes.lock().await.remove(tunnel_id) {
         let _ = child.kill().await;
     }
 
-    // Spawn dybervpn up -c <config> -f
     let mut child = Command::new(&state.dybervpn_bin)
         .arg("up")
         .arg("-c")
-        .arg(&config_path)
+        .arg(config_path)
         .arg("-f")
+        .args(request.cli_args())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -944,107 +1075,390 @@ async fn connect_tunnel(
         .map_err(|e| format!("Failed to start dybervpn: {}", e))?;
 
     let tail: LogTail = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+    let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(out) = child.stdout.take() {
-        spawn_output_forwarder(app.clone(), tunnel_id.clone(), "stdout", out, tail.clone());
+        spawn_output_forwarder(
+            app.clone(),
+            tunnel_id.to_string(),
+            "stdout",
+            out,
+            tail.clone(),
+            Some(ready_tx),
+        );
     }
     if let Some(err) = child.stderr.take() {
-        spawn_output_forwarder(app.clone(), tunnel_id.clone(), "stderr", err, tail.clone());
+        spawn_output_forwarder(
+            app.clone(),
+            tunnel_id.to_string(),
+            "stderr",
+            err,
+            tail.clone(),
+            None,
+        );
     }
 
-    // Watch for an immediate failure before reporting success.
-    let deadline = Instant::now() + STARTUP_GRACE;
-    while Instant::now() < deadline {
+    // Wait for the ready line, an exit, or the timeout.
+    let deadline = Instant::now() + protection::READY_TIMEOUT;
+    let outcome: Result<ReadyReport, String> = loop {
+        if let Ok(line) = ready_rx.try_recv() {
+            break match protection::parse_ready_line(&line) {
+                Some(Ok(report)) => protection::verify(&request, &report).map(|_| report),
+                Some(Err(e)) => Err(e),
+                None => Err("dybervpn printed an unexpected ready line".to_string()),
+            };
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Give the forwarders a moment to collect the final lines.
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // The process is gone and cleaned up after itself (or kept
+                // a crashed predecessor's protections, which `held` covers).
                 return Err(exit_reason(status, Some(&tail)));
             }
-            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-            Err(e) => return Err(format!("Failed to monitor dybervpn: {}", e)),
+            Ok(None) => {}
+            Err(e) => break Err(format!("Failed to monitor dybervpn: {}", e)),
         }
-    }
+        if Instant::now() >= deadline {
+            break Err(format!(
+                "dybervpn did not confirm the tunnel within {} s, so it was stopped",
+                protection::READY_TIMEOUT.as_secs()
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
 
+    let report = match outcome {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = child.kill().await;
+            if !held {
+                // Remove whatever the process managed to install.
+                if let Err(down_err) = run_down(&state.dybervpn_bin, &config_iface).await {
+                    eprintln!("[warn] cleanup after failed connect: {}", down_err);
+                    return Err(format!("{}. Cleanup also failed: {}", e, down_err));
+                }
+            }
+            return Err(e);
+        }
+    };
+
+    let iface = if valid_interface_name(&report.interface) {
+        report.interface.clone()
+    } else {
+        config_iface
+    };
     state
         .processes
         .lock()
         .await
-        .insert(tunnel_id.clone(), child);
-    state.log_tails.lock().await.insert(tunnel_id.clone(), tail);
-
-    // Record connect time
+        .insert(tunnel_id.to_string(), child);
+    state
+        .log_tails
+        .lock()
+        .await
+        .insert(tunnel_id.to_string(), tail);
     state
         .connect_times
         .lock()
         .await
-        .insert(tunnel_id.clone(), Instant::now());
-
-    // Try to determine interface name from config
-    let iface_name = tokio::fs::read_to_string(&config_path)
-        .await
-        .ok()
-        .and_then(|content| content.parse::<toml::Table>().ok())
-        .and_then(|table| {
-            table
-                .get("interface")
-                .and_then(|i| i.get("name"))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        })
-        // Only trust names on the strict allowlist; otherwise fall back to
-        // the safe default rather than storing an injectable value (C5).
-        .filter(|n| valid_interface_name(n))
-        .unwrap_or_else(|| "dvpn0".to_string());
+        .insert(tunnel_id.to_string(), Instant::now());
     state
         .interface_names
         .lock()
         .await
-        .insert(tunnel_id, iface_name);
-
-    Ok(())
+        .insert(tunnel_id.to_string(), iface);
+    state
+        .config_paths
+        .lock()
+        .await
+        .insert(tunnel_id.to_string(), config_path.to_path_buf());
+    state
+        .protections
+        .lock()
+        .await
+        .insert(tunnel_id.to_string(), report.clone());
+    Ok(report)
 }
 
-/// Disconnect a tunnel
+/// Connect a tunnel by spawning `dybervpn up -c <config> -f`, passing the
+/// kill switch / DNS leak protection settings, and return the protections
+/// the CLI confirmed.
+///
+/// Returns an error if the process cannot be started, exits, does not
+/// confirm within [`protection::READY_TIMEOUT`], or does not confirm a
+/// requested protection, so the UI never reports a tunnel as up or
+/// protected when it is not.
+#[tauri::command]
+async fn connect_tunnel(
+    app: AppHandle,
+    tunnel_id: String,
+    config_path: String,
+    protection: Option<ProtectionRequest>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ReadyReport, String> {
+    if tunnel_id.is_empty() || tunnel_id.len() > 128 {
+        return Err("invalid tunnel id".to_string());
+    }
+    if config_path.is_empty() {
+        return Err("this tunnel has no config file; import one first".to_string());
+    }
+    let config_path = resolve_config_path(&config_path).await?;
+    read_client_config(&config_path).await?;
+
+    // A manual connect replaces any always-on reconnect in progress.
+    state.cancel_reconnect(&tunnel_id).await;
+    let lock = state.tunnel_lock(&tunnel_id).await;
+    let _guard = lock.lock().await;
+    start_tunnel(
+        &app,
+        &state,
+        &tunnel_id,
+        &config_path,
+        protection.unwrap_or_default(),
+    )
+    .await
+}
+
+/// Disconnect a tunnel: stop its process, or its always-on reconnect, and
+/// run `dybervpn down`, which also removes its kill switch and DNS changes.
+///
+/// If `down` fails the tunnel is kept as known (its protections may still
+/// be in force) and the error is returned so the user can retry.
 #[tauri::command]
 async fn disconnect_tunnel(
     tunnel_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let mut processes = state.processes.lock().await;
+    state.cancel_reconnect(&tunnel_id).await;
+    let lock = state.tunnel_lock(&tunnel_id).await;
+    let _guard = lock.lock().await;
 
-    if let Some(mut child) = processes.remove(&tunnel_id) {
-        let _ = child.kill().await;
-    }
+    let had_process = match state.processes.lock().await.remove(&tunnel_id) {
+        Some(mut child) => {
+            let _ = child.kill().await;
+            true
+        }
+        None => false,
+    };
 
     // Get the interface name — do not silently fall back
-    let iface = match state.interface_names.lock().await.remove(&tunnel_id) {
-        Some(name) => name,
-        None => {
+    let known = state.interface_names.lock().await.get(&tunnel_id).cloned();
+    let iface = match known {
+        Some(name) => Some(name),
+        None if had_process => {
             eprintln!(
                 "[warn] disconnect_tunnel: no interface name for '{}', attempting OS detection",
                 tunnel_id
             );
-            detect_dybervpn_interface().await.unwrap_or_else(|| {
+            Some(detect_dybervpn_interface().await.unwrap_or_else(|| {
                 eprintln!(
                     "[warn] disconnect_tunnel: OS detection failed for '{}', falling back to 'dvpn0'",
                     tunnel_id
                 );
                 "dvpn0".to_string()
-            })
+            }))
         }
+        // Nothing running and nothing held for this tunnel.
+        None => None,
     };
 
-    // Also call dybervpn down to clean up the interface
-    let _ = Command::new(&state.dybervpn_bin)
-        .args(["down", &iface])
-        .output()
-        .await;
+    if let Some(iface) = iface {
+        run_down(&state.dybervpn_bin, &iface).await?;
+    }
 
-    // Remove connect time
+    state.interface_names.lock().await.remove(&tunnel_id);
+    state.protections.lock().await.remove(&tunnel_id);
+    state.config_paths.lock().await.remove(&tunnel_id);
     state.connect_times.lock().await.remove(&tunnel_id);
     state.log_tails.lock().await.remove(&tunnel_id);
 
     Ok(())
+}
+
+/// Always-on: reconnect a tunnel that went down unexpectedly, with
+/// exponential backoff (1 s doubling to 60 s), for as long as always-on stays
+/// on in the settings and the user does not disconnect. Each attempt uses the
+/// protection settings current at that moment.
+async fn reconnect_loop(
+    handle: AppHandle,
+    state: Arc<AppState>,
+    tunnel_id: String,
+    config_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    mut reason: String,
+) {
+    let mut attempt: u32 = 0;
+    loop {
+        let blocking = state.holds_traffic(&tunnel_id).await;
+        let delay = protection::reconnect_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        let _ = handle.emit(
+            "tunnel-reconnecting",
+            TunnelReconnectingEvent {
+                tunnel_id: tunnel_id.clone(),
+                attempt,
+                delay_secs: delay.as_secs(),
+                reason: reason.clone(),
+                blocking,
+            },
+        );
+        tokio::time::sleep(delay).await;
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let settings = read_settings_value(&handle).await;
+        if !protection::setting_bool(settings.as_ref(), "alwaysOn") {
+            stop_reconnecting(&state, &tunnel_id, &cancel).await;
+            let _ = handle.emit(
+                "tunnel-exited",
+                TunnelExitedEvent {
+                    tunnel_id: tunnel_id.clone(),
+                    reason: format!("{} (always-on was turned off, not reconnecting)", reason),
+                    blocking: state.holds_traffic(&tunnel_id).await,
+                },
+            );
+            return;
+        }
+        let request = ProtectionRequest::from_settings(settings.as_ref());
+
+        let lock = state.tunnel_lock(&tunnel_id).await;
+        let _guard = lock.lock().await;
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        match start_tunnel(&handle, &state, &tunnel_id, &config_path, request).await {
+            Ok(report) => {
+                stop_reconnecting(&state, &tunnel_id, &cancel).await;
+                let _ = handle.emit(
+                    "tunnel-reconnected",
+                    TunnelReconnectedEvent {
+                        tunnel_id: tunnel_id.clone(),
+                        protection: report,
+                    },
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!(
+                    "[warn] always-on: reconnecting '{}' failed: {}",
+                    tunnel_id, e
+                );
+                reason = e;
+            }
+        }
+    }
+}
+
+/// Remove this loop's cancel flag (only if it is still the registered one).
+async fn stop_reconnecting(state: &AppState, tunnel_id: &str, cancel: &Arc<AtomicBool>) {
+    let mut reconnects = state.reconnects.lock().await;
+    if reconnects
+        .get(tunnel_id)
+        .is_some_and(|f| Arc::ptr_eq(f, cancel))
+    {
+        reconnects.remove(tunnel_id);
+    }
+}
+
+// ─── Lockdown, start at login, held protections ──────────
+
+async fn run_lockdown_status(bin: &Path) -> Result<LockdownStatus, String> {
+    let out = Command::new(bin)
+        .args(["lockdown", "status", "--json"])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run dybervpn: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "dybervpn lockdown status failed: {}",
+            strip_ansi(String::from_utf8_lossy(&out.stderr).trim())
+        ));
+    }
+    protection::parse_lockdown_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Lockdown mode and the recorded protections, from `dybervpn lockdown
+/// status --json`.
+#[tauri::command]
+async fn get_lockdown_status(state: State<'_, Arc<AppState>>) -> Result<LockdownStatus, String> {
+    run_lockdown_status(&state.dybervpn_bin).await
+}
+
+/// Turn lockdown mode on or off with `dybervpn lockdown enable|disable`, and
+/// return the resulting status. The status is read back from the CLI, so the
+/// UI shows what is in force rather than what was asked for.
+#[tauri::command]
+async fn set_lockdown(
+    enabled: bool,
+    allow_lan: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<LockdownStatus, String> {
+    let out = Command::new(&state.dybervpn_bin)
+        .args(protection::lockdown_args(enabled, allow_lan))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run dybervpn: {}", e))?;
+    if !out.status.success() {
+        let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+        return Err(format!(
+            "dybervpn lockdown {} failed: {}",
+            if enabled { "enable" } else { "disable" },
+            stderr.trim()
+        ));
+    }
+    let status = run_lockdown_status(&state.dybervpn_bin).await?;
+    if status.enabled != enabled {
+        return Err(format!(
+            "dybervpn reports lockdown mode {} after turning it {}",
+            if status.enabled { "on" } else { "off" },
+            if enabled { "on" } else { "off" }
+        ));
+    }
+    Ok(status)
+}
+
+/// Remove the kill switch / DNS changes a tunnel left behind (it crashed, or
+/// the app was closed without disconnecting it) with `dybervpn down`.
+#[tauri::command]
+async fn release_protection(
+    interface: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if !valid_interface_name(&interface) {
+        return Err(format!("invalid interface name {:?}", interface));
+    }
+    let running: Vec<String> = {
+        let processes = state.processes.lock().await;
+        let names = state.interface_names.lock().await;
+        processes
+            .keys()
+            .filter_map(|id| names.get(id).cloned())
+            .collect()
+    };
+    if running.contains(&interface) {
+        return Err(format!(
+            "Tunnel {} is connected; disconnect it instead",
+            interface
+        ));
+    }
+    run_down(&state.dybervpn_bin, &interface).await
+}
+
+/// Whether the app starts at sign-in (Windows; always false elsewhere).
+#[tauri::command]
+async fn get_start_at_login() -> Result<bool, String> {
+    protection::start_at_login_enabled().await
+}
+
+/// Turn start at sign-in on or off (Windows only). Returns the new state.
+#[tauri::command]
+async fn set_start_at_login(enabled: bool) -> Result<bool, String> {
+    protection::set_start_at_login(enabled).await
 }
 
 /// Get tunnel status with real traffic data
@@ -1151,8 +1565,8 @@ async fn get_peers(
                         .and_then(|v| v.as_str())
                         .unwrap_or("—")
                         .to_string(),
-                    pq_public_key: p
-                        .get("pq_public_key")
+                    mldsa_public_key: p
+                        .get("mldsa_public_key")
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     allowed_ips: p
@@ -1271,6 +1685,13 @@ async fn read_settings_map(path: &Path) -> serde_json::Map<String, serde_json::V
         }
         _ => serde_json::Map::new(),
     }
+}
+
+/// The persisted `settings` object, for the backend's own use (always-on).
+/// The file is replaced by rename, so a read never sees a torn write.
+async fn read_settings_value(app: &AppHandle) -> Option<serde_json::Value> {
+    let path = settings_file(app).ok()?;
+    read_settings_map(&path).await.remove("settings")
 }
 
 #[tauri::command]
@@ -1903,6 +2324,80 @@ async fn get_metrics(metrics_url: Option<String>) -> Result<String, String> {
     }
 }
 
+// ─── Unexpected exits ───────────────────────────────────
+
+/// A tunnel process stopped without the user disconnecting it.
+///
+/// With its kill switch or DNS leak protection on, those stay in force (the
+/// CLI fails closed): `dybervpn down` is not run, so traffic stays blocked
+/// until always-on reconnects the tunnel or the user disconnects it. Without
+/// them the interface is cleaned up as before. Then, if always-on is on, a
+/// reconnect loop starts.
+async fn handle_unexpected_exit(
+    handle: AppHandle,
+    state: Arc<AppState>,
+    tunnel_id: String,
+    status: std::process::ExitStatus,
+) {
+    let lock = state.tunnel_lock(&tunnel_id).await;
+    let _guard = lock.lock().await;
+    let tail = state.log_tails.lock().await.remove(&tunnel_id);
+    let reason = exit_reason(status, tail.as_ref());
+    eprintln!("[warn] tunnel '{}' stopped: {}", tunnel_id, reason);
+    state.connect_times.lock().await.remove(&tunnel_id);
+    let Some(config_path) = state.config_paths.lock().await.get(&tunnel_id).cloned() else {
+        // Disconnected meanwhile.
+        return;
+    };
+
+    let holds = state.holds_traffic(&tunnel_id).await;
+    if !holds {
+        state.protections.lock().await.remove(&tunnel_id);
+        // Best-effort cleanup of the interface the process left behind.
+        let iface = state.interface_names.lock().await.get(&tunnel_id).cloned();
+        if let Some(iface) = iface {
+            if let Err(e) = run_down(&state.dybervpn_bin, &iface).await {
+                eprintln!("[warn] cleanup of '{}': {}", tunnel_id, e);
+            }
+        }
+    }
+
+    let settings = read_settings_value(&handle).await;
+    if protection::setting_bool(settings.as_ref(), "alwaysOn") {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(old) = state
+            .reconnects
+            .lock()
+            .await
+            .insert(tunnel_id.clone(), cancel.clone())
+        {
+            old.store(true, Ordering::SeqCst);
+        }
+        tauri::async_runtime::spawn(reconnect_loop(
+            handle,
+            state.clone(),
+            tunnel_id,
+            config_path,
+            cancel,
+            reason,
+        ));
+        return;
+    }
+
+    if !holds {
+        state.interface_names.lock().await.remove(&tunnel_id);
+        state.config_paths.lock().await.remove(&tunnel_id);
+    }
+    let _ = handle.emit(
+        "tunnel-exited",
+        TunnelExitedEvent {
+            tunnel_id,
+            reason,
+            blocking: holds,
+        },
+    );
+}
+
 // ─── Background Stats Emitter ────────────────────────────
 
 /// Background loop that emits tunnel stats every 2 seconds via Tauri events.
@@ -1928,19 +2423,14 @@ async fn stats_emitter_loop(handle: AppHandle, state: Arc<AppState>) {
         };
 
         for (tunnel_id, status) in exited {
-            let tail = state.log_tails.lock().await.remove(&tunnel_id);
-            let reason = exit_reason(status, tail.as_ref());
-            eprintln!("[warn] tunnel '{}' stopped: {}", tunnel_id, reason);
-            state.connect_times.lock().await.remove(&tunnel_id);
-            let iface = state.interface_names.lock().await.remove(&tunnel_id);
-            // Best-effort cleanup of the interface the process left behind.
-            if let Some(iface) = iface {
-                let _ = Command::new(&state.dybervpn_bin)
-                    .args(["down", &iface])
-                    .output()
-                    .await;
-            }
-            let _ = handle.emit("tunnel-exited", TunnelExitedEvent { tunnel_id, reason });
+            // Off the stats loop: it waits for the tunnel's lock, which a
+            // connect can hold for up to READY_TIMEOUT.
+            tauri::async_runtime::spawn(handle_unexpected_exit(
+                handle.clone(),
+                state.clone(),
+                tunnel_id,
+                status,
+            ));
         }
 
         if tunnel_ids.is_empty() {
@@ -1992,27 +2482,33 @@ async fn stats_emitter_loop(handle: AppHandle, state: Arc<AppState>) {
 
 // ─── Graceful Shutdown ──────────────────────────────────
 
-/// Tear down all running tunnels before the app exits.
+/// Tear down all tunnels before the app exits: a clean disconnect, so their
+/// kill switches and DNS changes are removed too, including those of tunnels
+/// that went down and were still blocking or reconnecting.
 async fn shutdown_all_tunnels(state: &Arc<AppState>) {
+    for (_, flag) in state.reconnects.lock().await.drain() {
+        flag.store(true, Ordering::SeqCst);
+    }
     let mut processes = state.processes.lock().await;
     let ifaces = state.interface_names.lock().await;
 
     for (id, mut child) in processes.drain() {
         eprintln!("[info] Shutting down tunnel '{}'", id);
         let _ = child.kill().await;
-
-        // Clean up the OS interface
-        if let Some(iface) = ifaces.get(&id) {
-            let _ = Command::new(&state.dybervpn_bin)
-                .args(["down", iface])
-                .output()
-                .await;
+    }
+    // Clean up the OS interfaces and protections.
+    for (id, iface) in ifaces.iter() {
+        if let Err(e) = run_down(&state.dybervpn_bin, iface).await {
+            eprintln!("[warn] Shutting down tunnel '{}': {}", id, e);
         }
     }
     drop(ifaces);
+    drop(processes);
     state.connect_times.lock().await.clear();
     state.interface_names.lock().await.clear();
     state.log_tails.lock().await.clear();
+    state.protections.lock().await.clear();
+    state.config_paths.lock().await.clear();
 }
 
 // ─── System Tray ────────────────────────────────────────
@@ -2094,6 +2590,13 @@ fn main() {
             // System tray
             build_system_tray(app)?;
 
+            // Started by the start-at-login task: stay in the tray.
+            if std::env::args().any(|a| a == protection::AUTOSTART_ARG) {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
             // Background stats emitter
             tauri::async_runtime::spawn(stats_emitter_loop(handle, state));
             Ok(())
@@ -2131,6 +2634,12 @@ fn main() {
             // Settings persistence
             settings_get,
             settings_set,
+            // Network protection (enforced by the dybervpn CLI)
+            get_lockdown_status,
+            set_lockdown,
+            release_protection,
+            get_start_at_login,
+            set_start_at_login,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DyberVPN");
@@ -2151,6 +2660,12 @@ mod tests {
             .parse()
             .unwrap();
         assert!(check_client_sections(&client).is_ok());
+        // The kill switch / DNS section is a client setting.
+        let protected: toml::Table =
+            "[interface]\n[protection]\nkill_switch = true\n[[peer]]\npublic_key = \"x\"\n"
+                .parse()
+                .unwrap();
+        assert!(check_client_sections(&protected).is_ok());
         for section in [
             "enrollment",
             "audit",

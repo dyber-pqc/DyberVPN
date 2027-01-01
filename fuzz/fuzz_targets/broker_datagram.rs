@@ -148,16 +148,18 @@ impl Harness {
     }
 }
 
-/// Register the connector over TCP like `ConnectorAgent::register` and keep
-/// the connection open (closing it removes the registration).
+/// Register the connector over TCP like `ConnectorAgent::register` (Hello,
+/// Challenge, signed Register) and keep the connection open (closing it
+/// removes the registration).
 fn register_connector(control: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect_timeout(&control, Duration::from_secs(5))
         .expect("connect control plane");
     stream
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
+    let nonce = request_challenge(&mut stream).expect("registration challenge");
     stream
-        .write_all(connector_register_line(true).as_bytes())
+        .write_all(connector_register_line(&nonce, true).as_bytes())
         .unwrap();
     let mut line = String::new();
     BufReader::new(stream.try_clone().unwrap())

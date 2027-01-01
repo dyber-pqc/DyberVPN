@@ -428,22 +428,33 @@ fn kat_mldsa65_keygen(backend: &dyn CryptoBackend) -> SelfTestResult {
     })
 }
 
-/// ML-DSA-65 deterministic signing through the backend, exactly as the
-/// handshake signs (pure ML-DSA, empty context), against NIST ACVP.
+/// ML-DSA-65 deterministic signing through the backend (pure ML-DSA, the
+/// way DyberVPN signs), against NIST ACVP. The vector has an empty context,
+/// which is also the context of detached file signatures.
 fn kat_mldsa65_sign(backend: &dyn CryptoBackend) -> SelfTestResult {
     run_kat("ML-DSA-65 Sign KAT (FIPS 204, NIST ACVP)", || {
         let v = cast_vector("mldsa65_sign")?;
         let msg = cast_hex(v, "message")?;
         let want = cast_hex(v, "signature")?;
+        let ctx: &[u8] = b"";
         let sig = backend
-            .mldsa_sign(&MlDsaSecretKey(cast_hex(v, "sk")?), &msg)
+            .mldsa_sign(&MlDsaSecretKey(cast_hex(v, "sk")?), &msg, ctx)
             .map_err(|e| format!("backend sign: {e}"))?;
         check("signature", sig.as_bytes(), &want)?;
+        let pk = MlDsaPublicKey(cast_hex(v, "pk")?);
         let ok = backend
-            .mldsa_verify(&MlDsaPublicKey(cast_hex(v, "pk")?), &msg, &sig)
+            .mldsa_verify(&pk, &msg, ctx, &sig)
             .map_err(|e| format!("backend verify: {e}"))?;
         if !ok {
             return Err("backend rejected NIST's signature".into());
+        }
+        // The context is bound into the signature: the same signature must
+        // not verify under a handshake context (audit CRYPTO-6).
+        let other = backend
+            .mldsa_verify(&pk, &msg, crate::mldsa_context::HANDSHAKE_INIT, &sig)
+            .map_err(|e| format!("backend verify: {e}"))?;
+        if other {
+            return Err("backend accepted a signature under the wrong context".into());
         }
         Ok(())
     })
@@ -458,6 +469,7 @@ fn kat_mldsa65_verify(backend: &dyn CryptoBackend) -> SelfTestResult {
             .mldsa_verify(
                 &MlDsaPublicKey(cast_hex(v, "pk")?),
                 &cast_hex(v, "message")?,
+                b"",
                 &MlDsaSignature(cast_hex(v, "signature")?),
             )
             .unwrap_or(false);
@@ -471,6 +483,7 @@ fn kat_mldsa65_verify(backend: &dyn CryptoBackend) -> SelfTestResult {
             .mldsa_verify(
                 &MlDsaPublicKey(cast_hex(v, "pk")?),
                 &msg,
+                b"",
                 &MlDsaSignature(cast_hex(v, "signature")?),
             )
             .unwrap_or(false);
@@ -873,12 +886,13 @@ fn pct_mldsa65(backend: &dyn CryptoBackend) -> SelfTestResult {
             .mldsa_keygen()
             .map_err(|e| format!("keygen failed: {}", e))?;
 
+        let ctx = crate::mldsa_context::KEY_CHECK;
         let sig = backend
-            .mldsa_sign(&sk, PCT_MESSAGE)
+            .mldsa_sign(&sk, PCT_MESSAGE, ctx)
             .map_err(|e| format!("sign failed: {}", e))?;
 
         let valid = backend
-            .mldsa_verify(&pk, PCT_MESSAGE, &sig)
+            .mldsa_verify(&pk, PCT_MESSAGE, ctx, &sig)
             .map_err(|e| format!("verify failed: {}", e))?;
 
         if !valid {
@@ -1025,8 +1039,22 @@ mod tests {
         SoftwareBackend::new()
     }
 
+    /// Serialises the tests that run the power-on self-tests.
+    ///
+    /// `run_power_on_self_tests` moves the process-wide module state through
+    /// `SelfTesting`, so a test that checks the state afterwards would race
+    /// with another test starting a run. The one-time run behind
+    /// `ensure_power_on_self_tests` (which other tests reach through the
+    /// default backend) is finished first, so it cannot overlap either.
+    fn post_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ensure_power_on_self_tests();
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn test_power_on_self_tests_pass() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
 
@@ -1047,6 +1075,7 @@ mod tests {
 
     #[test]
     fn test_all_self_tests_run() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
 
@@ -1123,6 +1152,7 @@ mod tests {
 
     #[test]
     fn test_self_test_report_display() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
         let display = format!("{}", report);

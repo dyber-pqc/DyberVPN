@@ -52,7 +52,8 @@ mod tests {
     use dybervpn_tunnel::revocation::RevocationEngine;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::TcpStream;
     use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -83,6 +84,50 @@ mod tests {
             *state.revocation_write() = rev;
         }
         Arc::new(state)
+    }
+
+    type CtlLines = Lines<BufReader<OwnedReadHalf>>;
+
+    async fn send_msg(writer: &mut OwnedWriteHalf, msg: &ControlMessage) {
+        let json = serde_json::to_string(msg).unwrap();
+        writer.write_all(json.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn recv_msg(lines: &mut CtlLines) -> ControlMessage {
+        let line = lines.next_line().await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Control protocol v2: send Hello and return the Challenge nonce.
+    async fn hello(writer: &mut OwnedWriteHalf, lines: &mut CtlLines) -> [u8; 32] {
+        send_msg(
+            writer,
+            &ControlMessage::Hello {
+                protocol_version: dybervpn_tunnel::connector::CONTROL_PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        match recv_msg(lines).await {
+            ControlMessage::Challenge { nonce, .. } => dybervpn_protocol::b64::decode(&nonce)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            other => panic!("expected Challenge, got {:?}", other),
+        }
+    }
+
+    /// An unsigned Register answering `nonce`.
+    fn register_msg(pk: [u8; 32], routes: &[&str], name: &str, nonce: &[u8; 32]) -> ControlMessage {
+        ControlMessage::Register {
+            public_key: dybervpn_protocol::b64::encode(pk),
+            mldsa_signature: None,
+            advertised_routes: routes.iter().map(|r| r.to_string()).collect(),
+            service_name: name.to_string(),
+            timestamp: now_secs(),
+            nonce: Some(dybervpn_protocol::b64::encode(nonce)),
+        }
     }
 
     // ─── Test 1: Connector registration and heartbeat ────────────────────────
@@ -129,26 +174,17 @@ mod tests {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
 
-        // Send Register (conn_pk generated above and added to the allowlist)
-        let register = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_pk),
-            pq_public_key: None,
-            mldsa_signature: None,
-            advertised_routes: vec!["10.1.0.0/16".to_string()],
-            service_name: "test-service".to_string(),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        };
-        let json = serde_json::to_string(&register).unwrap();
-        writer.write_all(json.as_bytes()).await.unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
+        // Hello → Challenge, then Register (conn_pk generated above and added
+        // to the allowlist) answering the challenge nonce.
+        let nonce = hello(&mut writer, &mut lines).await;
+        send_msg(
+            &mut writer,
+            &register_msg(conn_pk, &["10.1.0.0/16"], "test-service", &nonce),
+        )
+        .await;
 
         // Read RegisterAck
-        let line = lines.next_line().await.unwrap().unwrap();
-        let ack: ControlMessage = serde_json::from_str(&line).unwrap();
+        let ack = recv_msg(&mut lines).await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(success, "Registration should succeed, error: {:?}", error);
@@ -267,25 +303,15 @@ mod tests {
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
 
-        let register = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_pk),
-            pq_public_key: None,
-            mldsa_signature: None,
-            advertised_routes: vec!["10.2.0.0/16".to_string()],
-            service_name: "revoked-service".to_string(),
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        };
-        let json = serde_json::to_string(&register).unwrap();
-        writer.write_all(json.as_bytes()).await.unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
+        let nonce = hello(&mut writer, &mut lines).await;
+        send_msg(
+            &mut writer,
+            &register_msg(conn_pk, &["10.2.0.0/16"], "revoked-service", &nonce),
+        )
+        .await;
 
         // Read RegisterAck — should be rejected
-        let line = lines.next_line().await.unwrap().unwrap();
-        let ack: ControlMessage = serde_json::from_str(&line).unwrap();
+        let ack = recv_msg(&mut lines).await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "Revoked key should be rejected");
@@ -312,11 +338,12 @@ mod tests {
             .as_secs()
     }
 
-    /// Run the control plane for a single Register and return the ack plus the
-    /// resulting peer/registry state.
+    /// Run the control plane for a single Hello + Register (built from the
+    /// challenge nonce) and return the ack plus the resulting peer/registry
+    /// state.
     async fn register_once(
         config: BrokerConfig,
-        register: &ControlMessage,
+        register: impl FnOnce(&[u8; 32]) -> ControlMessage,
     ) -> (ControlMessage, Arc<BrokerState>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control_addr = listener.local_addr().unwrap();
@@ -337,12 +364,9 @@ mod tests {
         let stream = TcpStream::connect(control_addr).await.unwrap();
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
-        let json = serde_json::to_string(register).unwrap();
-        writer.write_all(json.as_bytes()).await.unwrap();
-        writer.write_all(b"\n").await.unwrap();
-        writer.flush().await.unwrap();
-        let line = lines.next_line().await.unwrap().unwrap();
-        let ack: ControlMessage = serde_json::from_str(&line).unwrap();
+        let nonce = hello(&mut writer, &mut lines).await;
+        send_msg(&mut writer, &register(&nonce)).await;
+        let ack = recv_msg(&mut lines).await;
         // Give the handler a moment to finish committing/cleaning up.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         (ack, state)
@@ -355,16 +379,10 @@ mod tests {
         let config = test_broker_config(broker_secret.to_bytes()); // empty allowlist
         let (_c, conn_public) = gen_keypair();
 
-        let register = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_public.to_bytes()),
-            pq_public_key: None,
-            mldsa_signature: None,
-            advertised_routes: vec!["10.0.0.0/8".to_string()],
-            service_name: "rogue".to_string(),
-            timestamp: now_secs(),
-        };
-
-        let (ack, state) = register_once(config, &register).await;
+        let (ack, state) = register_once(config, |nonce| {
+            register_msg(conn_public.to_bytes(), &["10.0.0.0/8"], "rogue", nonce)
+        })
+        .await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "unauthorized connector must be rejected");
@@ -380,7 +398,7 @@ mod tests {
     /// valid one is accepted, a tampered one is rejected.
     #[tokio::test]
     async fn test_connector_mldsa_signature_enforced() {
-        use crate::auth::sign_mldsa_auth;
+        use crate::auth::{sign_registration, RegistrationFields};
 
         let (broker_secret, _) = gen_keypair();
         let (_c, conn_public) = gen_keypair();
@@ -400,19 +418,38 @@ mod tests {
             allowed_routes: vec![(IpAddr::V4(Ipv4Addr::new(10, 5, 0, 0)), 16)],
         }];
 
-        let ts = now_secs();
-        let good_sig = sign_mldsa_auth(mldsa_sk.as_bytes(), &conn_pk, ts).unwrap();
+        // A Register answering `nonce`, signed over it (optionally tampered).
+        let signed = |nonce: &[u8; 32], tamper: bool| {
+            let mut msg = register_msg(conn_pk, &["10.5.1.0/24"], "svc", nonce);
+            if let ControlMessage::Register {
+                ref advertised_routes,
+                ref service_name,
+                timestamp,
+                ref mut mldsa_signature,
+                ..
+            } = msg
+            {
+                let mut sig = sign_registration(
+                    mldsa_sk.as_bytes(),
+                    &RegistrationFields {
+                        nonce,
+                        public_key: &conn_pk,
+                        advertised_routes,
+                        service_name,
+                        timestamp,
+                    },
+                )
+                .unwrap();
+                if tamper {
+                    sig[0] ^= 0xFF;
+                }
+                *mldsa_signature = Some(dybervpn_protocol::b64::encode(&sig));
+            }
+            msg
+        };
 
         // Valid signature → accepted.
-        let register_ok = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_pk),
-            pq_public_key: None,
-            mldsa_signature: Some(dybervpn_protocol::b64::encode(&good_sig)),
-            advertised_routes: vec!["10.5.1.0/24".to_string()],
-            service_name: "svc".to_string(),
-            timestamp: ts,
-        };
-        let (ack, state) = register_once(config.clone(), &register_ok).await;
+        let (ack, state) = register_once(config.clone(), |n| signed(n, false)).await;
         assert!(
             matches!(ack, ControlMessage::RegisterAck { success: true, .. }),
             "valid ML-DSA signature must be accepted, got {:?}",
@@ -421,17 +458,7 @@ mod tests {
         assert_eq!(state.peers.len(), 1);
 
         // Tampered signature → rejected.
-        let mut bad_sig = good_sig.clone();
-        bad_sig[0] ^= 0xFF;
-        let register_bad = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_pk),
-            pq_public_key: None,
-            mldsa_signature: Some(dybervpn_protocol::b64::encode(&bad_sig)),
-            advertised_routes: vec!["10.5.1.0/24".to_string()],
-            service_name: "svc".to_string(),
-            timestamp: ts,
-        };
-        let (ack2, state2) = register_once(config, &register_bad).await;
+        let (ack2, state2) = register_once(config, |n| signed(n, true)).await;
         match ack2 {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "tampered signature must be rejected");
@@ -458,16 +485,10 @@ mod tests {
         }];
 
         // Attempt to grab a broader /8 and a default route.
-        let register = ControlMessage::Register {
-            public_key: dybervpn_protocol::b64::encode(conn_pk),
-            pq_public_key: None,
-            mldsa_signature: None,
-            advertised_routes: vec!["10.0.0.0/8".to_string(), "0.0.0.0/0".to_string()],
-            service_name: "hijack".to_string(),
-            timestamp: now_secs(),
-        };
-
-        let (ack, state) = register_once(config, &register).await;
+        let (ack, state) = register_once(config, |nonce| {
+            register_msg(conn_pk, &["10.0.0.0/8", "0.0.0.0/0"], "hijack", nonce)
+        })
+        .await;
         match ack {
             ControlMessage::RegisterAck { success, error } => {
                 assert!(!success, "route hijack must be rejected");
@@ -704,6 +725,14 @@ heartbeat_timeout = 180
         assert_eq!(config.broker.session_timeout, 600);
         assert_eq!(config.broker.heartbeat_timeout, 180);
         assert_eq!(config.broker.mode, OperatingMode::Classic);
+        assert_eq!(config.broker.key_max_age_hours, 720);
+
+        // Without `mode` the broker runs pq-only (DyberVPN 0.4).
+        let minimal: BrokerConfigFile = toml::from_str(
+            "[broker]\nprivate_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+        )
+        .unwrap();
+        assert_eq!(minimal.broker.mode, OperatingMode::PqOnly);
     }
 
     // ─── Test 8: Stale peer reaping ──────────────────────────────────────────

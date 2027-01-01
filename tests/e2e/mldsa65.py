@@ -256,7 +256,10 @@ def main(argv):
     ap.add_argument("public_key", help="base64 key, raw key file or PEM file")
     ap.add_argument("message", help="file with the signed message")
     ap.add_argument("signature", help="file with the 3309-byte signature")
-    ap.add_argument("--context", default="", help="context string (DyberVPN uses none)")
+    ap.add_argument("--context", default="",
+                    help="context string: dybervpn/v2/handshake-init for type-7 initiations,"
+                         " dybervpn/v2/handshake-resp for type-8 responses, empty for"
+                         " `dybervpn sign` files")
     args = ap.parse_args(argv)
     pk = _load_public_key(args.public_key)
     with open(args.message, "rb") as f:

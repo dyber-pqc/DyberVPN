@@ -300,17 +300,27 @@ impl fmt::Debug for SharedSecret {
 // ============================================================================
 
 /// DyberVPN operating mode
+///
+/// Since v0.4 the default is [`OperatingMode::PqOnly`]: a config that does
+/// not set `mode` needs ML-DSA keys (see [`PQ_ONLY_DEFAULT_HINT`]). In config
+/// files it is written `"pqonly"`; `"pq-only"` is accepted too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OperatingMode {
     /// Hybrid ML-KEM-768 + X25519 key exchange, Ed25519 auth
-    #[default]
     Hybrid,
     /// Pure post-quantum: ML-KEM-768 key exchange, ML-DSA-65 auth
+    #[default]
+    #[serde(alias = "pq-only")]
     PqOnly,
     /// Standard WireGuard: X25519 key exchange, Ed25519 auth
     Classic,
 }
+
+/// Appended to "ML-DSA key missing" errors: configs written before v0.4
+/// that never set `mode` were hybrid and now resolve to pq-only.
+pub const PQ_ONLY_DEFAULT_HINT: &str = "since v0.4 the default mode is pq-only: add ML-DSA \
+    keys (generate them with `dybervpn genkey -m pqonly`) or set mode = \"hybrid\" explicitly";
 
 impl OperatingMode {
     /// Returns true if post-quantum key exchange is enabled
@@ -368,7 +378,31 @@ mod tests {
 
     #[test]
     fn test_operating_mode_default() {
-        assert_eq!(OperatingMode::default(), OperatingMode::Hybrid);
+        // v0.4: pq-only by default.
+        assert_eq!(OperatingMode::default(), OperatingMode::PqOnly);
+    }
+
+    #[test]
+    fn test_operating_mode_serde_names() {
+        #[derive(Deserialize, Serialize)]
+        struct W {
+            #[serde(default)]
+            mode: OperatingMode,
+        }
+        for (text, mode) in [
+            ("mode = \"pqonly\"", OperatingMode::PqOnly),
+            ("mode = \"pq-only\"", OperatingMode::PqOnly),
+            ("mode = \"hybrid\"", OperatingMode::Hybrid),
+            ("mode = \"classic\"", OperatingMode::Classic),
+            ("", OperatingMode::PqOnly),
+        ] {
+            assert_eq!(toml::from_str::<W>(text).unwrap().mode, mode, "{}", text);
+        }
+        let out = toml::to_string(&W {
+            mode: OperatingMode::PqOnly,
+        })
+        .unwrap();
+        assert_eq!(out.trim(), "mode = \"pqonly\"");
     }
 
     #[test]

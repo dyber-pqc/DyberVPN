@@ -9,6 +9,7 @@ This guide covers various deployment options for DyberVPN.
 3. [Docker Compose](#docker-compose)
 4. [Kubernetes](#kubernetes)
 5. [Cloud Deployments](#cloud-deployments)
+6. [Enrollment API over TLS](#enrollment-api-over-tls)
 
 ## systemd Service
 
@@ -39,8 +40,10 @@ Install the hardened unit shipped in [`deploy/dybervpn.service`](../deploy/dyber
 (`ProtectSystem=strict`, `ProtectKernelTunables`, a system-call filter, access
 to `/dev/net/tun` only) and gives it the directories it writes to: the audit
 log, the CRL and its first-seen file, and the server config that enrollment
-appends to. The daemon cannot change kernel settings under this unit, so set
-IP forwarding on a server persistently instead:
+appends to. The daemon cannot change kernel settings under this unit, so on a
+server that routes (`forwarding = true`, see
+[configuration.md](configuration.md#routing-and-ip-forwarding)) set IP
+forwarding persistently instead:
 
 ```bash
 echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-dybervpn.conf
@@ -116,7 +119,7 @@ sudo systemctl stop dybervpn
 docker pull ghcr.io/dyber-pqc/dybervpn:latest
 ```
 
-Tags: `:0.3.1` is one exact release; `:0.3` and `:0` follow the newest release
+Tags: `:0.4.0` is one exact release; `:0.4` and `:0` follow the newest release
 in that line; `:latest` is the newest release. Pre-releases only get their exact
 tag. Pin an exact version in production.
 
@@ -146,7 +149,7 @@ next to its CRL, so to keep that state across restarts mount a writable volume
 
 ```bash
 # Generate keys
-docker run --rm ghcr.io/dyber-pqc/dybervpn:latest genkey -m hybrid
+docker run --rm ghcr.io/dyber-pqc/dybervpn:latest genkey -m pqonly
 
 # Check configuration
 docker run --rm \
@@ -271,13 +274,13 @@ data:
     name = "dvpn0"
     listen_port = 51820
     address = "10.200.200.1/24"
-    mode = "hybrid"
+    mode = "pqonly"
     private_key = "${PRIVATE_KEY}"
-    pq_private_key = "${PQ_PRIVATE_KEY}"
+    mldsa_private_key = "${MLDSA_PRIVATE_KEY}"
     
     [[peer]]
     public_key = "${PEER_PUBLIC_KEY}"
-    pq_public_key = "${PEER_PQ_PUBLIC_KEY}"
+    mldsa_public_key = "${PEER_MLDSA_PUBLIC_KEY}"
     allowed_ips = "10.200.200.2/32"
 ```
 
@@ -291,7 +294,7 @@ metadata:
 type: Opaque
 stringData:
   private_key: "BASE64_PRIVATE_KEY"
-  pq_private_key: "BASE64_PQ_PRIVATE_KEY"
+  mldsa_private_key: "BASE64_MLDSA_PRIVATE_KEY"
 ```
 
 ### Deployment
@@ -394,6 +397,62 @@ az vm create \
   --custom-data cloud-init.yaml
 ```
 
+## Enrollment API over TLS
+
+The enrollment API (`[enrollment]`, see
+[configuration.md](configuration.md#enrollment-section-server-only)) carries
+the enrollment token and the issued client configs. Since v0.4 the daemon
+serves it over HTTPS itself, and refuses to start with a plaintext API on a
+non-loopback address.
+
+**Certificate from a public or internal CA** — point the config at the PEM
+chain (server certificate first, then intermediates) and its key:
+
+```toml
+[enrollment]
+enabled = true
+listen = "0.0.0.0:8443"
+server_endpoint = "vpn.example.com:51820"
+tls_cert = "/etc/dybervpn/enroll-fullchain.pem"
+tls_key = "/etc/dybervpn/enroll-key.pem"
+```
+
+```bash
+sudo chmod 600 /etc/dybervpn/enroll-key.pem
+# Clients (public CA):
+dybervpn enroll --server https://vpn.example.com:8443 --name laptop
+# Clients (private CA): trust only that CA
+dybervpn enroll --server https://vpn.example.com:8443 --name laptop --ca-cert corp-ca.pem
+```
+
+**Self-signed certificate** — distribute the certificate itself to clients and
+pass it with `--ca-cert`:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
+  -keyout /etc/dybervpn/enroll-key.pem -out /etc/dybervpn/enroll-cert.pem \
+  -subj "/CN=vpn.example.com" \
+  -addext "subjectAltName=DNS:vpn.example.com" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "extendedKeyUsage=serverAuth"
+sudo chmod 600 /etc/dybervpn/enroll-key.pem
+
+dybervpn enroll --server https://vpn.example.com:8443 --name laptop \
+  --ca-cert enroll-cert.pem
+```
+
+The host name in the `--server` URL must match a `subjectAltName` of the
+certificate (an IP address URL needs an `IP:` entry).
+
+**Behind a reverse proxy** — terminate TLS in the proxy and bind the API to
+loopback (`listen = "127.0.0.1:8443"`); a loopback listener may stay
+plaintext.
+
+**Plaintext on a trusted network** — only if you accept that the token and
+the issued configs cross the network in the clear: set `insecure = true` in
+`[enrollment]` or start with `dybervpn up --insecure`. Clients then need
+`dybervpn enroll --insecure --server http://…`.
+
 ## Firewall Configuration
 
 ### iptables
@@ -407,7 +466,7 @@ iptables -A FORWARD -i dvpn0 -j ACCEPT
 iptables -A FORWARD -o dvpn0 -j ACCEPT
 
 # NAT (if routing to internet)
-iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
+iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -o eth0 -j MASQUERADE
 ```
 
 ### ufw
@@ -425,6 +484,64 @@ firewall-cmd --permanent --add-port=51820/udp
 firewall-cmd --permanent --add-interface=dvpn0 --zone=trusted
 firewall-cmd --reload
 ```
+
+### Full-tunnel clients (NAT)
+
+Clients with `allowed_ips = "0.0.0.0/0"` send all their traffic to the
+server (the client side sets up its routes itself, see
+[Routes and full tunnel](network-protection.md#routes-and-full-tunnel)).
+The server must forward it and hide the tunnel addresses behind its own
+address. DyberVPN turns on `net.ipv4.ip_forward` when `forwarding = true`
+(see [Routing and IP forwarding](configuration.md#routing-and-ip-forwarding))
+but never adds NAT rules. The examples assume the tunnel subnet
+`10.200.200.0/24`, tunnel interface `dvpn0` and uplink `eth0`.
+
+```toml
+# /etc/dybervpn/server.toml
+[interface]
+forwarding = true
+```
+
+```bash
+# Forwarding at boot (a hardened systemd unit cannot write the sysctl)
+echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-dybervpn.conf
+sysctl --system
+```
+
+**nftables** (`/etc/nftables.conf`, loaded by `nftables.service`):
+
+```
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr 10.200.200.0/24 oifname "eth0" masquerade
+    }
+}
+```
+
+If the host has a `forward` chain with `policy drop`, also allow the tunnel
+traffic through it:
+
+```
+iifname "dvpn0" oifname "eth0" accept
+iifname "eth0" oifname "dvpn0" ct state established,related accept
+```
+
+**iptables** (saved with `iptables-save > /etc/iptables/rules.v4` and the
+`iptables-persistent` package, or your distribution's equivalent):
+
+```bash
+iptables -t nat -A POSTROUTING -s 10.200.200.0/24 -o eth0 -j MASQUERADE
+iptables -A FORWARD -i dvpn0 -o eth0 -j ACCEPT
+iptables -A FORWARD -i eth0 -o dvpn0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+**firewalld:** `firewall-cmd --permanent --zone=public --add-masquerade`
+(the zone of the uplink), then `firewall-cmd --reload`.
+
+Without an `[access_control]` policy, full-tunnel clients can reach
+everything the server can reach, including its LAN. `tests/e2e/full-tunnel.sh`
+runs this setup end to end in containers.
 
 ## Monitoring
 

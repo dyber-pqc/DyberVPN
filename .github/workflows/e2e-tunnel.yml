@@ -9,6 +9,13 @@
 # Negative cases check that downgrade attempts, a wrong ML-DSA key and a
 # revoked key get no tunnel. The pcaps, logs and reports are uploaded as an
 # artifact for 30 days. See tests/e2e/README.md.
+#
+# The `protection` job runs the network-protection tests in Docker
+# containers (own network namespaces, CAP_NET_ADMIN only): the nftables
+# kill-switch rules, `dybervpn up --kill-switch --dns-leak-protection` and
+# `lockdown` between a client and a server, and a full-tunnel client
+# (0.0.0.0/0) reaching a host behind the server, with the split routes and
+# the endpoint bypass route checked.
 
 name: E2E Tunnel
 
@@ -75,3 +82,25 @@ jobs:
           path: e2e-results/
           retention-days: 30
           if-no-files-found: warn
+
+  protection:
+    name: Network protection and full tunnel (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: nftables kill-switch rules
+        run: |
+          docker run --rm --cap-add NET_ADMIN -v "$PWD:/src" -w /src rust:latest sh -c '
+            apt-get update -qq && apt-get install -y -qq nftables iproute2 >/dev/null &&
+            DYBERVPN_FIREWALL_TEST=container cargo test --locked -p dybervpn-tunnel \
+              --test firewall_linux -- --ignored --test-threads=1'
+
+      - name: Kill switch, DNS leak protection and lockdown
+        run: bash tests/e2e/protection.sh
+
+      - name: Full tunnel
+        run: bash tests/e2e/full-tunnel.sh

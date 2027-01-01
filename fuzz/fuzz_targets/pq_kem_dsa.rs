@@ -7,11 +7,13 @@
 //!      (`HybridInitiatorState::process_response`, the 1088 bytes of a type
 //!      6/8 response)
 //!   2  ML-DSA-65 verification of an arbitrary signature with a fixed key
-//!      (`mldsa_verify`, the 3309 signature bytes of a type 7/8 message)
+//!      (`mldsa_verify`, the 3309 signature bytes of a type 7/8 message;
+//!      selector bit 0x40 picks the response context instead of the
+//!      initiation context)
 //!   3  ML-DSA-65 verification with an arbitrary public key (a configured
 //!      peer key or a connector key from a config file)
 //!   4  the Broker's connector-registration check
-//!      (`dybervpn_broker::auth::verify_mldsa_auth`)
+//!      (`dybervpn_broker::auth::verify_registration`)
 //!   5  an ML-DSA-65 secret key from a config file
 //!      (`MlDsaKeyPair::from_secret_key_bytes` + `sign`)
 //!
@@ -27,6 +29,7 @@ use boringtun::noise::{
     MLKEM_CIPHERTEXT_SIZE, MLKEM_PUBLIC_KEY_SIZE,
 };
 use dybervpn_fuzz::*;
+use dybervpn_protocol::mldsa_context::{HANDSHAKE_INIT, HANDSHAKE_RESP, KEY_CHECK};
 use dybervpn_protocol::{MlDsaPublicKey, MlDsaSignature, OperatingMode};
 use libfuzzer_sys::fuzz_target;
 
@@ -44,6 +47,11 @@ fuzz_target!(|data: &[u8]| {
         OperatingMode::PqOnly
     } else {
         OperatingMode::Hybrid
+    };
+    let ctx = if selector & 0x40 != 0 {
+        HANDSHAKE_RESP
+    } else {
+        HANDSHAKE_INIT
     };
     match selector & 0x0F {
         0 => {
@@ -67,16 +75,17 @@ fuzz_target!(|data: &[u8]| {
             let (sig, msg) = rest.split_at(rest.len().min(MLDSA_SIGNATURE_SIZE));
             let sig = MlDsaSignature::from_bytes(&exact(sig, MLDSA_SIGNATURE_SIZE)).unwrap();
             let pk = identity(CLIENT_A).mldsa.public_key.clone();
-            let _ = mldsa_verify(&pk, msg, &sig);
+            let _ = mldsa_verify(&pk, msg, ctx, &sig);
         }
         3 => {
             let (pk, msg) = rest.split_at(rest.len().min(MLDSA_PUBLIC_KEY_SIZE));
             let pk = MlDsaPublicKey::from_bytes(&exact(pk, MLDSA_PUBLIC_KEY_SIZE)).unwrap();
             let signer = &identity(CLIENT_A).mldsa;
-            let sig = signer.sign(b"fixed message").unwrap();
-            let ok = mldsa_verify(&pk, msg, &sig);
+            let sig = signer.sign(b"fixed message", HANDSHAKE_INIT).unwrap();
+            let ok = mldsa_verify(&pk, msg, ctx, &sig);
             if pk.as_bytes() == signer.public_key.as_bytes() && msg == b"fixed message" {
-                assert_eq!(ok, Ok(true));
+                // Valid exactly under the context it was made with (CRYPTO-6).
+                assert_eq!(ok, Ok(ctx == HANDSHAKE_INIT));
             }
         }
         4 => {
@@ -87,16 +96,25 @@ fuzz_target!(|data: &[u8]| {
                 .unwrap()
                 .as_secs();
             let ts = now.wrapping_add_signed(i64::from(input.u16() as i16));
-            let key = exact(input.bytes(32), 32);
-            let key: [u8; 32] = key.try_into().unwrap();
+            let nonce: [u8; 32] = exact(input.bytes(32), 32).try_into().unwrap();
+            let key: [u8; 32] = exact(input.bytes(32), 32).try_into().unwrap();
+            let service_name = String::from_utf8_lossy(input.chunk()).into_owned();
+            let routes = vec![String::from_utf8_lossy(input.chunk()).into_owned()];
             let pk = input.chunk().to_vec();
             let sig = input.rest();
-            let _ = dybervpn_broker::auth::verify_mldsa_auth(&pk, &key, ts, sig);
+            let fields = dybervpn_broker::auth::RegistrationFields {
+                nonce: &nonce,
+                public_key: &key,
+                advertised_routes: &routes,
+                service_name: &service_name,
+                timestamp: ts,
+            };
+            let _ = dybervpn_broker::auth::verify_registration(&pk, &fields, sig);
         }
         _ => {
             let sk = exact(rest, MLDSA_SECRET_KEY_SIZE);
             if let Ok(pair) = MlDsaKeyPair::from_secret_key_bytes(&sk) {
-                let _ = pair.sign(b"DyberVPN ML-DSA key self-check");
+                let _ = pair.sign(b"DyberVPN ML-DSA key self-check", KEY_CHECK);
             }
         }
     }

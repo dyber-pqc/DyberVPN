@@ -30,11 +30,11 @@ On **both** server and client, generate key pairs:
 
 ```bash
 # Server
-dybervpn genkey -m hybrid > server_keys.txt
+dybervpn genkey -m pqonly > server_keys.txt
 cat server_keys.txt
 
-# Client  
-dybervpn genkey -m hybrid > client_keys.txt
+# Client
+dybervpn genkey -m pqonly > client_keys.txt
 cat client_keys.txt
 ```
 
@@ -47,16 +47,16 @@ Create `/etc/dybervpn/server.toml`:
 name = "dvpn0"
 listen_port = 51820
 address = "10.200.200.1/24"
-mode = "hybrid"
+mode = "pqonly"
 
 # Paste from server_keys.txt
 private_key = "YOUR_SERVER_PRIVATE_KEY"
-pq_private_key = "YOUR_SERVER_PQ_PRIVATE_KEY"
+mldsa_private_key = "YOUR_SERVER_MLDSA_PRIVATE_KEY"
 
 [[peer]]
 # Paste CLIENT's public keys
 public_key = "CLIENT_PUBLIC_KEY"
-pq_public_key = "CLIENT_PQ_PUBLIC_KEY"
+mldsa_public_key = "CLIENT_MLDSA_PUBLIC_KEY"
 allowed_ips = "10.200.200.2/32"
 ```
 
@@ -68,16 +68,16 @@ Create `/etc/dybervpn/client.toml`:
 [interface]
 name = "dvpn0"
 address = "10.200.200.2/24"
-mode = "hybrid"
+mode = "pqonly"
 
 # Paste from client_keys.txt
 private_key = "YOUR_CLIENT_PRIVATE_KEY"
-pq_private_key = "YOUR_CLIENT_PQ_PRIVATE_KEY"
+mldsa_private_key = "YOUR_CLIENT_MLDSA_PRIVATE_KEY"
 
 [[peer]]
 # Paste SERVER's public keys
 public_key = "SERVER_PUBLIC_KEY"
-pq_public_key = "SERVER_PQ_PUBLIC_KEY"
+mldsa_public_key = "SERVER_MLDSA_PUBLIC_KEY"
 endpoint = "your-server-ip:51820"
 allowed_ips = "10.200.200.0/24"
 persistent_keepalive = 25
@@ -120,7 +120,7 @@ ping 10.200.200.2
 You now have a post-quantum VPN tunnel with:
 - **ML-KEM-768** key exchange (NIST FIPS 203)
 - **ChaCha20-Poly1305** encryption
-- **Ed25519** authentication
+- **X25519** static-key authentication (add ML-DSA-65 with `mode = "pqonly"`)
 
 ## Next Steps
 

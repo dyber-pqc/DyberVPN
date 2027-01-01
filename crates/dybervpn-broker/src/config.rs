@@ -2,6 +2,7 @@
 
 use crate::error::{BrokerError, BrokerResult};
 use dybervpn_protocol::OperatingMode;
+use dybervpn_tunnel::revocation::SecurityConfig;
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -13,6 +14,19 @@ pub const DEFAULT_MAX_CONNECTORS: usize = 100;
 
 /// Maximum length of a connector `service_name`.
 pub const MAX_SERVICE_NAME_LEN: usize = 64;
+
+/// The Broker's operating mode when the config does not set `mode`:
+/// pq-only since DyberVPN 0.4, so every handshake and connector registration
+/// is authenticated with ML-DSA-65 unless the operator explicitly chooses
+/// `mode = "hybrid"` (or `"classic"`).
+pub const DEFAULT_MODE: OperatingMode = OperatingMode::PqOnly;
+
+/// Default `key_max_age_hours`: 720 hours (30 days), the same limit and the
+/// same setting name as the daemon's `[security] key_max_age_hours`.
+pub const DEFAULT_KEY_MAX_AGE_HOURS: u64 = 720;
+
+/// How many offending keys a config error lists before summarizing.
+const MAX_LISTED_KEYS: usize = 5;
 
 /// Configuration for the ZTNA Broker
 #[derive(Debug, Clone)]
@@ -26,23 +40,32 @@ pub struct BrokerConfig {
     /// Broker's X25519 private key
     pub private_key: [u8; 32],
 
-    /// Broker's ML-KEM-768 private key (for hybrid/pq-only modes)
-    pub pq_private_key: Option<Vec<u8>>,
-
     /// Broker's ML-DSA-65 private key (required in pq-only mode: it signs the
     /// broker's handshake responses)
     pub mldsa_private_key: Option<Vec<u8>>,
 
-    /// Operating mode. The broker only accepts the handshake message types of
-    /// this mode (1/2 classic, 5/6 hybrid, 7/8 pq-only) — there is no
-    /// downgrade path.
+    /// Operating mode (default [`DEFAULT_MODE`], pq-only). The broker only
+    /// accepts the handshake message types of this mode (1/2 classic, 5/6
+    /// hybrid, 7/8 pq-only) — there is no downgrade path. pq-only needs the
+    /// broker's `mldsa_private_key` and an ML-DSA public key for every
+    /// authorized client and connector.
     pub mode: OperatingMode,
 
     /// Path to access control policy file
     pub policy_file: Option<PathBuf>,
 
-    /// Path to CRL file
+    /// Path to CRL file. The CLI loads it into the revocation engine it
+    /// passes to [`crate::broker::Broker::set_revocation`] (see
+    /// [`BrokerConfig::revocation_config`]).
     pub crl_file: Option<PathBuf>,
+
+    /// Maximum age of a peer's static key in hours; 0 disables the limit
+    /// (default [`DEFAULT_KEY_MAX_AGE_HOURS`]). Same name and meaning as the
+    /// daemon's `[security] key_max_age_hours`: a key's age counts from the
+    /// first time the broker admitted it (client handshake or connector
+    /// registration), that time is persisted, and an older key is refused
+    /// and its live session dropped, exactly like a revoked one.
+    pub key_max_age_hours: u64,
 
     /// Path to audit log directory
     pub audit_dir: Option<PathBuf>,
@@ -130,11 +153,11 @@ impl Default for BrokerConfig {
             listen_udp: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51820),
             listen_control: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 51821),
             private_key: [0u8; 32],
-            pq_private_key: None,
             mldsa_private_key: None,
-            mode: OperatingMode::Hybrid,
+            mode: DEFAULT_MODE,
             policy_file: None,
             crl_file: None,
+            key_max_age_hours: DEFAULT_KEY_MAX_AGE_HOURS,
             audit_dir: None,
             max_clients: 1000,
             max_connectors: DEFAULT_MAX_CONNECTORS,
@@ -209,14 +232,13 @@ impl BrokerConfig {
     }
 
     /// Check that the keys the operating mode needs are present and parse.
+    ///
+    /// pq-only mode (the default) authenticates every handshake and connector
+    /// registration with ML-DSA-65, so it needs the broker's
+    /// `mldsa_private_key` and an `mldsa_public_key` for every listed client
+    /// and connector. A pq-only config without them is an error that tells
+    /// the operator to add the keys or to set `mode = "hybrid"` explicitly.
     pub fn validate_mode_keys(&self) -> BrokerResult<()> {
-        if self.mode.uses_pq_auth() {
-            let sk = self.mldsa_private_key.as_ref().ok_or_else(|| {
-                BrokerError::Config("pq-only mode requires the broker's `mldsa_private_key`".into())
-            })?;
-            boringtun::noise::MlDsaKeyPair::from_secret_key_bytes(sk)
-                .map_err(|e| BrokerError::Config(format!("invalid mldsa_private_key: {}", e)))?;
-        }
         for c in &self.authorized_client_entries {
             if let Some(ref pk) = c.mldsa_public_key {
                 dybervpn_protocol::MlDsaPublicKey::from_bytes(pk).map_err(|e| {
@@ -226,22 +248,104 @@ impl BrokerConfig {
                         e
                     ))
                 })?;
-            } else if self.mode.uses_pq_auth() {
-                tracing::warn!(
-                    "authorized_client {} has no mldsa_public_key — it cannot connect in \
-                     pq-only mode",
-                    hex::encode(&c.public_key[..4])
-                );
             }
         }
-        if self.mode.uses_pq_auth() && !self.authorized_clients.is_empty() {
+        for c in &self.authorized_connectors {
+            if let Some(ref pk) = c.mldsa_public_key {
+                dybervpn_protocol::MlDsaPublicKey::from_bytes(pk).map_err(|e| {
+                    BrokerError::Config(format!(
+                        "authorized_connector {} has an invalid mldsa_public_key: {}",
+                        hex::encode(&c.public_key[..4]),
+                        e
+                    ))
+                })?;
+            }
+        }
+
+        if !self.mode.uses_pq_auth() {
+            for c in &self.authorized_connectors {
+                if c.mldsa_public_key.is_none() {
+                    tracing::warn!(
+                        "authorized_connector {} has no mldsa_public_key: its control-plane \
+                         registration is only allowlisted, not authenticated",
+                        hex::encode(&c.public_key[..4])
+                    );
+                }
+            }
+            return Ok(());
+        }
+
+        let mut missing = Vec::new();
+        match self.mldsa_private_key {
+            None => missing.push("the broker's `mldsa_private_key`".to_string()),
+            Some(ref sk) => {
+                boringtun::noise::MlDsaKeyPair::from_secret_key_bytes(sk).map_err(|e| {
+                    BrokerError::Config(format!("invalid mldsa_private_key: {}", e))
+                })?;
+            }
+        }
+        let clients: Vec<[u8; 32]> = self
+            .authorized_client_entries
+            .iter()
+            .filter(|c| c.mldsa_public_key.is_none())
+            .map(|c| c.public_key)
+            .collect();
+        if !clients.is_empty() {
+            missing.push(format!(
+                "`mldsa_public_key` for [[broker.authorized_client]] {}",
+                list_keys(&clients)
+            ));
+        }
+        let connectors: Vec<[u8; 32]> = self
+            .authorized_connectors
+            .iter()
+            .filter(|c| c.mldsa_public_key.is_none())
+            .map(|c| c.public_key)
+            .collect();
+        if !connectors.is_empty() {
+            missing.push(format!(
+                "`mldsa_public_key` for [[broker.authorized_connector]] {}",
+                list_keys(&connectors)
+            ));
+        }
+        if !self.authorized_clients.is_empty() {
+            missing.push(format!(
+                "ML-DSA public keys for the {} key(s) in `authorized_clients` (that list cannot \
+                 carry them: use [[broker.authorized_client]] entries with `mldsa_public_key`)",
+                self.authorized_clients.len()
+            ));
+        }
+        if !missing.is_empty() {
+            return Err(BrokerError::Config(format!(
+                "pq-only mode (the default since DyberVPN 0.4) authenticates every handshake \
+                 and connector registration with ML-DSA-65, but this config is missing {}. Add \
+                 the ML-DSA keys, or set `mode = \"hybrid\"` under [broker] explicitly to run \
+                 without post-quantum authentication.",
+                missing.join("; ")
+            )));
+        }
+        if self.allow_any_client {
             tracing::warn!(
-                "pq-only mode: keys listed only in `authorized_clients` have no ML-DSA public \
-                 key and cannot connect; use `[[broker.authorized_client]]` with \
-                 `mldsa_public_key`"
+                "pq-only mode with allow_any_client = true: only clients listed in \
+                 [[broker.authorized_client]] with an mldsa_public_key can connect"
             );
         }
         Ok(())
+    }
+
+    /// The revocation-engine settings this config implies: the CRL file and
+    /// the key-age limit. The CLI builds the broker's
+    /// [`RevocationEngine`](dybervpn_tunnel::revocation::RevocationEngine)
+    /// from it.
+    pub fn revocation_config(&self) -> SecurityConfig {
+        SecurityConfig {
+            crl_path: self
+                .crl_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            key_max_age_hours: self.key_max_age_hours,
+            ..SecurityConfig::default()
+        }
     }
 
     /// Build a runtime config from a parsed `[broker]` section, decoding and
@@ -252,6 +356,12 @@ impl BrokerConfig {
     /// afterwards.
     pub fn from_section(section: &BrokerSection) -> BrokerResult<Self> {
         let private_key = decode_key32(&section.private_key, "private_key")?;
+        if section.legacy_pq_private_key.is_some() {
+            tracing::warn!(
+                "{}: [broker] pq_private_key",
+                dybervpn_protocol::config::UNUSED_MLKEM_KEYS_WARNING
+            );
+        }
 
         let listen_udp: SocketAddr = section
             .listen_udp
@@ -296,11 +406,11 @@ impl BrokerConfig {
             listen_udp,
             listen_control,
             private_key,
-            pq_private_key: decode_opt(&section.pq_private_key, "pq_private_key")?,
             mldsa_private_key: decode_opt(&section.mldsa_private_key, "mldsa_private_key")?,
             mode: section.mode,
             policy_file: section.policy_file.as_ref().map(PathBuf::from),
             crl_file: section.crl_file.as_ref().map(PathBuf::from),
+            key_max_age_hours: section.key_max_age_hours,
             audit_dir: section.audit_dir.as_ref().map(PathBuf::from),
             max_clients: section.max_clients,
             max_connectors: section.max_connectors,
@@ -313,6 +423,19 @@ impl BrokerConfig {
             allow_all_traffic: section.allow_all_traffic,
         })
     }
+}
+
+/// Short fingerprints of up to [`MAX_LISTED_KEYS`] keys, for config errors.
+fn list_keys(keys: &[[u8; 32]]) -> String {
+    let mut out: Vec<String> = keys
+        .iter()
+        .take(MAX_LISTED_KEYS)
+        .map(|k| hex::encode(&k[..4]))
+        .collect();
+    if keys.len() > MAX_LISTED_KEYS {
+        out.push(format!("and {} more", keys.len() - MAX_LISTED_KEYS));
+    }
+    out.join(", ")
 }
 
 fn decode_key32(s: &str, what: &str) -> BrokerResult<[u8; 32]> {
@@ -485,16 +608,21 @@ pub struct BrokerSection {
     /// X25519 private key (base64)
     pub private_key: String,
 
-    /// ML-KEM-768 private key (base64, optional)
-    #[serde(default)]
-    pub pq_private_key: Option<String>,
+    /// A DyberVPN 0.3 `pq_private_key` (static ML-KEM key). Unused and
+    /// ignored: ML-KEM keys are generated per handshake (audit CRYPTO-9).
+    /// Only its presence is kept, for the warning in
+    /// [`BrokerConfig::from_section`].
+    #[serde(default, rename = "pq_private_key")]
+    pub legacy_pq_private_key: Option<serde::de::IgnoredAny>,
 
     /// ML-DSA-65 private key (base64; required in pq-only mode)
     #[serde(default)]
     pub mldsa_private_key: Option<String>,
 
-    /// Operating mode (hybrid, pqonly, classic)
-    #[serde(default)]
+    /// Operating mode: "pqonly" (the default since DyberVPN 0.4), "hybrid"
+    /// or "classic". pq-only needs ML-DSA keys for the broker and for every
+    /// listed client and connector.
+    #[serde(default = "default_mode")]
     pub mode: OperatingMode,
 
     /// Path to policy file
@@ -504,6 +632,11 @@ pub struct BrokerSection {
     /// Path to CRL file
     #[serde(default)]
     pub crl_file: Option<String>,
+
+    /// Maximum age of a peer's static key in hours, 0 = no limit (default:
+    /// 720). Same setting as the daemon's `[security] key_max_age_hours`.
+    #[serde(default = "default_key_max_age_hours")]
+    pub key_max_age_hours: u64,
 
     /// Path to audit log directory
     #[serde(default)]
@@ -603,6 +736,12 @@ pub struct AuthorizedClientFile {
     pub allowed_ips: Vec<String>,
 }
 
+fn default_mode() -> OperatingMode {
+    DEFAULT_MODE
+}
+fn default_key_max_age_hours() -> u64 {
+    DEFAULT_KEY_MAX_AGE_HOURS
+}
 fn default_udp_listen() -> String {
     "0.0.0.0:51820".to_string()
 }
@@ -755,6 +894,159 @@ mod tests {
             ..cfg
         };
         cfg.validate().unwrap();
+    }
+
+    /// v0.4: the default mode is pq-only, and a config that ends up pq-only
+    /// without the ML-DSA keys fails with a message naming what is missing
+    /// and the explicit `mode = "hybrid"` way out.
+    #[test]
+    fn default_mode_is_pq_only_and_needs_mldsa_keys() {
+        assert_eq!(BrokerConfig::default().mode, OperatingMode::PqOnly);
+        let section: BrokerConfigFile = toml::from_str(
+            "[broker]\nprivate_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+        )
+        .unwrap();
+        assert_eq!(section.broker.mode, OperatingMode::PqOnly);
+
+        let open = BrokerConfig {
+            allow_any_client: true,
+            allow_all_traffic: true,
+            ..BrokerConfig::default()
+        };
+        let err = open.validate().unwrap_err().to_string();
+        assert!(err.contains("mldsa_private_key"), "{}", err);
+        assert!(err.contains("mode = \"hybrid\""), "{}", err);
+
+        // Explicit hybrid runs without ML-DSA keys.
+        BrokerConfig {
+            mode: OperatingMode::Hybrid,
+            ..open
+        }
+        .validate()
+        .unwrap();
+    }
+
+    /// pq-only also needs an ML-DSA public key for every listed client and
+    /// connector; bare `authorized_clients` cannot carry one.
+    #[test]
+    fn pq_only_requires_mldsa_keys_for_listed_peers() {
+        let broker_kp = boringtun::noise::MlDsaKeyPair::generate().unwrap();
+        let peer_kp = boringtun::noise::MlDsaKeyPair::generate().unwrap();
+        let peer_pk = peer_kp.public_key.as_bytes().to_vec();
+        let base = BrokerConfig {
+            mldsa_private_key: Some(broker_kp.secret_key.as_bytes().to_vec()),
+            allow_all_traffic: true,
+            ..BrokerConfig::default()
+        };
+        let client = |key: u8, mldsa: Option<Vec<u8>>| AuthorizedClient {
+            public_key: [key; 32],
+            mldsa_public_key: mldsa,
+            allowed_ips: Vec::new(),
+        };
+        let connector = |key: u8, mldsa: Option<Vec<u8>>| AuthorizedConnector {
+            public_key: [key; 32],
+            mldsa_public_key: mldsa,
+            allowed_routes: Vec::new(),
+        };
+
+        // Every listed peer has its key: ok.
+        let good = BrokerConfig {
+            authorized_client_entries: vec![client(1, Some(peer_pk.clone()))],
+            authorized_connectors: vec![connector(2, Some(peer_pk.clone()))],
+            ..base.clone()
+        };
+        good.validate().unwrap();
+
+        // A client entry, a connector, a bare allowlist key without one.
+        let bad = BrokerConfig {
+            authorized_clients: vec![[5u8; 32]],
+            authorized_client_entries: vec![client(1, Some(peer_pk.clone())), client(3, None)],
+            authorized_connectors: vec![connector(4, None)],
+            ..base.clone()
+        };
+        let err = bad.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("[[broker.authorized_client]] 03030303"),
+            "{}",
+            err
+        );
+        assert!(
+            err.contains("[[broker.authorized_connector]] 04040404"),
+            "{}",
+            err
+        );
+        assert!(err.contains("`authorized_clients`"), "{}", err);
+        assert!(!err.contains("01010101"), "{}", err);
+        assert!(err.contains("mode = \"hybrid\""), "{}", err);
+
+        // The same peers are fine in an explicit hybrid config.
+        BrokerConfig {
+            mode: OperatingMode::Hybrid,
+            mldsa_private_key: None,
+            ..bad
+        }
+        .validate()
+        .unwrap();
+
+        // An invalid ML-DSA public key is an error in every mode.
+        let invalid = BrokerConfig {
+            mode: OperatingMode::Classic,
+            allow_any_client: true,
+            authorized_connectors: vec![connector(6, Some(vec![0u8; 7]))],
+            ..base
+        };
+        let err = invalid.validate().unwrap_err().to_string();
+        assert!(err.contains("invalid mldsa_public_key"), "{}", err);
+    }
+
+    /// `key_max_age_hours` has the daemon's name, default (720) and meaning
+    /// (0 = no limit), and reaches the revocation engine settings.
+    #[test]
+    fn key_max_age_hours_setting() {
+        assert_eq!(BrokerConfig::default().key_max_age_hours, 720);
+        assert_eq!(
+            DEFAULT_KEY_MAX_AGE_HOURS,
+            SecurityConfig::default().key_max_age_hours
+        );
+        let file: BrokerConfigFile = toml::from_str(
+            "[broker]\nprivate_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\
+             mode = \"classic\"\ncrl_file = \"/etc/dybervpn/crl.json\"\n\
+             key_max_age_hours = 0\nallow_any_client = true\nallow_all_traffic = true\n",
+        )
+        .unwrap();
+        assert_eq!(file.broker.key_max_age_hours, 0);
+        let cfg = BrokerConfig::from_section(&file.broker).unwrap();
+        assert_eq!(cfg.key_max_age_hours, 0);
+        let rev = cfg.revocation_config();
+        assert_eq!(rev.key_max_age_hours, 0);
+        assert_eq!(rev.crl_path.as_deref(), Some("/etc/dybervpn/crl.json"));
+
+        let cfg = BrokerConfig {
+            key_max_age_hours: 24,
+            crl_file: None,
+            ..BrokerConfig::default()
+        };
+        let rev = cfg.revocation_config();
+        assert_eq!(rev.key_max_age_hours, 24);
+        assert_eq!(rev.crl_path, None);
+    }
+
+    /// CRYPTO-9: a DyberVPN 0.3 broker config with its unused static ML-KEM
+    /// key (even a malformed one) still loads; the key is ignored.
+    #[test]
+    fn v0_3_pq_private_key_is_ignored() {
+        let toml_str = format!(
+            "[broker]\nprivate_key = \"{}\"\npq_private_key = \"not a key\"\nmode = \"classic\"\n",
+            dybervpn_protocol::b64::encode([9u8; 32]),
+        );
+        let file: BrokerConfigFile = toml::from_str(&toml_str).unwrap();
+        assert!(file.broker.legacy_pq_private_key.is_some());
+        let cfg = BrokerConfig::from_section(&file.broker).unwrap();
+        assert_eq!(cfg.private_key, [9u8; 32]);
+
+        let without = toml_str.replace("pq_private_key = \"not a key\"\n", "");
+        let file: BrokerConfigFile = toml::from_str(&without).unwrap();
+        assert!(file.broker.legacy_pq_private_key.is_none());
     }
 
     #[test]

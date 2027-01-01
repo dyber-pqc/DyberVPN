@@ -7,13 +7,23 @@
 //!
 //! Both shared secrets are combined via HKDF to derive the final keys.
 //! If either algorithm is broken, the other still provides security.
+//!
+//! The ML-KEM key pair is ephemeral: the initiator generates a new one for
+//! every handshake. There are no static ML-KEM keys.
+//!
+//! In pq-only mode each side also signs the handshake transcript with ML-DSA-65.
+//! Initiation and response signatures use different FIPS 204 contexts
+//! ([`mldsa_context::HANDSHAKE_INIT`] and [`mldsa_context::HANDSHAKE_RESP`]),
+//! so a signature made for one can never be accepted as the other.
 
 use std::convert::TryInto;
 
+pub use dybervpn_protocol::mldsa_context;
 use dybervpn_protocol::{
     select_backend, MlDsaPublicKey, MlDsaSecretKey, MlDsaSignature, MlKemCiphertext,
     MlKemPublicKey, MlKemSecretKey, OperatingMode,
 };
+use zeroize::Zeroizing;
 
 /// ML-KEM-768 key sizes (NIST FIPS 203)
 pub const MLKEM_PUBLIC_KEY_SIZE: usize = 1184;
@@ -49,7 +59,8 @@ pub const HANDSHAKE_INIT_PQ_AUTH_SZ: usize = 148 + MLKEM_PUBLIC_KEY_SIZE + MLDSA
 /// Standard WireGuard response (92) + ML-KEM ciphertext (1088) + ML-DSA signature (3309) = 4489 bytes
 pub const HANDSHAKE_RESP_PQ_AUTH_SZ: usize = 92 + MLKEM_CIPHERTEXT_SIZE + MLDSA_SIGNATURE_SIZE;
 
-/// Post-quantum key material for a peer
+/// An ML-KEM-768 key pair (the per-handshake ephemeral key). The secret key
+/// is wiped on drop.
 #[derive(Clone)]
 pub struct PqKeyPair {
     /// ML-KEM public key (encapsulation key)
@@ -93,7 +104,8 @@ impl std::fmt::Debug for PqKeyPair {
     }
 }
 
-/// ML-DSA-65 signing key pair for post-quantum authentication
+/// ML-DSA-65 signing key pair for post-quantum authentication. The secret key
+/// is wiped on drop.
 #[derive(Clone)]
 pub struct MlDsaKeyPair {
     /// ML-DSA public key (verification key)
@@ -167,20 +179,23 @@ impl MlDsaKeyPair {
         &self.secret_key
     }
 
-    /// Sign a message
-    pub fn sign(&self, message: &[u8]) -> Result<MlDsaSignature, String> {
+    /// Sign a message under the FIPS 204 context `ctx` (one of
+    /// [`mldsa_context`]).
+    pub fn sign(&self, message: &[u8], ctx: &[u8]) -> Result<MlDsaSignature, String> {
         let backend = select_backend();
         backend
-            .mldsa_sign(&self.secret_key, message)
+            .mldsa_sign(&self.secret_key, message, ctx)
             .map_err(|e| format!("ML-DSA sign failed: {}", e))
     }
 
-    /// Verify a signature with our public key
-    pub fn verify(&self, message: &[u8], signature: &MlDsaSignature) -> Result<bool, String> {
-        let backend = select_backend();
-        backend
-            .mldsa_verify(&self.public_key, message, signature)
-            .map_err(|e| format!("ML-DSA verify failed: {}", e))
+    /// Verify a signature made under the context `ctx` with our public key
+    pub fn verify(
+        &self,
+        message: &[u8],
+        ctx: &[u8],
+        signature: &MlDsaSignature,
+    ) -> Result<bool, String> {
+        mldsa_verify(&self.public_key, message, ctx, signature)
     }
 }
 
@@ -193,15 +208,16 @@ impl std::fmt::Debug for MlDsaKeyPair {
     }
 }
 
-/// Verify an ML-DSA signature using a public key
+/// Verify an ML-DSA signature made under the context `ctx` using a public key
 pub fn mldsa_verify(
     public_key: &MlDsaPublicKey,
     message: &[u8],
+    ctx: &[u8],
     signature: &MlDsaSignature,
 ) -> Result<bool, String> {
     let backend = select_backend();
     backend
-        .mldsa_verify(public_key, message, signature)
+        .mldsa_verify(public_key, message, ctx, signature)
         .map_err(|e| format!("ML-DSA verify failed: {}", e))
 }
 
@@ -209,16 +225,12 @@ pub fn mldsa_verify(
 pub struct HybridHandshakeState {
     /// Operating mode
     pub mode: OperatingMode,
-    /// Our static PQ key pair (for hybrid/pq-only modes)
-    pub static_pq_keypair: Option<PqKeyPair>,
-    /// Peer's static PQ public key
-    pub peer_pq_public_key: Option<MlKemPublicKey>,
     /// Ephemeral PQ key pair for current handshake
     pub ephemeral_pq_keypair: Option<PqKeyPair>,
     /// ML-KEM ciphertext from peer (during handshake)
     pub pq_ciphertext: Option<MlKemCiphertext>,
-    /// ML-KEM shared secret (derived during handshake)
-    pub pq_shared_secret: Option<[u8; 32]>,
+    /// ML-KEM shared secret (derived during handshake, wiped on drop)
+    pub pq_shared_secret: Option<Zeroizing<[u8; 32]>>,
 
     // ML-DSA-65 authentication (for pq-only mode)
     /// Our ML-DSA signing key pair
@@ -234,8 +246,6 @@ impl std::fmt::Debug for HybridHandshakeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridHandshakeState")
             .field("mode", &self.mode)
-            .field("static_pq_keypair", &self.static_pq_keypair)
-            .field("has_peer_pq_public_key", &self.peer_pq_public_key.is_some())
             .field("ephemeral_pq_keypair", &self.ephemeral_pq_keypair)
             .field("has_pq_ciphertext", &self.pq_ciphertext.is_some())
             .field(
@@ -257,8 +267,6 @@ impl HybridHandshakeState {
     pub fn new(mode: OperatingMode) -> Self {
         Self {
             mode,
-            static_pq_keypair: None,
-            peer_pq_public_key: None,
             ephemeral_pq_keypair: None,
             pq_ciphertext: None,
             pq_shared_secret: None,
@@ -266,35 +274,6 @@ impl HybridHandshakeState {
             peer_mldsa_public_key: None,
             handshake_transcript: Vec::new(),
         }
-    }
-
-    /// Create with static keys
-    pub fn with_keys(
-        mode: OperatingMode,
-        static_keypair: Option<PqKeyPair>,
-        peer_public_key: Option<MlKemPublicKey>,
-    ) -> Self {
-        Self {
-            mode,
-            static_pq_keypair: static_keypair,
-            peer_pq_public_key: peer_public_key,
-            ephemeral_pq_keypair: None,
-            pq_ciphertext: None,
-            pq_shared_secret: None,
-            mldsa_keypair: None,
-            peer_mldsa_public_key: None,
-            handshake_transcript: Vec::new(),
-        }
-    }
-
-    /// Set our static PQ key pair
-    pub fn set_static_keypair(&mut self, keypair: PqKeyPair) {
-        self.static_pq_keypair = Some(keypair);
-    }
-
-    /// Set peer's PQ public key
-    pub fn set_peer_public_key(&mut self, public_key: MlKemPublicKey) {
-        self.peer_pq_public_key = Some(public_key);
     }
 
     /// Set our ML-DSA signing key pair (for pq-only mode)
@@ -322,8 +301,10 @@ impl HybridHandshakeState {
         self.handshake_transcript.extend_from_slice(data);
     }
 
-    /// Sign the handshake transcript with our ML-DSA key
-    pub fn sign_transcript(&self) -> Result<MlDsaSignature, String> {
+    /// Sign the handshake transcript with our ML-DSA key under the context
+    /// `ctx` ([`mldsa_context::HANDSHAKE_INIT`] for the initiator,
+    /// [`mldsa_context::HANDSHAKE_RESP`] for the responder)
+    pub fn sign_transcript(&self, ctx: &[u8]) -> Result<MlDsaSignature, String> {
         if !self.is_pq_auth_enabled() {
             return Err("PQ auth not enabled".into());
         }
@@ -333,11 +314,17 @@ impl HybridHandshakeState {
             .as_ref()
             .ok_or("No ML-DSA keypair configured")?;
 
-        keypair.sign(&self.handshake_transcript)
+        keypair.sign(&self.handshake_transcript, ctx)
     }
 
-    /// Verify peer's signature over the transcript
-    pub fn verify_peer_signature(&self, signature: &MlDsaSignature) -> Result<bool, String> {
+    /// Verify peer's signature over the transcript, made under the context
+    /// `ctx` (the peer's role: [`mldsa_context::HANDSHAKE_RESP`] when we
+    /// initiated, [`mldsa_context::HANDSHAKE_INIT`] when we respond)
+    pub fn verify_peer_signature(
+        &self,
+        ctx: &[u8],
+        signature: &MlDsaSignature,
+    ) -> Result<bool, String> {
         if !self.is_pq_auth_enabled() {
             return Err("PQ auth not enabled".into());
         }
@@ -347,7 +334,7 @@ impl HybridHandshakeState {
             .as_ref()
             .ok_or("No peer ML-DSA public key configured")?;
 
-        mldsa_verify(peer_pk, &self.handshake_transcript, signature)
+        mldsa_verify(peer_pk, &self.handshake_transcript, ctx, signature)
     }
 
     /// Generate ephemeral PQ keypair for initiator
@@ -366,7 +353,7 @@ impl HybridHandshakeState {
     pub fn encapsulate_to_peer(
         &mut self,
         peer_ephemeral_pk: &[u8],
-    ) -> Result<([u8; MLKEM_CIPHERTEXT_SIZE], [u8; 32]), String> {
+    ) -> Result<([u8; MLKEM_CIPHERTEXT_SIZE], Zeroizing<[u8; 32]>), String> {
         if !self.is_pq_enabled() {
             return Err("PQ not enabled".into());
         }
@@ -383,9 +370,8 @@ impl HybridHandshakeState {
             .map_err(|e| format!("ML-KEM encapsulation failed: {}", e))?;
 
         // Store shared secret
-        let mut ss = [0u8; 32];
-        ss.copy_from_slice(shared_secret.as_bytes());
-        self.pq_shared_secret = Some(ss);
+        let ss = Zeroizing::new(shared_secret.0);
+        self.pq_shared_secret = Some(ss.clone());
 
         // Convert ciphertext to fixed-size array
         let ct_bytes = ciphertext.as_bytes();
@@ -396,7 +382,7 @@ impl HybridHandshakeState {
     }
 
     /// Decapsulate ciphertext using our ephemeral secret key (initiator side)
-    pub fn decapsulate(&mut self, ciphertext: &[u8]) -> Result<[u8; 32], String> {
+    pub fn decapsulate(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
         if !self.is_pq_enabled() {
             return Err("PQ not enabled".into());
         }
@@ -415,16 +401,15 @@ impl HybridHandshakeState {
             .mlkem_decaps(&ephemeral_sk.secret_key, &ct)
             .map_err(|e| format!("ML-KEM decapsulation failed: {}", e))?;
 
-        let mut ss = [0u8; 32];
-        ss.copy_from_slice(shared_secret.as_bytes());
-        self.pq_shared_secret = Some(ss);
+        let ss = Zeroizing::new(shared_secret.0);
+        self.pq_shared_secret = Some(ss.clone());
 
         Ok(ss)
     }
 
     /// Get the PQ shared secret if available
     pub fn get_pq_shared_secret(&self) -> Option<&[u8; 32]> {
-        self.pq_shared_secret.as_ref()
+        self.pq_shared_secret.as_deref()
     }
 
     /// Combine X25519 and ML-KEM shared secrets using BLAKE2s
@@ -859,8 +844,9 @@ mod tests {
             reloaded.public_key.as_bytes(),
             keypair.public_key.as_bytes()
         );
-        let sig = reloaded.sign(b"transcript").unwrap();
-        assert!(mldsa_verify(&keypair.public_key, b"transcript", &sig).unwrap());
+        let ctx = mldsa_context::HANDSHAKE_INIT;
+        let sig = reloaded.sign(b"transcript", ctx).unwrap();
+        assert!(mldsa_verify(&keypair.public_key, b"transcript", ctx, &sig).unwrap());
         assert!(MlDsaKeyPair::from_secret_key_bytes(&[0u8; 10]).is_err());
     }
 
@@ -869,11 +855,60 @@ mod tests {
         let keypair = MlDsaKeyPair::generate().unwrap();
         let message = b"test handshake transcript";
 
-        let signature = keypair.sign(message).unwrap();
+        let ctx = mldsa_context::HANDSHAKE_INIT;
+        let signature = keypair.sign(message, ctx).unwrap();
         assert_eq!(signature.as_bytes().len(), MLDSA_SIGNATURE_SIZE);
 
-        let valid = keypair.verify(message, &signature).unwrap();
+        let valid = keypair.verify(message, ctx, &signature).unwrap();
         assert!(valid);
+    }
+
+    /// CRYPTO-6: the same key signing the same bytes for the initiation and
+    /// for the response gives signatures that only verify for their own
+    /// purpose, and neither verifies under the empty context that v0.3 used
+    /// (so a v0.3 peer is rejected rather than half-accepted).
+    #[test]
+    fn test_handshake_signatures_are_bound_to_their_role() {
+        let keypair = MlDsaKeyPair::generate().unwrap();
+        let transcript = b"same transcript bytes";
+        let init = mldsa_context::HANDSHAKE_INIT;
+        let resp = mldsa_context::HANDSHAKE_RESP;
+        let legacy: &[u8] = b"";
+
+        let init_sig = keypair.sign(transcript, init).unwrap();
+        let resp_sig = keypair.sign(transcript, resp).unwrap();
+        let legacy_sig = keypair.sign(transcript, legacy).unwrap();
+
+        assert!(keypair.verify(transcript, init, &init_sig).unwrap());
+        assert!(keypair.verify(transcript, resp, &resp_sig).unwrap());
+
+        assert!(!keypair.verify(transcript, resp, &init_sig).unwrap());
+        assert!(!keypair.verify(transcript, init, &resp_sig).unwrap());
+        assert!(!keypair.verify(transcript, legacy, &init_sig).unwrap());
+        assert!(!keypair.verify(transcript, legacy, &resp_sig).unwrap());
+        assert!(!keypair.verify(transcript, init, &legacy_sig).unwrap());
+        assert!(!keypair.verify(transcript, resp, &legacy_sig).unwrap());
+    }
+
+    /// CRYPTO-8: the types that hold secret key material wipe it on drop.
+    #[test]
+    fn test_secret_holders_zeroize_on_drop() {
+        fn zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroize_on_drop::<MlKemSecretKey>();
+        zeroize_on_drop::<MlDsaSecretKey>();
+        zeroize_on_drop::<dybervpn_protocol::SharedSecret>();
+        zeroize_on_drop::<Zeroizing<[u8; 32]>>();
+
+        // x25519-dalek 2 uses `#[zeroize(drop)]`, which adds a zeroizing
+        // `Drop` but not the `ZeroizeOnDrop` marker. `Zeroize` is only
+        // implemented with its `zeroize` feature, so this checks that the
+        // feature is on and that the types have drop glue.
+        fn zeroize_with_drop<T: zeroize::Zeroize>() -> bool {
+            std::mem::needs_drop::<T>()
+        }
+        assert!(zeroize_with_drop::<crate::x25519::StaticSecret>());
+        assert!(zeroize_with_drop::<crate::x25519::ReusableSecret>());
+        assert!(zeroize_with_drop::<crate::x25519::SharedSecret>());
     }
 
     #[test]
@@ -891,7 +926,9 @@ mod tests {
         state.extend_transcript(b"response message");
 
         // Sign transcript
-        let signature = state.sign_transcript().unwrap();
+        let signature = state
+            .sign_transcript(mldsa_context::HANDSHAKE_INIT)
+            .unwrap();
 
         // Create peer state to verify
         let mut peer_state = HybridHandshakeState::new(OperatingMode::PqOnly);
@@ -900,8 +937,15 @@ mod tests {
         peer_state.extend_transcript(b"init message");
         peer_state.extend_transcript(b"response message");
 
-        let valid = peer_state.verify_peer_signature(&signature).unwrap();
+        let valid = peer_state
+            .verify_peer_signature(mldsa_context::HANDSHAKE_INIT, &signature)
+            .unwrap();
         assert!(valid);
+        // The same signature is not a valid response signature.
+        let valid = peer_state
+            .verify_peer_signature(mldsa_context::HANDSHAKE_RESP, &signature)
+            .unwrap();
+        assert!(!valid);
     }
 
     #[test]
@@ -1162,7 +1206,8 @@ mod tests {
         transcript.extend_from_slice(&[0u8; 32]); // zero MACs
         transcript.extend_from_slice(&pq_pk);
 
-        let signature = initiator_kp.sign(&transcript).unwrap();
+        let ctx = mldsa_context::HANDSHAKE_INIT;
+        let signature = initiator_kp.sign(&transcript, ctx).unwrap();
 
         // Responder reconstructs transcript from parsed fields (NOT raw bytes)
         // and verifies — this is exactly what handle_handshake_init_pq_auth does
@@ -1176,8 +1221,13 @@ mod tests {
         responder_transcript.extend_from_slice(&pq_pk);
 
         // Verify using initiator's public key
-        let valid =
-            mldsa_verify(initiator_kp.public_key(), &responder_transcript, &signature).unwrap();
+        let valid = mldsa_verify(
+            initiator_kp.public_key(),
+            &responder_transcript,
+            ctx,
+            &signature,
+        )
+        .unwrap();
         assert!(
             valid,
             "Responder must be able to verify initiator's signature"
@@ -1186,14 +1236,20 @@ mod tests {
         // Also verify that a wrong transcript fails
         let mut wrong_transcript = responder_transcript.clone();
         wrong_transcript[10] ^= 0xFF; // flip a byte
-        let invalid =
-            mldsa_verify(initiator_kp.public_key(), &wrong_transcript, &signature).unwrap();
+        let invalid = mldsa_verify(
+            initiator_kp.public_key(),
+            &wrong_transcript,
+            ctx,
+            &signature,
+        )
+        .unwrap();
         assert!(!invalid, "Modified transcript must fail verification");
 
         // Verify that wrong key fails
         let wrong_valid = mldsa_verify(
             responder_kp.public_key(), // wrong key
             &responder_transcript,
+            ctx,
             &signature,
         )
         .unwrap();
@@ -1240,7 +1296,8 @@ mod tests {
         resp_transcript.extend_from_slice(&[0u8; 32]); // zero MACs
         resp_transcript.extend_from_slice(&pq_ct);
 
-        let signature = responder_kp.sign(&resp_transcript).unwrap();
+        let ctx = mldsa_context::HANDSHAKE_RESP;
+        let signature = responder_kp.sign(&resp_transcript, ctx).unwrap();
 
         // Initiator rebuilds the same transcript from its stored init + parsed response
         let mut init_transcript = Vec::new();
@@ -1273,7 +1330,8 @@ mod tests {
         );
 
         // Initiator verifies responder's signature
-        let valid = mldsa_verify(responder_kp.public_key(), &init_transcript, &signature).unwrap();
+        let valid =
+            mldsa_verify(responder_kp.public_key(), &init_transcript, ctx, &signature).unwrap();
         assert!(
             valid,
             "Initiator must verify responder's response signature"

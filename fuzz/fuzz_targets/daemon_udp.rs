@@ -67,9 +67,6 @@ impl Harness {
             .with_mode(mode)
             .with_listen_addr("127.0.0.1:51820".parse().unwrap())
             .with_address(IpAddr::V4(SERVER_IP), 24);
-        if mode != OperatingMode::Classic {
-            tc = tc.with_pq_private_key(server.mlkem_secret.clone());
-        }
         if mode == OperatingMode::PqOnly {
             tc = tc.with_mldsa_private_key(server.mldsa_secret());
         }
@@ -84,9 +81,6 @@ impl Harness {
             let mut peer = PeerConfig::new(c.public_bytes())
                 .with_name(name.into())
                 .with_allowed_ip(IpAddr::V4(ip), 32);
-            if mode != OperatingMode::Classic {
-                peer = peer.with_pq_public_key(c.mlkem_public.clone());
-            }
             if mode == OperatingMode::PqOnly {
                 peer = peer.with_mldsa_public_key(c.mldsa_public());
             }

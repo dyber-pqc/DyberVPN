@@ -52,7 +52,8 @@ PrivateTmp=yes
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
 # /proc/sys is read-only: the daemon cannot auto-enable IP forwarding. On a
-# server, set it persistently instead, e.g. in /etc/sysctl.d/99-dybervpn.conf:
+# server with forwarding = true, set it persistently instead, e.g. in
+# /etc/sysctl.d/99-dybervpn.conf:
 #   net.ipv4.ip_forward = 1
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

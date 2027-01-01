@@ -8,10 +8,20 @@
 //! (PSK). In production, this should be replaced with certificate-based auth or
 //! LDAP/SAML/OIDC integration (Phase 3).
 //!
+//! Transport security (security audit BRK-3 / DESK-2, server side):
+//! - With a PEM certificate chain and private key ([`EnrollmentTls`],
+//!   `[enrollment] tls_cert` / `tls_key`) the API speaks HTTPS (rustls with
+//!   the *ring* provider, TLS 1.2/1.3), matching the `dybervpn enroll` client.
+//! - Without TLS it speaks plaintext HTTP, which [`check_transport_security`]
+//!   allows only on a loopback address (e.g. behind a TLS-terminating reverse
+//!   proxy) unless cleartext is explicitly allowed (`[enrollment] insecure =
+//!   true` or `dybervpn up --insecure`).
+//!
 //! Hardening (security audit TUN-5/TUN-6):
 //! - Request line and header lines are capped at 8 KiB, at most 64 headers,
 //!   the body at 64 KiB, and each connection has an absolute 10 s deadline
-//!   for the whole request (not per `read()`), plus write timeouts.
+//!   for the whole request (not per `read()`, and including the TLS
+//!   handshake), plus write timeouts.
 //! - Connections are served by at most 8 concurrent workers; excess
 //!   connections get an immediate 503.
 //! - The bearer token is compared in constant time and checked as soon as
@@ -29,12 +39,14 @@
 //!     enabled = true
 //!     listen = "0.0.0.0:8443"
 //!     token = "your-secret-enrollment-token"
+//!     tls_cert = "/etc/dybervpn/enroll-fullchain.pem"
+//!     tls_key = "/etc/dybervpn/enroll-key.pem"
 //!
 //!   Client request:
 //!     curl -X POST https://server:8443/enroll \
 //!       -H "Authorization: Bearer your-secret-enrollment-token" \
 //!       -H "Content-Type: application/json" \
-//!       -d '{"name": "laptop", "public_key": "base64...", "pq_public_key": "base64..."}'
+//!       -d '{"name": "laptop", "public_key": "base64...", "mldsa_public_key": "base64..."}'
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -45,7 +57,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dybervpn_protocol::types::{mldsa65, mlkem768};
+use dybervpn_protocol::types::mldsa65;
 use dybervpn_protocol::OperatingMode;
 use serde::{Deserialize, Serialize};
 
@@ -85,31 +97,25 @@ const CONFIG_LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
 /// present in the server config (see [`EnrollmentServer::set_max_enrollments`]).
 pub const DEFAULT_MAX_ENROLLMENTS: usize = 1000;
 
-/// Size of `dk_PKE` (384·k, k = 3) at the start of an ML-KEM-768
-/// decapsulation key (FIPS 203 §7.1).
-const MLKEM768_DK_PKE_SIZE: usize = 1152;
-
 /// Placeholder line for the client's X25519 private key in the returned
 /// client config template.
 pub const X25519_PRIVATE_KEY_PLACEHOLDER: &str = "# private_key = \"YOUR_X25519_PRIVATE_KEY\"";
-/// Placeholder line for the client's ML-KEM-768 private key (hybrid and
-/// pq-only modes).
-pub const MLKEM_PRIVATE_KEY_PLACEHOLDER: &str = "# pq_private_key = \"YOUR_MLKEM_PRIVATE_KEY\"";
 /// Placeholder line for the client's ML-DSA-65 private key (pq-only mode).
 pub const MLDSA_PRIVATE_KEY_PLACEHOLDER: &str = "# mldsa_private_key = \"YOUR_MLDSA_PRIVATE_KEY\"";
 
 // ─── Wire types ─────────────────────────────────────────────────────────────
 
 /// Enrollment request from client
+///
+/// A DyberVPN 0.3 client also sends `pq_public_key`, a static ML-KEM key
+/// nothing uses (ML-KEM keys are generated per handshake, audit CRYPTO-9);
+/// it is ignored.
 #[derive(Debug, Deserialize)]
 pub struct EnrollRequest {
     /// Client name (human-readable identifier)
     pub name: String,
     /// Client's X25519 public key (base64)
     pub public_key: String,
-    /// Client's ML-KEM-768 public key (base64, required for hybrid/pq-only)
-    #[serde(default)]
-    pub pq_public_key: Option<String>,
     /// Client's ML-DSA-65 public key (base64, required for pq-only)
     #[serde(default)]
     pub mldsa_public_key: Option<String>,
@@ -124,9 +130,6 @@ pub struct EnrollResponse {
     pub assigned_ip: String,
     /// Server's X25519 public key (base64)
     pub server_public_key: String,
-    /// Server's ML-KEM-768 public key (base64)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_pq_public_key: Option<String>,
     /// Server's ML-DSA-65 public key (base64, pq-only mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_mldsa_public_key: Option<String>,
@@ -216,40 +219,6 @@ fn is_valid_b64_key(s: &str, expected_len: usize) -> bool {
     matches!(dybervpn_protocol::b64::decode(s), Ok(bytes) if bytes.len() == expected_len)
 }
 
-/// Derive the ML-KEM-768 encapsulation (public) key from a decapsulation key.
-///
-/// FIPS 203 §7.1 lays the decapsulation key out as
-/// `dk_PKE (1152) ‖ ek (1184) ‖ H(ek) (32) ‖ z (32)`, so the public key is
-/// `dk[1152..2336]`. Taking the *last* 1184 bytes instead (the old code)
-/// yields `ek[64..] ‖ H(ek) ‖ z` — a broken key that also leaks the secret
-/// implicit-rejection seed `z` (security audit TUN-16).
-///
-/// Returns `None` unless `dk` is exactly 2400 bytes.
-pub fn mlkem768_public_key_from_secret(dk: &[u8]) -> Option<Vec<u8>> {
-    if dk.len() != mlkem768::SECRET_KEY_SIZE {
-        return None;
-    }
-    Some(dk[MLKEM768_DK_PKE_SIZE..MLKEM768_DK_PKE_SIZE + mlkem768::PUBLIC_KEY_SIZE].to_vec())
-}
-
-/// Check that an ML-KEM public key belongs to a secret key with an
-/// encapsulate/decapsulate round trip.
-fn mlkem_pair_matches(pk: &[u8], sk: &[u8]) -> bool {
-    let (Ok(pk), Ok(sk)) = (
-        dybervpn_protocol::MlKemPublicKey::from_bytes(pk),
-        dybervpn_protocol::MlKemSecretKey::from_bytes(sk),
-    ) else {
-        return false;
-    };
-    let backend = dybervpn_protocol::select_backend();
-    match backend.mlkem_encaps(&pk) {
-        Ok((ct, ss)) => {
-            matches!(backend.mlkem_decaps(&sk, &ct), Ok(ss2) if ss2.as_bytes() == ss.as_bytes())
-        }
-        Err(_) => false,
-    }
-}
-
 /// Check that an ML-DSA public key belongs to a secret key by signing and
 /// verifying a test message.
 fn mldsa_pair_matches(pk: &[u8], sk: &[u8]) -> bool {
@@ -261,8 +230,9 @@ fn mldsa_pair_matches(pk: &[u8], sk: &[u8]) -> bool {
     };
     let backend = dybervpn_protocol::select_backend();
     let msg = b"dybervpn enrollment: ML-DSA key consistency check";
-    match backend.mldsa_sign(&sk, msg) {
-        Ok(sig) => matches!(backend.mldsa_verify(&pk, msg, &sig), Ok(true)),
+    let ctx = dybervpn_protocol::mldsa_context::KEY_CHECK;
+    match backend.mldsa_sign(&sk, msg, ctx) {
+        Ok(sig) => matches!(backend.mldsa_verify(&pk, msg, ctx, &sig), Ok(true)),
         Err(_) => false,
     }
 }
@@ -682,14 +652,15 @@ impl Default for Limits {
     }
 }
 
-/// A reader enforcing an absolute deadline across all reads (a per-`read()`
-/// timeout lets a slowloris client trickle bytes forever).
-struct DeadlineReader {
+/// A socket enforcing an absolute deadline across all reads (a per-`read()`
+/// timeout lets a slowloris client trickle bytes forever). TLS reads go
+/// through it too, so the deadline covers the handshake.
+struct DeadlineSocket {
     stream: TcpStream,
     deadline: Instant,
 }
 
-impl Read for DeadlineReader {
+impl Read for DeadlineSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -701,6 +672,191 @@ impl Read for DeadlineReader {
         self.stream.set_read_timeout(Some(remaining))?;
         self.stream.read(buf)
     }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// One client connection: plaintext HTTP, or HTTPS.
+enum Transport {
+    Plain(DeadlineSocket),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, DeadlineSocket>>),
+}
+
+impl Transport {
+    fn socket_mut(&mut self) -> &mut DeadlineSocket {
+        match self {
+            Transport::Plain(s) => s,
+            Transport::Tls(t) => &mut t.sock,
+        }
+    }
+
+    /// End the response: TLS `close_notify`, then a TCP half-close.
+    fn finish(&mut self) {
+        if let Transport::Tls(t) = self {
+            t.conn.send_close_notify();
+            let _ = t.flush();
+        }
+        let _ = self.socket_mut().stream.shutdown(Shutdown::Write);
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.read(buf),
+            Transport::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.write(buf),
+            Transport::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Plain(s) => s.flush(),
+            Transport::Tls(t) => t.flush(),
+        }
+    }
+}
+
+// ─── TLS ────────────────────────────────────────────────────────────────────
+
+/// Largest certificate-chain or private-key PEM file accepted.
+const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
+
+/// TLS server identity of the enrollment API: a certificate chain and its
+/// private key, both PEM.
+#[derive(Clone)]
+pub struct EnrollmentTls {
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl std::fmt::Debug for EnrollmentTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnrollmentTls { .. }")
+    }
+}
+
+impl EnrollmentTls {
+    /// Build from PEM data: `cert_chain_pem` holds the server certificate
+    /// first, then any intermediates; `private_key_pem` its key (PKCS#8,
+    /// PKCS#1 or SEC1). Fails if the key does not match the certificate.
+    pub fn from_pem(cert_chain_pem: &[u8], private_key_pem: &[u8]) -> Result<Self, String> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs = CertificateDer::pem_slice_iter(cert_chain_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("invalid PEM in the certificate chain: {:?}", e))?;
+        if certs.is_empty() {
+            return Err(
+                "no PEM certificate (-----BEGIN CERTIFICATE-----) in the certificate chain"
+                    .to_string(),
+            );
+        }
+        let key = PrivateKeyDer::from_pem_slice(private_key_pem)
+            .map_err(|e| format!("no usable PEM private key: {:?}", e))?;
+
+        // The same provider as the `dybervpn enroll` client: *ring* is
+        // deprecated upstream only because it lacks the hybrid X25519MLKEM768
+        // key exchange, and the aws-lc-rs provider that has it breaks the
+        // musl / aarch64 cross builds. The channel carries the bearer token
+        // and public keys (client private keys never leave the client).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol versions: {}", e))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("the certificate and private key cannot be used: {}", e))?;
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    /// Load the certificate chain and private key from PEM files.
+    pub fn from_pem_files(cert_chain: &Path, private_key: &Path) -> Result<Self, String> {
+        let certs = read_pem_file(cert_chain)?;
+        let key = read_pem_file(private_key)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(private_key) {
+                if meta.permissions().mode() & 0o077 != 0 {
+                    tracing::warn!(
+                        "Enrollment TLS private key {} is readable by other users; \
+                         chmod 600 it",
+                        private_key.display()
+                    );
+                }
+            }
+        }
+        Self::from_pem(&certs, &key).map_err(|e| {
+            format!(
+                "{} / {}: {}",
+                cert_chain.display(),
+                private_key.display(),
+                e
+            )
+        })
+    }
+}
+
+fn read_pem_file(path: &Path) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_PEM_FILE_BYTES + 1).read_to_end(&mut data))
+        .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    if data.len() as u64 > MAX_PEM_FILE_BYTES {
+        return Err(format!("{} is too large for a PEM file", path.display()));
+    }
+    Ok(data)
+}
+
+/// Whether `ip` is a loopback address (including `::ffff:127.0.0.0/104`).
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+/// Refuse plaintext HTTP on anything but a loopback address unless the
+/// operator allowed it explicitly: the bearer token and the issued configs
+/// would cross the network unencrypted (BRK-3 / DESK-2).
+pub fn check_transport_security(
+    listen: SocketAddr,
+    tls: bool,
+    allow_insecure: bool,
+) -> Result<(), String> {
+    if tls || allow_insecure || is_loopback(listen.ip()) {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to serve the enrollment API over plaintext HTTP on {}: the token and the \
+         issued configs would be sent in the clear. Set tls_cert and tls_key (PEM) in \
+         [enrollment], or listen on a loopback address behind a TLS-terminating reverse \
+         proxy, or allow cleartext explicitly with `insecure = true` in [enrollment] (or \
+         `dybervpn up --insecure`)",
+        listen
+    ))
 }
 
 /// Why reading a request stopped.
@@ -812,8 +968,8 @@ fn status_text(status: u16) -> &'static str {
 }
 
 /// Write a complete HTTP response.
-fn write_response(
-    stream: &mut TcpStream,
+fn write_response<W: Write>(
+    stream: &mut W,
     status: u16,
     body: &str,
     retry_after: Option<u64>,
@@ -838,8 +994,13 @@ fn write_response(
 }
 
 /// Reject a connection straight from the accept loop, without reading the
-/// request and without blocking.
-fn reject_fast(mut stream: TcpStream, status: u16, msg: &str, retry_after: Option<u64>) {
+/// request and without blocking. A TLS listener just closes it: a plaintext
+/// answer would only confuse a TLS client.
+fn reject_fast(mut stream: TcpStream, tls: bool, status: u16, msg: &str, retry_after: Option<u64>) {
+    if tls {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     let _ = write_response(&mut stream, status, &error_body(msg), retry_after);
@@ -882,6 +1043,10 @@ pub struct EnrollmentServer {
     /// Maximum number of API-enrolled peers in the server config.
     max_enrollments: usize,
     limits: Limits,
+    /// HTTPS identity; `None` serves plaintext HTTP
+    tls: Option<EnrollmentTls>,
+    /// Serve plaintext HTTP on a non-loopback address
+    allow_insecure: bool,
 }
 
 impl EnrollmentServer {
@@ -895,7 +1060,21 @@ impl EnrollmentServer {
             server_mldsa_public_key: None,
             max_enrollments: DEFAULT_MAX_ENROLLMENTS,
             limits: Limits::default(),
+            tls: None,
+            allow_insecure: false,
         }
+    }
+
+    /// Serve HTTPS with this certificate chain and key (`None`: plaintext
+    /// HTTP, see [`check_transport_security`]).
+    pub fn set_tls(&mut self, tls: Option<EnrollmentTls>) {
+        self.tls = tls;
+    }
+
+    /// Allow plaintext HTTP on a non-loopback listen address. The token and
+    /// the issued configs then cross the network unencrypted.
+    pub fn set_allow_insecure(&mut self, allow: bool) {
+        self.allow_insecure = allow;
     }
 
     /// Attach an audit logger so enrollment decisions are recorded (M5).
@@ -927,24 +1106,43 @@ impl EnrollmentServer {
         self.limits = limits;
     }
 
-    /// Run the enrollment server (blocking — call from a dedicated thread)
+    /// Run the enrollment server (blocking — call from a dedicated thread).
+    /// Errors that stop it from starting are logged; see [`Self::try_run`].
     pub fn run(&mut self) {
-        let listener = match TcpListener::bind(self.config.listen_addr) {
-            Ok(l) => {
-                tracing::info!("Enrollment API listening on {}", self.config.listen_addr);
-                l
-            }
-            Err(e) => {
-                tracing::error!("Failed to bind enrollment API: {}", e);
-                return;
-            }
-        };
+        if let Err(e) = self.try_run() {
+            tracing::error!("Enrollment API not started: {}", e);
+        }
+    }
+
+    /// Run the enrollment server until the shutdown flag is set (blocking).
+    ///
+    /// Fails without binding if the server would speak plaintext HTTP on a
+    /// non-loopback address without [`Self::set_allow_insecure`], or if the
+    /// listen address cannot be bound.
+    pub fn try_run(&mut self) -> Result<(), String> {
+        let addr = self.config.listen_addr;
+        check_transport_security(addr, self.tls.is_some(), self.allow_insecure)?;
+        let listener = TcpListener::bind(addr)
+            .map_err(|e| format!("cannot bind the enrollment API to {}: {}", addr, e))?;
+        if self.tls.is_some() {
+            tracing::info!("Enrollment API listening on https://{}", addr);
+        } else if is_loopback(addr.ip()) {
+            tracing::info!(
+                "Enrollment API listening on http://{} (plaintext, loopback only)",
+                addr
+            );
+        } else {
+            tracing::warn!(
+                "Enrollment API listening on http://{} over PLAINTEXT HTTP (insecure = true): \
+                 the token and issued configs are sent in the clear",
+                addr
+            );
+        }
 
         // Non-blocking so we can check the shutdown flag
-        if let Err(e) = listener.set_nonblocking(true) {
-            tracing::error!("Enrollment API: cannot set non-blocking listener: {}", e);
-            return;
-        }
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("cannot set a non-blocking listener: {}", e))?;
 
         if self.config.token.is_empty() {
             tracing::error!("Enrollment token is empty — all authenticated requests will fail");
@@ -963,7 +1161,9 @@ impl EnrollmentServer {
             limits: self.limits,
             limiter: Mutex::new(AuthLimiter::default()),
             config_mutex: Mutex::new(()),
+            tls: self.tls.clone(),
         });
+        let tls = inner.tls.is_some();
         let active = Arc::new(AtomicUsize::new(0));
 
         while !self.shutdown.load(Ordering::Relaxed) {
@@ -976,6 +1176,7 @@ impl EnrollmentServer {
                     if let Some(remaining) = locked {
                         reject_fast(
                             stream,
+                            tls,
                             429,
                             "too many failed authentication attempts",
                             Some(remaining.as_secs().max(1)),
@@ -986,7 +1187,7 @@ impl EnrollmentServer {
                     // Bounded worker pool: excess connections get 503 now.
                     if active.load(Ordering::Acquire) >= inner.limits.max_concurrent {
                         tracing::warn!("Enrollment API busy; rejecting connection from {}", addr);
-                        reject_fast(stream, 503, "server busy, retry later", Some(1));
+                        reject_fast(stream, tls, 503, "server busy, retry later", Some(1));
                         continue;
                     }
                     active.fetch_add(1, Ordering::AcqRel);
@@ -1015,6 +1216,7 @@ impl EnrollmentServer {
         }
 
         tracing::info!("Enrollment API shutting down");
+        Ok(())
     }
 }
 
@@ -1030,6 +1232,8 @@ struct Inner {
     /// Serializes config modifications within this process (the lock file
     /// serializes them across processes).
     config_mutex: Mutex<()>,
+    /// HTTPS identity; `None` serves plaintext HTTP
+    tls: Option<EnrollmentTls>,
 }
 
 /// Parameters of the client config template.
@@ -1041,7 +1245,6 @@ struct ClientTemplate<'a> {
     subnet: &'a str,
     mode: OperatingMode,
     server_public_key: &'a str,
-    server_pq_public_key: Option<&'a str>,
     server_mldsa_public_key: Option<&'a str>,
 }
 
@@ -1053,8 +1256,7 @@ fn mode_name(mode: OperatingMode) -> String {
 /// Build the client config returned to the enrolling client.
 ///
 /// The client fills in the commented private-key placeholder lines
-/// ([`X25519_PRIVATE_KEY_PLACEHOLDER`], [`MLKEM_PRIVATE_KEY_PLACEHOLDER`],
-/// [`MLDSA_PRIVATE_KEY_PLACEHOLDER`]).
+/// ([`X25519_PRIVATE_KEY_PLACEHOLDER`], [`MLDSA_PRIVATE_KEY_PLACEHOLDER`]).
 fn build_client_config(t: &ClientTemplate<'_>) -> String {
     let mut c = format!(
         "# DyberVPN Client Configuration — {}\n\
@@ -1074,10 +1276,6 @@ fn build_client_config(t: &ClientTemplate<'_>) -> String {
         mode_name(t.mode),
         X25519_PRIVATE_KEY_PLACEHOLDER,
     );
-    if t.mode.uses_pq_kex() {
-        c.push_str(MLKEM_PRIVATE_KEY_PLACEHOLDER);
-        c.push('\n');
-    }
     if t.mode.uses_pq_auth() {
         c.push_str(MLDSA_PRIVATE_KEY_PLACEHOLDER);
         c.push('\n');
@@ -1087,9 +1285,6 @@ fn build_client_config(t: &ClientTemplate<'_>) -> String {
         "\n[[peer]]\npublic_key = \"{}\"\n",
         t.server_public_key
     ));
-    if let Some(pq) = t.server_pq_public_key {
-        c.push_str(&format!("pq_public_key = \"{}\"\n", pq));
-    }
     if let Some(mldsa) = t.server_mldsa_public_key {
         c.push_str(&format!("mldsa_public_key = \"{}\"\n", mldsa));
     }
@@ -1110,15 +1305,6 @@ fn check_client_template(template: &str, mode: OperatingMode) -> Result<(), Stri
             dybervpn_protocol::b64::encode([0x11u8; 32])
         ),
     );
-    if mode.uses_pq_kex() {
-        filled = filled.replace(
-            MLKEM_PRIVATE_KEY_PLACEHOLDER,
-            &format!(
-                "pq_private_key = \"{}\"",
-                dybervpn_protocol::b64::encode(vec![0u8; mlkem768::SECRET_KEY_SIZE])
-            ),
-        );
-    }
     if mode.uses_pq_auth() {
         filled = filled.replace(
             MLDSA_PRIVATE_KEY_PLACEHOLDER,
@@ -1143,15 +1329,20 @@ impl Inner {
             tracing::warn!("Enrollment: set write timeout for {}: {}", addr, e);
             return;
         }
-        let mut writer = match stream.try_clone() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("Enrollment: clone stream for {}: {}", addr, e);
-                return;
-            }
-        };
         let deadline = Instant::now() + self.limits.deadline;
-        let mut reader = BufReader::new(DeadlineReader { stream, deadline });
+        let socket = DeadlineSocket { stream, deadline };
+        let transport = match &self.tls {
+            None => Transport::Plain(socket),
+            Some(tls) => match rustls::ServerConnection::new(Arc::clone(&tls.config)) {
+                Ok(conn) => Transport::Tls(Box::new(rustls::StreamOwned::new(conn, socket))),
+                Err(e) => {
+                    tracing::warn!("Enrollment: TLS setup for {}: {}", addr, e);
+                    return;
+                }
+            },
+        };
+        // The TLS handshake runs on the first read, under the deadline.
+        let mut reader = BufReader::new(transport);
 
         let (status, body, retry_after) = match self.read_request(&mut reader, addr) {
             Ok((route, body)) => {
@@ -1174,15 +1365,15 @@ impl Inner {
             }
         };
 
-        if let Err(e) = write_response(&mut writer, status, &body, retry_after) {
+        if let Err(e) = write_response(reader.get_mut(), status, &body, retry_after) {
             tracing::debug!("Enrollment: write response to {}: {}", addr, e);
         }
 
         // Half-close, then discard whatever the client still sends (bounded
         // in time and size) so the close doesn't reset the reply.
-        let _ = writer.shutdown(Shutdown::Write);
+        reader.get_mut().finish();
         let drain_deadline = deadline.min(Instant::now() + DRAIN_TIMEOUT);
-        reader.get_mut().deadline = drain_deadline;
+        reader.get_mut().socket_mut().deadline = drain_deadline;
         let mut sink = [0u8; 4096];
         let mut drained = 0usize;
         while drained < MAX_DRAIN {
@@ -1452,13 +1643,6 @@ impl Inner {
         if client_key == [0u8; 32] {
             return Err(bad("public_key must not be all zeros"));
         }
-        if let Some(ref pq) = request.pq_public_key {
-            if !is_valid_b64_key(pq, mlkem768::PUBLIC_KEY_SIZE) {
-                return Err(bad(
-                    "pq_public_key must be base64 of a 1184-byte ML-KEM key",
-                ));
-            }
-        }
         if let Some(ref md) = request.mldsa_public_key {
             if !is_valid_b64_key(md, mldsa65::PUBLIC_KEY_SIZE) {
                 return Err(bad(
@@ -1466,6 +1650,14 @@ impl Inner {
                 ));
             }
         }
+        // A key published in the project's git history (CICD-5) would also
+        // make the server config unloadable on the next reload or restart.
+        let md = request
+            .mldsa_public_key
+            .as_deref()
+            .and_then(|k| dybervpn_protocol::b64::decode(k).ok());
+        crate::leaked_keys::check_peer_keys("enrolling client", &client_key, md.as_deref())
+            .map_err(|e| bad(&e))?;
 
         tracing::info!("Enrollment request: name='{}' from {}", request.name, addr);
 
@@ -1484,12 +1676,6 @@ impl Inner {
         let mode = server_config.interface.mode;
 
         // The keys the server's mode requires (TUN-6).
-        if mode.uses_pq_kex() && request.pq_public_key.is_none() {
-            return Err(bad(&format!(
-                "pq_public_key (ML-KEM-768) is required: server mode is {}",
-                mode_name(mode)
-            )));
-        }
         if mode.uses_pq_auth() && request.mldsa_public_key.is_none() {
             return Err(bad(
                 "mldsa_public_key (ML-DSA-65) is required: server mode is pqonly",
@@ -1508,24 +1694,6 @@ impl Inner {
         let server_public = x25519_dalek::PublicKey::from(&server_secret);
         let server_public_b64 = dybervpn_protocol::b64::encode(server_public.as_bytes());
 
-        let server_pq_public_b64 = match server_config.interface.pq_private_key.as_deref() {
-            Some(pq_priv) => {
-                let dk = dybervpn_protocol::b64::decode(pq_priv).unwrap_or_default();
-                match mlkem768_public_key_from_secret(&dk) {
-                    Some(ek) if !mode.uses_pq_kex() || mlkem_pair_matches(&ek, &dk) => {
-                        Some(dybervpn_protocol::b64::encode(ek))
-                    }
-                    _ => None,
-                }
-            }
-            None => None,
-        };
-        if mode.uses_pq_kex() && server_pq_public_b64.is_none() {
-            return Err((
-                500,
-                "cannot derive the server's ML-KEM public key from pq_private_key".to_string(),
-            ));
-        }
         let server_mldsa_public_b64 = if mode.uses_pq_auth() {
             Some(self.server_mldsa_public_key(&server_config, &current)?)
         } else {
@@ -1578,9 +1746,6 @@ impl Inner {
             addr.ip(),
             request.public_key,
         );
-        if let Some(ref pq_pk) = request.pq_public_key {
-            peer_block.push_str(&format!("pq_public_key = \"{}\"\n", pq_pk));
-        }
         if let Some(ref mldsa_pk) = request.mldsa_public_key {
             peer_block.push_str(&format!("mldsa_public_key = \"{}\"\n", mldsa_pk));
         }
@@ -1621,7 +1786,6 @@ impl Inner {
             subnet: &subnet,
             mode,
             server_public_key: &server_public_b64,
-            server_pq_public_key: server_pq_public_b64.as_deref(),
             server_mldsa_public_key: server_mldsa_public_b64.as_deref(),
         });
         check_client_template(&client_config, mode).map_err(|e| {
@@ -1659,7 +1823,6 @@ impl Inner {
             success: true,
             assigned_ip: client_ip.to_string(),
             server_public_key: server_public_b64,
-            server_pq_public_key: server_pq_public_b64,
             server_mldsa_public_key: server_mldsa_public_b64,
             client_config,
             mode: mode_name(mode),
@@ -1693,6 +1856,7 @@ pub fn fuzz_handle_request(
         limits: Limits::default(),
         limiter: Mutex::new(AuthLimiter::default()),
         config_mutex: Mutex::new(()),
+        tls: None,
     };
     let mut reader = io::Cursor::new(request);
     match inner.read_request(&mut reader, peer) {
@@ -1722,11 +1886,12 @@ mod tests {
 
     #[test]
     fn test_enroll_request_deserialize() {
+        // A DyberVPN 0.3 client also sends pq_public_key; it is ignored.
         let json = r#"{"name":"laptop","public_key":"abc123","pq_public_key":"def456"}"#;
         let req: EnrollRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.name, "laptop");
         assert_eq!(req.public_key, "abc123");
-        assert_eq!(req.pq_public_key, Some("def456".to_string()));
+        assert_eq!(req.mldsa_public_key, None);
     }
 
     // ─── C6 regression: enrollment field validation ──────────────────────────
@@ -1766,22 +1931,6 @@ mod tests {
                                                     // Injection attempts (non-base64 characters)
         assert!(!is_valid_b64_key("AAAA\"\nallowed_ips = \"0.0.0.0/0\"", 32));
         assert!(!is_valid_b64_key("has space", 32));
-    }
-
-    // ─── TUN-16: ML-KEM public key derivation ────────────────────────────────
-
-    #[test]
-    fn mlkem_public_key_derivation_matches_keypair() {
-        let backend = dybervpn_protocol::select_backend();
-        let (pk, sk) = backend.mlkem_keygen().unwrap();
-        let derived = mlkem768_public_key_from_secret(sk.as_bytes()).unwrap();
-        assert_eq!(derived, pk.as_bytes(), "derived key must equal the real ek");
-        // The old slice (last 1184 bytes) is wrong and contains the seed z.
-        let old = &sk.as_bytes()[sk.as_bytes().len() - mlkem768::PUBLIC_KEY_SIZE..];
-        assert_ne!(old, pk.as_bytes());
-        assert!(mlkem_pair_matches(&derived, sk.as_bytes()));
-        assert!(!mlkem_pair_matches(old, sk.as_bytes()));
-        assert!(mlkem768_public_key_from_secret(&sk.as_bytes()[1..]).is_none());
     }
 
     #[test]
@@ -1893,7 +2042,6 @@ mod tests {
 
     /// Server key material generated for a test config.
     struct TestKeys {
-        mlkem_pk: Option<Vec<u8>>,
         mldsa_pk: Option<Vec<u8>>,
     }
 
@@ -1916,19 +2064,8 @@ mod tests {
         let server_secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
         let server_private_b64 = dybervpn_protocol::b64::encode(server_secret.to_bytes());
 
-        let mut keys = TestKeys {
-            mlkem_pk: None,
-            mldsa_pk: None,
-        };
+        let mut keys = TestKeys { mldsa_pk: None };
         let mut pq_lines = String::new();
-        if mode == "hybrid" || mode == "pqonly" {
-            let (pk, sk) = backend.mlkem_keygen().unwrap();
-            pq_lines.push_str(&format!(
-                "pq_private_key = \"{}\"\n",
-                dybervpn_protocol::b64::encode(sk.as_bytes())
-            ));
-            keys.mlkem_pk = Some(pk.as_bytes().to_vec());
-        }
         if mode == "pqonly" {
             let (pk, sk) = backend.mldsa_keygen().unwrap();
             pq_lines.push_str(&format!(
@@ -2085,11 +2222,8 @@ mod tests {
         dybervpn_protocol::b64::encode(x25519_dalek::PublicKey::from(&secret).as_bytes())
     }
 
-    fn enroll_body(name: &str, pk: &str, pq: Option<&[u8]>, mldsa: Option<&[u8]>) -> String {
+    fn enroll_body(name: &str, pk: &str, mldsa: Option<&[u8]>) -> String {
         let mut v = serde_json::json!({ "name": name, "public_key": pk });
-        if let Some(pq) = pq {
-            v["pq_public_key"] = dybervpn_protocol::b64::encode(pq).into();
-        }
         if let Some(md) = mldsa {
             v["mldsa_public_key"] = dybervpn_protocol::b64::encode(md).into();
         }
@@ -2347,12 +2481,7 @@ mod tests {
         assert_eq!(status, 400);
 
         // All-zero X25519 key → 400
-        let body = enroll_body(
-            "zero",
-            &dybervpn_protocol::b64::encode([0u8; 32]),
-            None,
-            None,
-        );
+        let body = enroll_body("zero", &dybervpn_protocol::b64::encode([0u8; 32]), None);
         let (status, _) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400);
     }
@@ -2372,17 +2501,17 @@ mod tests {
         let srv = TestServer::start(token, "classic", &extra, |_| {});
 
         // Same name (case-insensitive) as the comment → 409.
-        let body = enroll_body("alice", &x25519_public_b64(), None, None);
+        let body = enroll_body("alice", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 409, "{}", resp);
 
         // Same key under a new name → 409.
-        let body = enroll_body("alice2", &existing_key, None, None);
+        let body = enroll_body("alice2", &existing_key, None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 409, "{}", resp);
 
         // A fresh peer skips the taken .2 address.
-        let body = enroll_body("bob", &x25519_public_b64(), None, None);
+        let body = enroll_body("bob", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2393,10 +2522,10 @@ mod tests {
     fn enrollment_enforces_quota() {
         let token = "test-token-quota";
         let srv = TestServer::start(token, "classic", "", |s| s.set_max_enrollments(1));
-        let body = enroll_body("one", &x25519_public_b64(), None, None);
+        let body = enroll_body("one", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
-        let body = enroll_body("two", &x25519_public_b64(), None, None);
+        let body = enroll_body("two", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 403, "{}", resp);
         assert!(resp.contains("quota"));
@@ -2436,50 +2565,58 @@ mod tests {
         );
         let srv = TestServer::start(token, "classic", &extra, |_| {});
 
-        let body = enroll_body("new-laptop", &revoked_b64, None, None);
+        let body = enroll_body("new-laptop", &revoked_b64, None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 403, "{}", resp);
         assert!(!srv.config_text().contains(&revoked_b64));
 
-        let body = enroll_body("other-laptop", &x25519_public_b64(), None, None);
+        let body = enroll_body("other-laptop", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// CRYPTO-9: hybrid enrollment needs no ML-KEM key, and the static
+    /// `pq_public_key` a DyberVPN 0.3 client sends (even a malformed one) is
+    /// ignored: it is neither checked nor written to either config.
     #[test]
-    fn hybrid_enrollment_requires_pq_key_and_returns_real_server_key() {
+    fn hybrid_enrollment_needs_no_mlkem_key_and_ignores_a_v0_3_one() {
         let token = "test-token-hybrid";
         let srv = TestServer::start(token, "hybrid", "", |_| {});
-        let backend = dybervpn_protocol::select_backend();
-        let before = srv.config_text();
 
-        // Missing pq_public_key → 400, config untouched.
-        let body = enroll_body("h1", &x25519_public_b64(), None, None);
-        let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
-        assert_eq!(status, 400, "{}", resp);
-        assert!(resp.contains("pq_public_key"));
-
-        // Wrong-size pq_public_key → 400.
-        let body = enroll_body("h1", &x25519_public_b64(), Some(&[1u8; 1000]), None);
-        let (status, _) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
-        assert_eq!(status, 400);
-        assert_eq!(srv.config_text(), before);
-
-        // Correct request → 200 with the server's REAL ML-KEM public key.
-        let (client_pq, _) = backend.mlkem_keygen().unwrap();
-        let body = enroll_body("h1", &x25519_public_b64(), Some(client_pq.as_bytes()), None);
+        let body = enroll_body("h1", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
+        assert!(!resp.contains("pq_public_key"), "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
-        let server_pq =
-            dybervpn_protocol::b64::decode(resp.server_pq_public_key.as_ref().unwrap()).unwrap();
-        assert_eq!(Some(server_pq), srv.keys.mlkem_pk, "TUN-16: real ek");
-        assert!(resp.client_config.contains(MLKEM_PRIVATE_KEY_PLACEHOLDER));
+        assert!(
+            !resp.client_config.contains("pq_"),
+            "{}",
+            resp.client_config
+        );
         assert!(!resp.client_config.contains("mldsa"));
         assert_client_config_valid(&resp.client_config, OperatingMode::Hybrid);
-        dybervpn_protocol::Config::from_str(&srv.config_text()).expect("server config valid");
+
+        let mut v0_3 = serde_json::json!({ "name": "h2", "public_key": x25519_public_b64() });
+        v0_3["pq_public_key"] = "not an ML-KEM key".into();
+        let (status, resp) = http_request(
+            srv.addr,
+            "POST",
+            "/enroll",
+            Some(token),
+            Some(&v0_3.to_string()),
+        );
+        assert_eq!(status, 200, "{}", resp);
+
+        let server_config = srv.config_text();
+        assert!(
+            !server_config.contains("pq_public_key"),
+            "{}",
+            server_config
+        );
+        let parsed = dybervpn_protocol::Config::from_str(&server_config).expect("valid");
+        assert_eq!(parsed.peer.len(), 2);
     }
 
     #[test]
@@ -2489,22 +2626,16 @@ mod tests {
         let backend = dybervpn_protocol::select_backend();
         let before = srv.config_text();
 
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
 
         // Missing client ML-DSA key → 400.
-        let body = enroll_body("p1", &x25519_public_b64(), Some(pq.as_bytes()), None);
+        let body = enroll_body("p1", &x25519_public_b64(), None);
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 400, "{}", resp);
         assert!(resp.contains("mldsa_public_key"));
 
         // Server ML-DSA key unknown → refused with a clear error.
-        let body = enroll_body(
-            "p1",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("p1", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 500, "{}", resp);
         assert!(
@@ -2524,14 +2655,8 @@ mod tests {
         let srv = TestServer::start(token, "pqonly", "", move |s| {
             s.set_server_mldsa_public_key(Some(wrong_b64))
         });
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "p1",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("p1", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 500, "{}", resp);
         assert!(resp.contains("does not match"), "{}", resp);
@@ -2555,14 +2680,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let backend = dybervpn_protocol::select_backend();
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "pq-laptop",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("pq-laptop", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2572,10 +2691,10 @@ mod tests {
             Some(server_mldsa_b64.as_str())
         );
 
-        // [interface]: the ML-DSA placeholder directly follows the ML-KEM one.
+        // [interface]: the ML-DSA placeholder directly follows the X25519 one.
         let expected = format!(
             "{}\n{}\n",
-            MLKEM_PRIVATE_KEY_PLACEHOLDER, MLDSA_PRIVATE_KEY_PLACEHOLDER
+            X25519_PRIVATE_KEY_PLACEHOLDER, MLDSA_PRIVATE_KEY_PLACEHOLDER
         );
         assert!(
             resp.client_config.contains(&expected),
@@ -2622,14 +2741,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
 
         let backend = dybervpn_protocol::select_backend();
-        let (pq, _) = backend.mlkem_keygen().unwrap();
         let (md, _) = backend.mldsa_keygen().unwrap();
-        let body = enroll_body(
-            "pq-phone",
-            &x25519_public_b64(),
-            Some(pq.as_bytes()),
-            Some(md.as_bytes()),
-        );
+        let body = enroll_body("pq-phone", &x25519_public_b64(), Some(md.as_bytes()));
         let (status, resp) = http_request(addr, "POST", "/enroll", Some(token), Some(&body));
         assert_eq!(status, 200, "{}", resp);
         let resp: EnrollResponse = serde_json::from_str(&resp).unwrap();
@@ -2648,7 +2761,7 @@ mod tests {
         let handles: Vec<_> = (0..6)
             .map(|i| {
                 std::thread::spawn(move || {
-                    let body = enroll_body(&format!("c{}", i), &x25519_public_b64(), None, None);
+                    let body = enroll_body(&format!("c{}", i), &x25519_public_b64(), None);
                     http_request(addr, "POST", "/enroll", Some(token), Some(&body)).0
                 })
             })
@@ -2784,7 +2897,7 @@ mod tests {
     fn repeated_auth_failures_are_rate_limited() {
         let token = "test-token-ratelimit";
         let srv = TestServer::start(token, "classic", "", |_| {});
-        let body = enroll_body("x", &x25519_public_b64(), None, None);
+        let body = enroll_body("x", &x25519_public_b64(), None);
         for _ in 0..AUTH_FAIL_LIMIT {
             let (status, _) = http_request(srv.addr, "POST", "/enroll", Some("wrong"), Some(&body));
             assert_eq!(status, 401);
@@ -2794,5 +2907,226 @@ mod tests {
         assert_eq!(status, 429);
         let (status, _) = http_request(srv.addr, "GET", "/health", None, None);
         assert_eq!(status, 429);
+    }
+
+    /// CICD-5: a key published in the git history is refused and nothing
+    /// is written.
+    #[test]
+    fn enrollment_refuses_published_key() {
+        let leaked = include_str!("../testdata/cicd5-leaked-keys.txt")
+            .lines()
+            .find_map(|l| l.strip_prefix("x25519-public "))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .unwrap()
+            .to_string();
+        let token = "test-token-leaked";
+        let srv = TestServer::start(token, "classic", "", |_| {});
+        let before = srv.config_text();
+        let body = enroll_body("reused", &leaked, None);
+        let (status, resp) = http_request(srv.addr, "POST", "/enroll", Some(token), Some(&body));
+        assert_eq!(status, 400, "{}", resp);
+        assert!(resp.contains("git history"), "{}", resp);
+        assert_eq!(srv.config_text(), before);
+    }
+
+    // ─── TLS (BRK-3 / DESK-2) ───────────────────────────────────────────
+
+    /// Self-signed test certificate for localhost / 127.0.0.1 / ::1.
+    const TEST_CERT_PEM: &[u8] = include_bytes!("../testdata/enroll-test-cert.pem");
+    const TEST_KEY_PEM: &[u8] = include_bytes!("../testdata/enroll-test-key.pem");
+
+    fn test_tls() -> EnrollmentTls {
+        EnrollmentTls::from_pem(TEST_CERT_PEM, TEST_KEY_PEM).unwrap()
+    }
+
+    /// An HTTPS request that trusts only the test certificate.
+    fn https_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> io::Result<(u16, String)> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, ServerName};
+
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(TEST_CERT_PEM) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+        let body = body.unwrap_or("");
+        let mut request = format!(
+            "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n",
+            method,
+            path,
+            body.len()
+        );
+        if let Some(t) = token {
+            request.push_str(&format!("Authorization: Bearer {}\r\n", t));
+        }
+        request.push_str("Content-Type: application/json\r\n\r\n");
+        request.push_str(body);
+        tls.write_all(request.as_bytes())?;
+        tls.flush()?;
+
+        let mut response = Vec::new();
+        tls.read_to_end(&mut response)?;
+        let response = String::from_utf8_lossy(&response).into_owned();
+        let status = response
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = response.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        Ok((status, body))
+    }
+
+    #[test]
+    fn enrollment_over_tls() {
+        let token = "test-token-tls";
+        let srv = TestServer::start(token, "classic", "", |s| s.set_tls(Some(test_tls())));
+
+        let (status, body) = https_request(srv.addr, "GET", "/health", None, None).unwrap();
+        assert_eq!(status, 200, "{}", body);
+
+        let (status, _) =
+            https_request(srv.addr, "POST", "/enroll", Some("wrong"), Some("{}")).unwrap();
+        assert_eq!(status, 401);
+
+        let request = enroll_body("tls-client", &x25519_public_b64(), None);
+        let (status, body) =
+            https_request(srv.addr, "POST", "/enroll", Some(token), Some(&request)).unwrap();
+        assert_eq!(status, 200, "{}", body);
+        assert!(srv.config_text().contains("tls-client"));
+    }
+
+    #[test]
+    fn tls_listener_does_not_speak_plaintext() {
+        let srv = TestServer::start("test-token-tls-plain", "classic", "", |s| {
+            s.set_tls(Some(test_tls()))
+        });
+        let (status, body) = http_request(srv.addr, "GET", "/health", None, None);
+        assert_eq!(status, 0, "plaintext got an HTTP answer: {}", body);
+        // The listener keeps serving TLS clients.
+        let (status, _) = https_request(srv.addr, "GET", "/health", None, None).unwrap();
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn stalled_tls_handshake_is_cut_at_the_deadline() {
+        let srv = TestServer::start("test-token-tls-slow", "classic", "", |s| {
+            s.set_tls(Some(test_tls()));
+            s.set_limits(Limits {
+                deadline: Duration::from_secs(1),
+                max_concurrent: 4,
+            })
+        });
+        let mut stream = TcpStream::connect(srv.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let start = Instant::now();
+        // No ClientHello: the server must give up on its own (at most a TLS
+        // alert record, never a plaintext HTTP answer).
+        let mut got = Vec::new();
+        let _ = stream.read_to_end(&mut got);
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(!got.starts_with(b"HTTP"), "{:?}", got);
+        assert!(
+            got.is_empty() || got[0] == 0x15,
+            "not a TLS alert: {:?}",
+            got
+        );
+    }
+
+    #[test]
+    fn non_loopback_cleartext_bind_is_refused() {
+        let (mut config, config_path) = create_test_enrollment_config("test-token-refuse");
+        let port = config.listen_addr.port();
+        for ip in ["0.0.0.0", "::", "192.0.2.10"] {
+            config.listen_addr = SocketAddr::new(ip.parse().unwrap(), port);
+            let mut server = EnrollmentServer::new(config.clone(), Arc::new(AtomicBool::new(true)));
+            let err = server.try_run().unwrap_err();
+            assert!(err.contains("refusing"), "{}", err);
+            assert!(err.contains("insecure = true"), "{}", err);
+            assert!(err.contains("tls_cert"), "{}", err);
+        }
+
+        // Nothing was bound: the port is still free.
+        TcpListener::bind(("0.0.0.0", port)).unwrap();
+        let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn transport_security_policy() {
+        let any: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        let lan: SocketAddr = "10.0.0.5:8443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
+        for addr in [any, lan, v6] {
+            assert!(
+                check_transport_security(addr, false, false).is_err(),
+                "{}",
+                addr
+            );
+            assert!(check_transport_security(addr, true, false).is_ok());
+            assert!(check_transport_security(addr, false, true).is_ok());
+        }
+        for lo in [
+            "127.0.0.1:8443",
+            "127.1.2.3:8443",
+            "[::1]:8443",
+            "[::ffff:127.0.0.1]:8443",
+        ] {
+            let addr: SocketAddr = lo.parse().unwrap();
+            assert!(
+                check_transport_security(addr, false, false).is_ok(),
+                "{}",
+                lo
+            );
+        }
+    }
+
+    #[test]
+    fn tls_identity_errors_are_clear() {
+        let err = EnrollmentTls::from_pem(b"", TEST_KEY_PEM).unwrap_err();
+        assert!(err.contains("no PEM certificate"), "{}", err);
+        let err = EnrollmentTls::from_pem(TEST_CERT_PEM, b"").unwrap_err();
+        assert!(err.contains("private key"), "{}", err);
+        // A key that does not belong to the certificate.
+        let other = unrelated_test_key();
+        let err = EnrollmentTls::from_pem(TEST_CERT_PEM, other.as_bytes()).unwrap_err();
+        assert!(err.contains("cannot be used"), "{}", err);
+
+        let missing = std::env::temp_dir().join("dybervpn-no-such-cert.pem");
+        let err = EnrollmentTls::from_pem_files(&missing, &missing).unwrap_err();
+        assert!(err.contains("cannot read"), "{}", err);
+    }
+
+    /// A P-256 PKCS#8 private key unrelated to the test certificate.
+    fn unrelated_test_key() -> String {
+        "-----BEGIN PRIVATE KEY-----\n\
+         MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3rxkAP640UAYKqpV\n\
+         LDIeb7fRwiyzeER8E/89AMexhCahRANCAAQiI25EdYEsmRX3++dF7DixH7SBXhjY\n\
+         P7szey+2/2ck9VSc3nrXg5BDANiW8JpdFCGkifZwHS9GvcxXlHmHi8H7\n\
+         -----END PRIVATE KEY-----\n"
+            .to_string()
     }
 }

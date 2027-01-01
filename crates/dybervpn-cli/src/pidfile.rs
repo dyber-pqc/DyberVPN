@@ -229,13 +229,50 @@ pub fn write_pid_file(path: &Path, pid: u32) -> Result<()> {
         .with_context(|| format!("Failed to write PID file: {}", path.display()))
 }
 
-/// Remove a PID file, ignoring "not found".
+/// Remove a PID file and its mode file, ignoring "not found".
 pub fn remove_pid_file(path: &Path) {
-    if let Err(e) = fs::remove_file(path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!("Failed to remove PID file {}: {}", path.display(), e);
+    for p in [path.to_path_buf(), mode_path(path)] {
+        if let Err(e) = fs::remove_file(&p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Failed to remove {}: {}", p.display(), e);
+            }
         }
     }
+}
+
+/// The file next to a PID file (`<interface>.mode`) that records the
+/// tunnel's operating mode for `dybervpn status`.
+pub fn mode_path(pid_path: &Path) -> PathBuf {
+    pid_path.with_extension("mode")
+}
+
+/// Record the tunnel's operating mode next to its PID file.
+pub fn write_mode_file(pid_path: &Path, mode: &str) -> Result<()> {
+    let path = mode_path(pid_path);
+    write_atomic(&path, format!("{}\n", mode).as_bytes(), Visibility::Public)
+        .with_context(|| format!("Failed to write mode file: {}", path.display()))
+}
+
+/// The mode recorded next to a PID file, if it is one of the known mode
+/// names. Never follows a symlink.
+pub fn read_mode_file(pid_path: &Path) -> Option<String> {
+    let path = mode_path(pid_path);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut content = String::new();
+    fs::File::open(&path)
+        .ok()?
+        .take(64)
+        .read_to_string(&mut content)
+        .ok()?;
+    parse_mode(&content)
+}
+
+/// Parse mode file content: exactly one of the config mode names.
+fn parse_mode(content: &str) -> Option<String> {
+    let mode = content.trim();
+    matches!(mode, "pqonly" | "hybrid" | "classic").then(|| mode.to_string())
 }
 
 /// Parse PID file content: a plain decimal number > 1 (no sign, no junk).
@@ -439,6 +476,35 @@ pub fn ensure_signalable(pid: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_file_content_is_validated() {
+        assert_eq!(parse_mode("pqonly\n").as_deref(), Some("pqonly"));
+        assert_eq!(parse_mode("hybrid").as_deref(), Some("hybrid"));
+        assert_eq!(parse_mode("classic\n").as_deref(), Some("classic"));
+        assert_eq!(parse_mode(""), None);
+        assert_eq!(parse_mode("PqOnly"), None);
+        assert_eq!(parse_mode("pqonly\nextra"), None);
+        assert_eq!(
+            mode_path(Path::new("/run/dybervpn/dvpn0.pid")),
+            PathBuf::from("/run/dybervpn/dvpn0.mode")
+        );
+    }
+
+    #[test]
+    fn mode_file_round_trip_and_removal() {
+        let dir = std::env::temp_dir().join(format!("dvpn-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pid = dir.join("dvpn0.pid");
+        write_pid_file(&pid, 4242).unwrap();
+        assert_eq!(read_mode_file(&pid), None);
+        write_mode_file(&pid, "pqonly").unwrap();
+        assert_eq!(read_mode_file(&pid).as_deref(), Some("pqonly"));
+        remove_pid_file(&pid);
+        assert!(!pid.exists());
+        assert!(!mode_path(&pid).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_pid_accepts_plain_numbers() {

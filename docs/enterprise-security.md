@@ -188,9 +188,17 @@ events = ["connection", "handshake", "policy", "key_management", "admin"]
   "message": "Policy DENY: peer alice 10.200.200.2 -> 10.100.50.5:22 (TCP) rule=engineering:rule-1",
   "policy_rule": "engineering:rule-1",
   "hostname": "vpn-server-01",
-  "version": "0.1.3"
+  "version": "0.4.0",
+  "seq": 1042,
+  "prev_hash": "5f0c…(64 hex digits)…9a1e"
 }
 ```
+
+`seq` and `prev_hash` chain the records: `prev_hash` is the SHA-256 of the
+previous record's line. `dybervpn audit verify [--rotated] <file>` checks the
+chain and names the first edited, deleted, inserted or reordered record. See
+[enterprise-features.md](enterprise-features.md#hash-chain-tamper-evidence)
+for restarts, rotation and the limits of a keyless chain.
 
 ### Compliance Mapping
 

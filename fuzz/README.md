@@ -20,9 +20,9 @@ Network-facing targets come first.
 | `pq_kem_dsa` | ML-KEM encapsulation keys and ciphertexts, ML-DSA signatures and public keys, broker connector authentication, ML-DSA secret keys from config | peers (keys, signatures); config |
 | `daemon_udp` | A server `Daemon` without a TUN device (loopback UDP, policy on or off, PSK) driven by two real clients and a stranger: data, raw datagrams, handshakes, replays, roaming, timers | anyone who can send UDP; peers |
 | `broker_datagram` | `Broker::process_datagram` with two clients and a connector that registers over the real TCP control plane | anyone who can send UDP; peers |
-| `broker_control` | NDJSON lines into a running broker's TCP control listener (one broker per mode); `@TS@` and `@SIG@` in the input become a fresh timestamp and a valid connector signature | anyone who can reach the control port |
-| `connector_control` | Broker replies (RegisterAck, heartbeats, garbage) into a connector's control client | a broker, or whoever sits on the path |
-| `control_message` | `ControlMessage` JSON parsing, round-trip and the registration auth message | (shared by the two above) |
+| `broker_control` | NDJSON lines into a running broker's TCP control listener (one broker per mode), control protocol v2; if the input contains `@NONCE@` or `@SIG@` the harness first sends `Hello` and reads the `Challenge`, then `@TS@`, `@NONCE@` and `@SIG@` become a fresh timestamp, that challenge nonce and a valid connector signature over the Register line | anyone who can reach the control port |
+| `connector_control` | Broker replies (Challenge, RegisterAck, heartbeats, garbage, an early close) into a connector's control client | a broker, or whoever sits on the path |
+| `control_message` | `ControlMessage` JSON parsing, round-trip and the registration signing message | (shared by the two above) |
 | `enrollment_request` | Raw HTTP requests into the enrollment server's request handler for classic, hybrid, pq-only and CRL-enabled servers; a successful enrollment must leave a valid server config and return a valid client config | anyone who can reach the enrollment port (most paths need the token) |
 | `config_toml` | `dybervpn_protocol::Config` from TOML (parse, validate, re-serialize) and a live daemon config reload | local config |
 | `broker_config` | Broker TOML: parse, `from_section`, all validations including ML-DSA key loading | local config |

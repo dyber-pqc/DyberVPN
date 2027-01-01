@@ -257,8 +257,8 @@ tunnel_case() {
     local d=$CASE_DIR srv_mldsa="" cli_mldsa=""
 
     # Both sides get keys of the stronger mode: a pq-only server needs the
-    # client's ML-KEM and ML-DSA public keys even when the client is
-    # configured for a weaker mode (that is the downgrade attempt).
+    # client's ML-DSA public key even when the client is configured for a
+    # weaker mode (that is the downgrade attempt).
     keymode=$(strongest "$srv_mode" "$cli_mode")
     keygen "$d" server "$keymode"
     keygen "$d" client "$keymode"

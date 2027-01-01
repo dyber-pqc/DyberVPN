@@ -19,6 +19,12 @@
 # When a certificate secret is configured, the produced installers are
 # verified and the job fails if they are not signed. When it is absent, the
 # release notes say that the installers for that platform are UNSIGNED.
+#
+# The Dyber, Inc. EV certificate lives on a YubiKey and cannot be exported, so
+# WINDOWS_CERTIFICATE is not set for this repository. After this workflow
+# finishes, a maintainer runs scripts/build-desktop-windows.ps1 -Tag vX.Y.Z on
+# the machine with the YubiKey; it replaces the Windows installers with signed
+# ones and updates SHA256SUMS-desktop.txt and the notes (docs/releasing.md).
 # No build caches are restored here (cache-poisoning hardening).
 
 name: Desktop Release

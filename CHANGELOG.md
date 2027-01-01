@@ -7,25 +7,173 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+This release closes the open findings of the December 2026 security audit
+(docs/security-audit-2026-12.md). It changes the wire protocol and several
+defaults, so read "Upgrading from 0.3" first.
+
+### Upgrading from 0.3
+
+- **Upgrade every node together.** pq-only handshakes, and connector
+  registration with the Broker, do not work between 0.3 and 0.4. The logs say
+  the other side may be running an older DyberVPN.
+- **pq-only is the default mode.** A config without a `mode` line now needs
+  ML-DSA keys (`dybervpn genkey -m pqonly`) or `mode = "hybrid"`; it fails to
+  load with a message saying so. The same applies to the Broker, which also
+  needs an `mldsa_public_key` on every `[[broker.authorized_client]]` and
+  `[[broker.authorized_connector]]` in pq-only mode.
+- **Servers no longer route by default.** Without `[interface] forwarding =
+  true`, a server only accepts traffic addressed to itself and leaves
+  `net.ipv4.ip_forward` alone. Set it on servers that connect clients to each
+  other or to a LAN, or that act as a full-tunnel gateway. A full-tunnel
+  gateway also needs a masquerade (NAT) rule, which DyberVPN does not add;
+  docs/configuration.md has nftables, iptables and firewalld examples.
+- **The enrollment API needs TLS on a network.** `dybervpn up` refuses to serve
+  it as plaintext HTTP on a non-loopback address. Set `[enrollment] tls_cert`
+  and `tls_key`, put it behind a TLS proxy on a loopback address, or opt into
+  cleartext with `insecure = true` / `--insecure`.
+- **Keys published in this repository's git history are refused.** Replace any
+  deployed key that came from commits 067e0ee, 4d6c2c5, e8bdb1a or 6598606.
+- **The Broker expires keys after 720 hours** (`[broker] key_max_age_hours`,
+  0 disables), like the tunnel daemon.
+- `dybervpn genkey` and `init` no longer print an Ed25519 key pair; no mode
+  ever used it.
+- **Static ML-KEM keys are gone** (CRYPTO-9). Hybrid and pq-only handshakes
+  have always generated a fresh ML-KEM-768 key pair per handshake, so
+  `pq_private_key`, `pq_public_key`, `broker_pq_public_key` and `[broker]
+  pq_private_key` were never used. 0.4 no longer generates or needs them.
+  Configs that still have them load; `up`, `check`, `connect` and reload log
+  one warning naming the lines you can delete. A 0.3 node cannot be
+  configured for a 0.4 peer (0.3 requires the peer's `pq_public_key`), and
+  enrollment between 0.3 and 0.4 fails, which is one more reason to upgrade
+  every node together.
+
+### Security
+
+- ML-DSA-65 signatures are bound to their purpose with FIPS 204 context
+  strings (`dybervpn/v2/handshake-init`, `dybervpn/v2/handshake-resp`,
+  `dybervpn/v2/connector-register`, `dybervpn/v2/key-check`), so a signature
+  made for one purpose never verifies for another (CRYPTO-6). Release and
+  `dybervpn sign` signatures keep the empty context, so 0.3 release signatures
+  still verify.
+- Secret keys and intermediate secrets are wiped from memory when no longer
+  needed: X25519, ML-DSA and ML-KEM secret keys, shared secrets, Noise chaining
+  keys, preshared keys and the data-plane ChaCha20-Poly1305 keys (CRYPTO-8).
+  There is no per-packet cost.
+- Connector registration can no longer be replayed (BRK-2). The Broker sends a
+  single-use 32-byte challenge on each control connection, and the
+  connector's ML-DSA signature covers it together with every registration
+  field (control protocol v2).
+- The Broker drops packets from and to a revoked, suspended or expired key from
+  the first packet after the revocation state changes, and checks the CRL file
+  every 5 seconds (BRK-8).
+- The audit log is tamper-evident (TUN-12). Records are hash-chained (`seq`,
+  `prev_hash`) across restarts and log rotation, and `dybervpn audit verify`
+  names the first edited, deleted, inserted or reordered record.
+- The enrollment API serves HTTPS itself (rustls), so enrollment tokens and
+  issued configs no longer need a separate proxy to be protected.
+- IP forwarding is opt-in (TUN-17); see "Upgrading from 0.3".
+- The daemon, `dybervpn broker`, `dybervpn check` and the enrollment API refuse
+  the keys that were published in the project's git history (CICD-5).
+- The desktop app's kill switch, DNS leak protection, always-on and lockdown
+  settings are enforced (DESK-1). Before, they were saved but did nothing.
+  The CLI enforces them through the OS firewall: an nftables table on Linux,
+  Windows Filtering Platform filters on Windows and a pf anchor on macOS. A
+  tunnel is shown as connected only once the CLI confirms every requested
+  protection. A tunnel that crashes keeps blocking (fail closed) until it
+  reconnects or is disconnected. See docs/network-protection.md.
+- Desktop app on Linux: update zbus 5.19.2 to 5.19.3 for
+  [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752), a
+  deadlock that can stop a D-Bus service from answering calls. As in 0.3.1,
+  only the Linux build includes zbus, to keep a single instance of the app
+  running.
+
+### Added
+
+- `dybervpn audit verify [--rotated] [--json] <FILE>...`.
+- `[enrollment] tls_cert`, `tls_key` and `insecure`; `dybervpn up --insecure`.
+- `[interface] forwarding`.
+- `[broker] key_max_age_hours`.
+- Network protection for client tunnels: `dybervpn up --kill-switch
+  --dns-leak-protection --allow-lan`, the matching `[protection]` config
+  section, and `dybervpn lockdown enable|disable|status|restore`, which blocks
+  all traffic outside DyberVPN tunnels even with no tunnel connected, across
+  reboots. `dybervpn up` prints a `DYBERVPN_READY` line listing the
+  protections in force.
+- Routes for `allowed_ips` are installed on Windows (IP Helper API) and macOS
+  (`route`) as well as Linux, and removed when a peer is removed or revoked and
+  on a clean shutdown. Only routes DyberVPN added are ever removed.
+- Full tunnel works (`allowed_ips = "0.0.0.0/0, ::/0"`). The default route is
+  installed as two half routes, so the existing default route is left alone,
+  and each VPN server endpoint gets a host route via the previous next hop so
+  the encrypted traffic does not loop into the tunnel. That bypass route
+  follows a roaming endpoint and is put back if it disappears. Bypass routes
+  left by a crashed daemon are removed by the next `dybervpn up` or by
+  `dybervpn down`. The kill switch works with full tunnel.
+- Desktop: an Allow LAN setting; always-on reconnects a dropped tunnel with
+  backoff, connects the last-used tunnel at launch and, on Windows, starts the
+  app at sign-in; protections left by a crashed tunnel are listed in Settings
+  with a button to remove them.
+- `"pq-only"` is accepted as a spelling of `"pqonly"`.
+- Windows installers can be Authenticode-signed with an EV certificate on a
+  YubiKey: `scripts/windows-sign.ps1` and `scripts/build-desktop-windows.ps1`.
+  The release process is in docs/releasing.md.
+
+### Changed
+
+- `dybervpn genkey`, `init` and `enroll` produce pq-only configurations, and
+  the example configs are pq-only. The desktop app defaults to pq-only too, and
+  its peer details show the peer's ML-DSA key.
+- Enrollment API: a `pq_public_key` in the request is ignored (0.3 clients
+  still send it), and the response no longer has `server_pq_public_key`.
+- Connector control protocol v2: `Register` no longer carries
+  `pq_public_key`. A Broker ignores the field from a 0.3 connector.
+- The NIST ACVP runner sends ML-DSA vectors with non-empty contexts through
+  DyberVPN's own crypto backend as well.
+- Documentation no longer says that classic and hybrid mode authenticate with
+  Ed25519 (they use X25519 static keys) or that the handshake KDF is
+  HKDF-SHA256 (it is HMAC-BLAKE2s).
+- Dependency updates, including thiserror 2, toml 1, nix 0.31, socket2 0.6,
+  axum 0.8, prometheus-client 0.26, dashmap 6, etherparse 0.21 and base64
+  0.23. Base64 input is still accepted with or without `=` padding, as before.
+
 ### Fixed
 
 - Metrics: counters were exported with a doubled suffix, for example
   `dybervpn_handshakes_total_total`. They are now exported under the names in
   docs/deployment.md (`dybervpn_handshakes_total`, `dybervpn_bytes_sent_total`
   and so on). Update dashboards or alerts that used the doubled names.
+- `dybervpn init` wrote `allowed_ips` as a list, which the config parser
+  rejected.
+- `dybervpn status` always said `mode: hybrid`. It now shows the mode the
+  tunnel was started with, or `unknown` for a tunnel started by 0.3.
+- macOS: the tunnel's utun name is read from the kernel instead of computed,
+  which went wrong for unit 0.
+- CI runs the network-protection and full-tunnel tests in Docker, and the
+  unit tests on Windows and macOS as well as Linux.
+- The fuzz workflow's `cargo fetch --locked` failed because `fuzz/Cargo.lock`
+  lacked the rustls packages.
 
-### Changed
+### Known limitations
 
-- Dependency updates, including thiserror 2, toml 1, nix 0.31, socket2 0.6,
-  axum 0.8, prometheus-client 0.26, dashmap 6, etherparse 0.21 and base64
-  0.23. Base64 input is still accepted with or without `=` padding, as before.
+- The kill switch, DNS leak protection, lockdown and routes are tested end to
+  end on Linux only. On Windows (WFP, IP Helper, netsh) and macOS (pf, route,
+  networksetup) the generated rules and commands are unit-tested, but they
+  have not yet been run against a live tunnel. Test them on your own systems
+  before relying on them.
+- DNS leak protection blocks plain DNS (port 53) only, not DNS over HTTPS or
+  TLS. The tunnel carries IPv4 only: with `::/0` IPv6 is sent into the tunnel
+  and dropped, so it does not leak but does not work either.
+- Broker clients without `allowed_ips` can claim up to 16 tunnel addresses
+  (audit BRK-4, partly fixed).
+- Not FIPS 140-3 validated; not CNSA 2.0 compliant. No independent third-party
+  audit yet.
 
 ### Planned
 
 - QUAC 100 hardware acceleration
 - FIPS 140-3 validated crypto module
-- macOS client support
-- Windows client support (TAP adapter)
 - iOS/Android mobile clients
 - Enterprise fleet management
 - Certificate-based authentication

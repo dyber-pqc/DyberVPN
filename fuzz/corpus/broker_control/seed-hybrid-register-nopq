@@ -1,2 +1,2 @@
-{"type":"Register","public_key":"Do56FYUnPfLLL12z5X89St/VG0pzfiXoNqhbNv/o1Bk=","advertised_routes":["172.16.5.0/24"],"service_name":"legacy-app","timestamp":@TS@}
+{"type":"Register","public_key":"Do56FYUnPfLLL12z5X89St/VG0pzfiXoNqhbNv/o1Bk=","advertised_routes":["172.16.5.0/24"],"service_name":"legacy-app","timestamp":@TS@,"nonce":"@NONCE@"}
 {"type":"Heartbeat","timestamp":@TS@}

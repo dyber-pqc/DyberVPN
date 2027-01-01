@@ -244,9 +244,59 @@ Every line in the audit log is a JSON object:
   "message": "Policy DENY: 10.200.200.2 -> 10.100.50.5:22/TCP rule=engineering:rule-1",
   "policy_rule": "engineering:rule-1",
   "hostname": "vpn-server-01",
-  "version": "0.1.4"
+  "version": "0.4.0",
+  "seq": 1042,
+  "prev_hash": "5f0c…(64 hex digits)…9a1e"
 }
 ```
+
+`seq` and `prev_hash` form the hash chain described below; older readers
+can ignore them.
+
+### Hash Chain (Tamper Evidence)
+
+Since v0.4 every record carries two extra fields:
+
+- `seq` — a sequence number that increases by one per record, across
+  restarts and rotation;
+- `prev_hash` — the SHA-256 (lowercase hex) of the exact bytes of the previous
+  record's line, without the newline. The first record of a new log links to
+  the genesis value, 64 zeros.
+
+Editing a record changes its hash, so the next record no longer links to it.
+Deleting, inserting or reordering records breaks the links or the sequence
+numbers. Check a log with:
+
+```bash
+# The current file only
+dybervpn audit verify /var/log/dybervpn/audit.jsonl
+
+# The current file and its rotated predecessors (audit.jsonl.N … .1)
+dybervpn audit verify --rotated /var/log/dybervpn/audit.jsonl
+
+# Explicit files, oldest first; --json prints a machine-readable report
+dybervpn audit verify --json audit.jsonl.2 audit.jsonl.1 audit.jsonl
+```
+
+The command exits non-zero and names the first broken record (file, line,
+`seq` and the reason). On success it prints the head of the chain (the last
+`seq` and its SHA-256).
+
+How the chain survives normal operation:
+
+| Situation | What the log shows |
+|-----------|--------------------|
+| Restart | The chain continues from the last record in the file. |
+| Crash mid-write (truncated or corrupt tail) | On the next start an `audit_chain_restarted` record links to the last valid record and declares the size and SHA-256 of the skipped bytes, so they cannot be changed later. `audit verify` notes it. |
+| Rotation | The new file starts with an `audit_log_rotated` record that links to the last record of the rotated file. Verifying the current file alone notes that link as unchecked. |
+| Log from an older version | An `audit_chain_restarted` record starts a new chain after the old records; `audit verify` reports them as not covered. |
+| Other writers (`revoke-key`, `suspend-key`, …) | Every append takes an exclusive lock on `<log>.lock` and continues the chain from the file, so the daemon and the CLI extend one chain. |
+
+**Limits.** The chain has no secret key: someone who can rewrite the whole
+file can recompute every hash, and records removed from the very end of the
+log leave no trace. Forward the records off the host (see SIEM Integration
+below), or keep the head hash that `audit verify` prints somewhere the server
+cannot write, and compare it later.
 
 ### Event Categories
 
@@ -269,6 +319,7 @@ Automatic rotation prevents unbounded disk usage:
 - Previous `.1` becomes `.2`, etc.
 - Files beyond `rotate_count` are deleted
 - Rotation is atomic — no events are lost during rotation
+- The hash chain continues into the new file (see Hash Chain above)
 
 ### SIEM Integration
 

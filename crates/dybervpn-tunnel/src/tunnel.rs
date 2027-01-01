@@ -66,7 +66,10 @@ pub(crate) fn load_mldsa_keypair(config: &TunnelConfig) -> TunnelResult<Option<M
             if pq_only {
                 // Prove the key can sign before we rely on it for every handshake.
                 keypair
-                    .sign(b"DyberVPN ML-DSA key self-check")
+                    .sign(
+                        b"DyberVPN ML-DSA key self-check",
+                        dybervpn_protocol::mldsa_context::KEY_CHECK,
+                    )
                     .map_err(|e| {
                         TunnelError::Config(format!("ML-DSA private key cannot sign: {}", e))
                     })?;
@@ -333,14 +336,12 @@ mod tests {
         let own = MlDsaKeyPair::generate().expect("ML-DSA keygen");
         let peer = MlDsaKeyPair::generate().expect("ML-DSA keygen");
         let peer_sk = StaticSecret::random_from_rng(OsRng);
-        let mut peer_cfg = PeerConfig::new(PublicKey::from(&peer_sk).to_bytes())
-            .with_pq_public_key(vec![0xCD; 1184]);
+        let mut peer_cfg = PeerConfig::new(PublicKey::from(&peer_sk).to_bytes());
         if with_peer_mldsa {
             peer_cfg = peer_cfg.with_mldsa_public_key(peer.public_key.as_bytes().to_vec());
         }
         TunnelConfig::new("t", StaticSecret::random_from_rng(OsRng).to_bytes())
             .with_mode(OperatingMode::PqOnly)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_mldsa_private_key(own.secret_key.as_bytes().to_vec())
             .with_peer(peer_cfg)
     }

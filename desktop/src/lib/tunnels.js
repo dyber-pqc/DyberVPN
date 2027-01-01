@@ -12,7 +12,8 @@ export function tunnelFromConfig(config, path, overrides = {}) {
     id: `tunnel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: file.replace(/\.toml$/i, "") || config?.name || "Imported",
     endpoint: config?.endpoint || "—",
-    mode: config?.mode || "hybrid",
+    // A config without `mode` is pq-only since v0.4.
+    mode: config?.mode || "pqonly",
     address: config?.address || null,
     interfaceName: config?.name || null,
     status: "disconnected",

@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"
@@ -37,8 +37,10 @@ description = "Post-quantum VPN with ML-KEM-768 and ML-DSA-65 - WireGuard compat
 
 [workspace.dependencies]
 # Classical Cryptography
-x25519-dalek = { version = "2.0.1", features = ["reusable_secrets", "static_secrets"] }
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+# `zeroize` (on by default in both, named so it cannot be dropped silently)
+# wipes X25519 and Ed25519 secrets on drop (audit CRYPTO-8).
+x25519-dalek = { version = "2.0.1", features = ["reusable_secrets", "static_secrets", "zeroize"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 
 # Symmetric Crypto & AEAD
@@ -97,9 +99,10 @@ zeroize = { version = "1.7", features = ["derive"] }
 
 # Post-Quantum Cryptography
 # `deterministic` exposes the seeded KeyGen/Encaps entry points that the
-# NIST ACVP known-answer tests and the power-on self-tests need.
-ml-kem = { version = "0.2", features = ["deterministic"] }  # NIST FIPS 203 - ML-KEM-768
-ml-dsa = "0.1.0-rc.7"  # NIST FIPS 204 - ML-DSA-65
+# NIST ACVP known-answer tests and the power-on self-tests need. `zeroize`
+# wipes ML-KEM decapsulation keys and ML-DSA signing keys on drop (CRYPTO-8).
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }  # NIST FIPS 203 - ML-KEM-768
+ml-dsa = { version = "0.1.0-rc.7", features = ["zeroize"] }  # NIST FIPS 204 - ML-DSA-65
 
 [profile.release]
 lto = true

@@ -243,6 +243,7 @@ dependencies = [
  "tracing-subscriber",
  "untrusted",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -669,7 +670,7 @@ checksum = "4c3cf4824e2d5f025c7b531afcb2325364084a16806f6d47fbc1f5fbd9960590"
 
 [[package]]
 name = "dybervpn-broker"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -695,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -722,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-metrics"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -737,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-protocol"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64",
  "blake2",
@@ -763,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-tunnel"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -774,14 +775,17 @@ dependencies = [
  "humantime",
  "libc",
  "rand_core 0.6.4",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "thiserror 2.0.24",
  "tokio",
  "tokio-test",
  "toml",
  "tracing",
+ "windows-sys 0.61.2",
  "wintun",
  "x25519-dalek",
 ]
@@ -1054,6 +1058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1b229d73f5803b562cc26e4da0396c8610a4ee209f4fac8fa4f8d709166dc45"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -1368,6 +1373,7 @@ dependencies = [
  "rand_core 0.10.0",
  "sha3 0.11.0-rc.7",
  "signature 3.0.0-rc.10",
+ "zeroize",
 ]
 
 [[package]]
@@ -1380,6 +1386,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3 0.10.8",
+ "zeroize",
 ]
 
 [[package]]
@@ -1396,6 +1403,7 @@ checksum = "6dfecc750073acc09af2f8899b2342d520d570392ba1c3aed53eeb0d84ca4103"
 dependencies = [
  "hybrid-array 0.4.7",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]

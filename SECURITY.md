@@ -76,10 +76,10 @@ DyberVPN is designed to protect against:
 | Purpose | Algorithm | Standard | Security Level |
 |---------|-----------|----------|----------------|
 | Key Exchange | ML-KEM-768 + X25519 | FIPS 203 | NIST Level 3 |
-| Authentication (hybrid) | Ed25519 | RFC 8032 | 128-bit |
+| Authentication (classic, hybrid) | X25519 static keys (Noise_IK) | RFC 7748 | 128-bit |
 | Authentication (pqonly) | ML-DSA-65 | FIPS 204 | NIST Level 3 |
 | Symmetric Encryption | ChaCha20-Poly1305 | RFC 8439 | 256-bit |
-| Key Derivation | HKDF-SHA256 | RFC 5869 | 256-bit |
+| Key Derivation | HMAC-BLAKE2s (Noise / WireGuard KDF) | RFC 7693 | 256-bit |
 | Hashing | BLAKE2s | RFC 7693 | 256-bit |
 
 ### Security Properties

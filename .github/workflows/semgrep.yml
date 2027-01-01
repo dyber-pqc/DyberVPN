@@ -49,5 +49,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # enroll-test-key.pem is the throwaway TLS key the enrollment tests
+      # serve with; it protects nothing and is excluded by name so that any
+      # other private key committed anywhere still fails this job.
       - name: Run Semgrep (local rules)
-        run: semgrep scan --config auto --error --exclude='boringtun/' .
+        run: semgrep scan --config auto --error --exclude='boringtun/' --exclude='crates/dybervpn-tunnel/testdata/enroll-test-key.pem' .

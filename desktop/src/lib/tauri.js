@@ -44,8 +44,36 @@ export async function invoke(cmd, args = {}) {
   if (cmd === "import_config") {
     return { name: args.path?.split(/[\\/]/).pop()?.replace(".toml", "") || "Imported", endpoint: "10.200.200.1:51820", mode: "hybrid" };
   }
-  if (cmd === "connect_tunnel") { await new Promise(r => setTimeout(r, 1800)); return null; }
+  if (cmd === "connect_tunnel") {
+    // Demo: echo the requested protections the way `dybervpn up` reports them.
+    // Nothing is enforced in a browser.
+    await new Promise(r => setTimeout(r, 1800));
+    const p = args.protection || {};
+    const lockdown = !!window._demoLockdown?.enabled;
+    return {
+      interface: "dvpn0", os_interface: "dvpn0",
+      kill_switch: !!p.killSwitch, dns_leak_protection: !!p.dnsLeakProtection,
+      allow_lan: !!(p.killSwitch && p.allowLan), lockdown,
+      blocking: !!p.killSwitch || lockdown,
+      dns_servers: p.dnsLeakProtection ? ["10.200.200.1"] : [],
+    };
+  }
   if (cmd === "disconnect_tunnel") { await new Promise(r => setTimeout(r, 500)); return null; }
+  if (cmd === "get_lockdown_status" || cmd === "set_lockdown") {
+    if (cmd === "set_lockdown") {
+      await new Promise(r => setTimeout(r, 400));
+      window._demoLockdown = { enabled: !!args.enabled, allowLan: !!args.allowLan };
+    }
+    const l = window._demoLockdown || {};
+    return {
+      enabled: !!l.enabled, allow_lan: !!(l.enabled && l.allowLan), survives_reboot: !!l.enabled,
+      persistence: l.enabled ? "demo mode: nothing is enforced in a browser" : "",
+      firewall_active: false, blocking: false, tunnels: [],
+    };
+  }
+  if (cmd === "release_protection") return null;
+  if (cmd === "get_start_at_login") return !!window._demoStartAtLogin;
+  if (cmd === "set_start_at_login") { window._demoStartAtLogin = !!args.enabled; return !!args.enabled; }
   if (cmd === "generate_keys") {
     await new Promise(r => setTimeout(r, 600));
     const b64 = (len) => {
@@ -54,13 +82,11 @@ export async function invoke(cmd, args = {}) {
       return s + "=";
     };
     // Mirrors the real `dybervpn genkey -m <mode>` TOML output.
-    const mode = args.mode || "hybrid";
+    // No ML-KEM or Ed25519 keys: since v0.4 hybrid and pq-only generate a fresh
+    // ML-KEM key pair per handshake, and pq-only authenticates with ML-DSA.
+    const mode = args.mode || "pqonly";
     let out = `# DyberVPN Key Pair\n# Mode: ${mode}\n# Generated: ${new Date().toISOString()}\n\n[interface]\n`;
-    out += `private_key = "${b64(43)}"\n# public_key = "${b64(43)}"\n\n`;
-    out += `# Signing Keys\nsigning_private_key = "${b64(43)}"\n# signing_public_key = "${b64(43)}"\n`;
-    if (mode === "hybrid" || mode === "pqonly") {
-      out += `\n# Post-Quantum Keys (ML-KEM-768)\npq_private_key = "${b64(86)}"\n# pq_public_key = "${b64(86)}"\n`;
-    }
+    out += `mode = "${mode}"\nprivate_key = "${b64(43)}"\n# public_key = "${b64(43)}"\n`;
     if (mode === "pqonly") {
       out += `\n# Post-Quantum Signing Keys (ML-DSA-65)\nmldsa_private_key = "${b64(120)}"\n# mldsa_public_key = "${b64(86)}"\n`;
     }
@@ -84,7 +110,7 @@ export async function invoke(cmd, args = {}) {
     return [{
       index: 0,
       public_key: "aB3x9kQw2mN7pL4jR8vY5tHs6wE1dFg0",
-      pq_public_key: "7Fj2kL9mNx4pQr5tBv8wAy3zCd6eGh0i",
+      mldsa_public_key: "7Fj2kL9mNx4pQr5tBv8wAy3zCd6eGh0i",
       allowed_ips: "10.200.200.0/24",
       endpoint: "10.200.200.1:51820",
       keepalive: 25,

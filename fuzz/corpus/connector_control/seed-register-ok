@@ -1,3 +1,4 @@
-{"type":"RegisterAck","success":true}
+{"type":"Challenge","protocol_version":2,"nonce":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}
+{"type":"RegisterAck","success":true}
 {"type":"Heartbeat","timestamp":1767225600}
 {"type":"HeartbeatAck","timestamp":1767225600}

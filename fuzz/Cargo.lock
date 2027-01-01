@@ -110,6 +110,7 @@ dependencies = [
  "tracing",
  "untrusted",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -353,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-broker"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -398,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-protocol"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "base64 0.23.1",
  "blake2",
@@ -423,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "dybervpn-tunnel"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "boringtun",
@@ -433,13 +434,16 @@ dependencies = [
  "hostname",
  "humantime",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "thiserror 2.0.28",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "windows-sys 0.61.2",
  "wintun",
  "x25519-dalek",
 ]
@@ -622,6 +626,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1b229d73f5803b562cc26e4da0396c8610a4ee209f4fac8fa4f8d709166dc45"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -825,6 +830,7 @@ dependencies = [
  "rand_core 0.10.0",
  "sha3 0.11.0-rc.7",
  "signature 3.0.0-rc.10",
+ "zeroize",
 ]
 
 [[package]]
@@ -837,6 +843,7 @@ dependencies = [
  "kem",
  "rand_core 0.6.4",
  "sha3 0.10.8",
+ "zeroize",
 ]
 
 [[package]]
@@ -847,6 +854,7 @@ checksum = "6dfecc750073acc09af2f8899b2342d520d570392ba1c3aed53eeb0d84ca4103"
 dependencies = [
  "hybrid-array 0.4.7",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -1032,6 +1040,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+dependencies = [
+ "log",
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.103.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "untrusted",
 ]
 
 [[package]]

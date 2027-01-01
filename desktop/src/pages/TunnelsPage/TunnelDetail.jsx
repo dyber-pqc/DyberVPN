@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { invoke, isTauri } from "../../lib/tauri";
 import { ShieldIcon } from "../../components/ShieldIcon";
+import { protectionBadges } from "../../lib/protection";
 import styles from "./TunnelDetail.module.css";
 
 export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnection, settings, uptime, traffic, logs, setLogs }) {
@@ -48,6 +49,16 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
     return <div className={styles.empty}>No tunnels configured. Import a config to get started.</div>;
   }
 
+  // Down but its kill switch / DNS lock holds, or always-on is reconnecting.
+  const held = !connecting && (tunnel.status === "blocked" || tunnel.status === "reconnecting");
+  const reconnecting = tunnel.status === "reconnecting";
+  const badges = (isConnected || held) ? protectionBadges(tunnel.protection) : [];
+  const statusLine = connecting ? "Performing PQ handshake\u2026"
+    : isConnected ? "Quantum-Secure Tunnel Active"
+    : reconnecting ? `Reconnecting\u2026 (attempt ${tunnel.reconnect?.attempt || 1}${tunnel.reconnect?.blocking ? ", traffic blocked meanwhile" : ""})`
+    : held ? "Tunnel down \u2014 traffic blocked until you reconnect or disconnect"
+    : "Not Connected";
+
   return (
     <div className={styles.panel}>
       {/* Connect button */}
@@ -68,14 +79,19 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
               <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><polygon points="6,3 20,12 6,21" fill="#9ca3af" /></svg>
             )}
             <span className={styles.connectLabel} style={{ color: connecting ? "#c4b5fd" : isConnected ? "#6ee7b7" : "#9ca3af" }}>
-              {connecting ? "HANDSHAKE" : isConnected ? "STOP" : "CONNECT"}
+              {connecting ? "HANDSHAKE" : isConnected ? "STOP" : held ? "DISCONNECT" : "CONNECT"}
             </span>
           </div>
         </div>
-        <div className={styles.statusText} style={{ color: connecting ? "#a78bfa" : isConnected ? "#34d399" : "#6b7280" }}>
+        <div className={styles.statusText} style={{ color: connecting ? "#a78bfa" : isConnected ? "#34d399" : held ? "#f59e0b" : "#6b7280" }}>
           <ShieldIcon connected={isConnected} size={22} />
-          {connecting ? "Performing PQ handshake\u2026" : isConnected ? "Quantum-Secure Tunnel Active" : "Not Connected"}
+          {statusLine}
         </div>
+        {badges.length > 0 && (
+          <div className={styles.protectionBadges} title="Protections confirmed by dybervpn for this tunnel">
+            {badges.map(b => <span key={b.id} className={styles.protectionBadge}>{b.label}</span>)}
+          </div>
+        )}
         <div className={styles.tunnelInfo}>
           {tunnel.name} {"\u2022"} {tunnel.endpoint} {"\u2022"} {String(tunnel.mode || "").toUpperCase()}
         </div>
@@ -181,7 +197,7 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
                   <div className={styles.peerGrid}>
                     {[
                       ["Public Key", truncKey(peer.public_key), true],
-                      ["PQ Public Key", peer.pq_public_key ? `ML-KEM-768: ${truncKey(peer.pq_public_key)}` : "\u2014", true],
+                      ["ML-DSA Public Key", peer.mldsa_public_key ? `ML-DSA-65: ${truncKey(peer.mldsa_public_key)}` : "\u2014", true],
                       ["Allowed IPs", peer.allowed_ips, false],
                       ["Latency", isConnected && peerLatency != null ? `${Math.round(peerLatency)} ms` : "\u2014", false],
                       ["Handshake Protocol", tunnel.mode === "classic" ? "Noise IK" : "Hybrid PQ Noise", false],
@@ -218,7 +234,6 @@ export function TunnelDetail({ tunnel, isConnected, connecting, onToggleConnecti
             <div>mode = <span className={styles.configString}>"{tunnel.mode}"</span></div>
             {tunnel.address && <div>address = <span className={styles.configString}>"{tunnel.address}"</span></div>}
             <div>private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>
-            {tunnel.mode !== "classic" && <div>pq_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
             {tunnel.mode === "pqonly" && <div>mldsa_private_key = <span className={styles.configSecret}>{"\u2022".repeat(22)}</span></div>}
             {(peers.length > 0 ? peers : [{ index: 0, endpoint: tunnel.endpoint }]).map(p => (
               <div key={p.index}>

@@ -1,15 +1,29 @@
 //! Control Plane — TCP server for Connector registration and heartbeat
 //!
 //! Connectors connect to the Broker via TCP and exchange NDJSON messages
-//! for registration, heartbeat, and graceful disconnect.
+//! for registration, heartbeat, and graceful disconnect, using control
+//! protocol version 2 (see [`dybervpn_tunnel::connector`]): `Hello` →
+//! `Challenge` → `Register` → `RegisterAck`, then heartbeats.
 //!
-//! Hardening (security audit BRK-2 / BRK-5):
+//! Hardening (security audit BRK-2 / BRK-5 / BRK-8):
+//! - every `Register` must answer a challenge: 32 random bytes from the OS
+//!   CSPRNG, issued on `Hello`, valid only on the connection that asked for
+//!   it, only once (any `Register` consumes it) and only for 10 seconds
+//!   (`CHALLENGE_LIFETIME`). The connector's ML-DSA signature covers the
+//!   domain tag, that nonce and every registration field, so a captured
+//!   `Register` cannot be replayed on another connection or a second time;
+//! - a version 1 `Register` (DyberVPN 0.3, no nonce) or a `Hello` for
+//!   another version is answered with a `RegisterAck` error that names the
+//!   version mismatch, and the connection is closed;
 //! - every connection gets a unique id; a registration is owned by the
 //!   connection that made it, and only that connection can update or tear it
 //!   down — a second connection cannot hijack or unregister a live connector;
 //! - line reads are bounded *while reading* (no unbounded buffering);
 //! - concurrent connections are capped globally and per source IP;
-//! - the first message must be a `Register`, within 10 seconds;
+//! - the first message must be `Hello` (or a `Register`, to report a
+//!   version mismatch), and registration must succeed within 10 seconds;
+//! - revoked, suspended and expired keys cannot register, and a heartbeat
+//!   from one ends its registration;
 //! - accept errors back off instead of hot-looping.
 
 use crate::config::validate_service_name;
@@ -18,11 +32,14 @@ use crate::peer::{BrokerPeer, PeerRole};
 use crate::state::BrokerState;
 
 use dashmap::DashMap;
-use dybervpn_tunnel::connector::ControlMessage;
+use dybervpn_tunnel::connector::{
+    ControlMessage, RegistrationFields, CHALLENGE_NONCE_LEN, CONTROL_PROTOCOL_VERSION,
+};
+use rand_core::{OsRng, RngCore};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
@@ -44,6 +61,9 @@ pub(crate) const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_CONTROL_CONNECTIONS: usize = 256;
 /// Maximum concurrent control connections from a single source IP (BRK-5).
 pub(crate) const MAX_CONTROL_CONNECTIONS_PER_IP: usize = 8;
+/// How long a registration challenge stays valid after it was issued
+/// (BRK-2). A connector answers within one round trip.
+pub(crate) const CHALLENGE_LIFETIME: Duration = Duration::from_secs(10);
 /// Back-off after an accept error (doubles up to the max).
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(50);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -205,6 +225,104 @@ struct RegisterRequest {
     advertised_routes: Vec<String>,
     service_name: String,
     timestamp: u64,
+    nonce: Option<String>,
+}
+
+/// A registration challenge issued on one control connection (BRK-2).
+///
+/// It lives in that connection's handler only, so it can never be answered
+/// on another connection; any `Register` takes it, so it is answered at most
+/// once; and it expires after [`CHALLENGE_LIFETIME`].
+pub(crate) struct IssuedChallenge {
+    nonce: [u8; CHALLENGE_NONCE_LEN],
+    issued_at: Instant,
+}
+
+impl IssuedChallenge {
+    /// A fresh challenge: 32 bytes from the operating system's CSPRNG.
+    pub(crate) fn new() -> Result<Self, BrokerError> {
+        let mut nonce = [0u8; CHALLENGE_NONCE_LEN];
+        OsRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(|e| BrokerError::Protocol(format!("no randomness for a challenge: {}", e)))?;
+        Ok(Self {
+            nonce,
+            issued_at: Instant::now(),
+        })
+    }
+
+    /// The `Challenge` message announcing this nonce.
+    fn message(&self) -> ControlMessage {
+        ControlMessage::Challenge {
+            protocol_version: CONTROL_PROTOCOL_VERSION,
+            nonce: dybervpn_protocol::b64::encode(self.nonce),
+        }
+    }
+
+    /// Check that `answer`, the nonce a `Register` carries, answers this
+    /// challenge in time, and return the nonce its signature must cover.
+    pub(crate) fn redeem(
+        self,
+        answer: &str,
+        now: Instant,
+    ) -> Result<[u8; CHALLENGE_NONCE_LEN], String> {
+        if now.saturating_duration_since(self.issued_at) > CHALLENGE_LIFETIME {
+            return Err(format!(
+                "registration challenge expired (valid for {} s): send Hello for a new one",
+                CHALLENGE_LIFETIME.as_secs()
+            ));
+        }
+        match dybervpn_protocol::b64::decode(answer) {
+            Ok(bytes) if bytes.as_slice() == self.nonce.as_slice() => Ok(self.nonce),
+            _ => Err(
+                "nonce does not match the registration challenge issued on this \
+                      connection"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// The `RegisterAck` error for a control protocol version 1 `Register`.
+fn v1_register_reason() -> String {
+    format!(
+        "control protocol version mismatch: this Register answers no challenge, so the \
+         connector speaks control protocol version 1 (DyberVPN 0.3 or older); this Broker \
+         (DyberVPN {}) requires version {} — upgrade the connector",
+        env!("CARGO_PKG_VERSION"),
+        CONTROL_PROTOCOL_VERSION
+    )
+}
+
+/// The `RegisterAck` error for a `Hello` naming another protocol version.
+fn hello_version_reason(version: u32) -> String {
+    format!(
+        "control protocol version mismatch: the connector speaks version {}, this Broker \
+         (DyberVPN {}) speaks version {} — run matching DyberVPN releases",
+        version,
+        env!("CARGO_PKG_VERSION"),
+        CONTROL_PROTOCOL_VERSION
+    )
+}
+
+/// The `RegisterAck` error for a `Register` with no outstanding challenge.
+const NO_CHALLENGE: &str = "no registration challenge is outstanding on this connection: \
+                            send Hello, then sign the Register over the Challenge nonce (each \
+                            nonce is valid once)";
+
+/// Validate a `Register`'s answer to the connection's challenge (BRK-2).
+fn check_challenge(
+    challenge: Option<IssuedChallenge>,
+    answer: Option<&str>,
+    now: Instant,
+) -> Result<[u8; CHALLENGE_NONCE_LEN], String> {
+    let Some(answer) = answer else {
+        return Err(v1_register_reason());
+    };
+    match challenge {
+        Some(c) => c.redeem(answer, now),
+        None => Err(NO_CHALLENGE.into()),
+    }
 }
 
 /// A rejected registration: (decoded key if any, reason)
@@ -222,6 +340,8 @@ async fn handle_connector(
     let mut line = Vec::with_capacity(1024);
 
     let mut registered_key: Option<[u8; 32]> = None;
+    // BRK-2: the challenge this connection may answer next, if any.
+    let mut challenge: Option<IssuedChallenge> = None;
     let register_deadline = tokio::time::Instant::now() + REGISTER_TIMEOUT;
 
     let result: Result<(), BrokerError> = async {
@@ -262,13 +382,27 @@ async fn handle_connector(
                 .map_err(|e| BrokerError::Protocol(format!("invalid JSON: {}", e)))?;
 
             match msg {
+                ControlMessage::Hello { protocol_version } => {
+                    if protocol_version != CONTROL_PROTOCOL_VERSION {
+                        let reason = hello_version_reason(protocol_version);
+                        tracing::warn!("Control connection #{} ({}): {}", conn_id, addr, reason);
+                        state.audit_registration(None, None, addr, false, &reason);
+                        send_register_ack(&mut writer, false, &reason).await?;
+                        return Ok(());
+                    }
+                    // A new Hello replaces any outstanding challenge.
+                    let issued = IssuedChallenge::new()?;
+                    send_message(&mut writer, &issued.message()).await?;
+                    challenge = Some(issued);
+                }
+
                 ControlMessage::Register {
                     public_key,
-                    pq_public_key: _,
                     mldsa_signature,
                     advertised_routes,
                     service_name,
                     timestamp,
+                    nonce,
                 } => {
                     let req = RegisterRequest {
                         public_key,
@@ -276,11 +410,17 @@ async fn handle_connector(
                         advertised_routes,
                         service_name,
                         timestamp,
+                        nonce,
                     };
                     let name = req.service_name.clone();
-                    match process_register(&state, conn_id, addr, registered_key, req) {
+                    // BRK-2: every Register uses up the outstanding challenge.
+                    let issued = challenge.take();
+                    match process_register(&state, conn_id, addr, registered_key, issued, req) {
                         Ok((pk, route_count)) => {
                             registered_key = Some(pk);
+                            // BRK-8: the key's age counts from its first
+                            // admission.
+                            state.note_key_admitted(&pk);
                             tracing::info!(
                                 "Connector {} registered on connection #{}: service={}, routes={}",
                                 hex::encode(&pk[..4]),
@@ -323,7 +463,7 @@ async fn handle_connector(
 
                 _ if registered_key.is_none() => {
                     tracing::warn!(
-                        "Control connection #{} ({}): first message must be Register — closing",
+                        "Control connection #{} ({}): must register first (Hello, then Register) — closing",
                         conn_id,
                         addr
                     );
@@ -332,34 +472,38 @@ async fn handle_connector(
 
                 ControlMessage::Heartbeat { timestamp } => {
                     // Only the owning connection's registration is touched. If
-                    // it has been reaped or evicted (e.g. revoked), close the
-                    // connection so the connector re-registers (or is refused).
+                    // it has been reaped or evicted, or its key is now
+                    // revoked or expired (BRK-8), close the connection so the
+                    // connector re-registers (or is refused).
+                    let mut blocked = false;
                     let alive = registered_key
                         .and_then(|k| {
                             state.peers.get_mut(&k).map(|mut p| {
-                                if p.role == PeerRole::Connector
-                                    && p.control_conn_id == Some(conn_id)
+                                if p.role != PeerRole::Connector
+                                    || p.control_conn_id != Some(conn_id)
                                 {
+                                    false
+                                } else if state.peer_is_blocked(&mut p) {
+                                    blocked = true;
+                                    false
+                                } else {
                                     p.touch();
                                     true
-                                } else {
-                                    false
                                 }
                             })
                         })
                         .unwrap_or(false);
                     if !alive {
-                        tracing::info!(
-                            "Control connection #{}: registration no longer active — closing",
-                            conn_id
-                        );
-                        let _ = send_message(
-                            &mut writer,
-                            &ControlMessage::Disconnect {
-                                reason: "registration no longer active".into(),
-                            },
-                        )
-                        .await;
+                        let mut reason = "registration no longer active".to_string();
+                        if let Some(key) = registered_key.filter(|_| blocked) {
+                            if let Some(why) = state.key_block_reason(&key) {
+                                state.evict_peer(&key, &why);
+                                reason = why;
+                            }
+                        }
+                        tracing::info!("Control connection #{}: {} — closing", conn_id, reason);
+                        let _ =
+                            send_message(&mut writer, &ControlMessage::Disconnect { reason }).await;
                         return Ok(());
                     }
                     send_message(&mut writer, &ControlMessage::HeartbeatAck { timestamp }).await?;
@@ -417,15 +561,23 @@ fn cleanup_owned_registration(state: &BrokerState, key: &[u8; 32], conn_id: u64)
 }
 
 /// Validate and commit a registration. Synchronous: no lock is held across an
-/// await. Returns the registered key and the number of accepted routes.
+/// await. `challenge` is the connection's outstanding challenge, which this
+/// call uses up. Returns the registered key and the number of accepted
+/// routes.
 fn process_register(
     state: &BrokerState,
     conn_id: u64,
     addr: SocketAddr,
     current: Option<[u8; 32]>,
+    challenge: Option<IssuedChallenge>,
     req: RegisterRequest,
 ) -> Result<([u8; 32], usize), RegisterRejection> {
     let config = &state.config;
+
+    // A version 1 Register is a version mismatch, whatever else is in it.
+    if req.nonce.is_none() {
+        return Err((None, v1_register_reason()));
+    }
 
     // Decode the Connector's public key
     let pk = match dybervpn_protocol::b64::decode(&req.public_key) {
@@ -437,6 +589,10 @@ fn process_register(
         _ => return Err((None, "public key must be 32 bytes of base64".into())),
     };
     let reject = |reason: &str| -> RegisterRejection { (Some(pk), reason.to_string()) };
+
+    // BRK-2: the Register must answer this connection's live challenge.
+    let nonce = check_challenge(challenge, req.nonce.as_deref(), Instant::now())
+        .map_err(|reason| reject(&reason))?;
 
     // BRK-2: a connection registers exactly one key.
     if let Some(cur) = current {
@@ -454,9 +610,9 @@ fn process_register(
         ));
     }
 
-    // Check revocation
-    if state.is_revoked(&pk) {
-        return Err(reject("key revoked"));
+    // BRK-8: revoked, suspended and expired keys cannot register.
+    if let Some(reason) = state.key_block_reason(&pk) {
+        return Err(reject(&reason));
     }
 
     // M9: bound the number of advertised routes to protect the registry (and
@@ -483,7 +639,8 @@ fn process_register(
     };
 
     // Verify the ML-DSA registration signature against the connector's
-    // pre-registered ML-DSA public key (security audit C3).
+    // pre-registered ML-DSA public key (security audit C3). It covers the
+    // domain tag, this connection's challenge nonce and every field (BRK-2).
     if let Some(ref mldsa_pk) = authz.mldsa_public_key {
         let sig_b64 = match req.mldsa_signature {
             Some(ref s) => s,
@@ -493,7 +650,14 @@ fn process_register(
             Ok(b) => b,
             Err(_) => return Err(reject("invalid signature base64")),
         };
-        match crate::auth::verify_mldsa_auth(mldsa_pk, &pk, req.timestamp, &sig_bytes) {
+        let fields = RegistrationFields {
+            nonce: &nonce,
+            public_key: &pk,
+            advertised_routes: &req.advertised_routes,
+            service_name: &req.service_name,
+            timestamp: req.timestamp,
+        };
+        match crate::auth::verify_registration(mldsa_pk, &fields, &sig_bytes) {
             Ok(true) => {}
             Ok(false) => return Err(reject("ML-DSA verification failed")),
             Err(e) => {
@@ -720,6 +884,38 @@ mod tests {
             read_bounded_line(&mut reader, &mut buf, 10).await.unwrap(),
             LineRead::Eof
         );
+    }
+
+    /// BRK-2: a challenge is redeemed only with its own nonce and only while
+    /// it is fresh; a version 1 Register (no nonce) is a version mismatch.
+    #[test]
+    fn challenge_redemption() {
+        let now = Instant::now();
+        let a = IssuedChallenge::new().unwrap();
+        let b = IssuedChallenge::new().unwrap();
+        assert_ne!(a.nonce, b.nonce, "fresh random nonces");
+        let a_nonce = dybervpn_protocol::b64::encode(a.nonce);
+        let b_nonce = dybervpn_protocol::b64::encode(b.nonce);
+
+        // Another connection's nonce does not redeem this challenge.
+        let err = b.redeem(&a_nonce, now).unwrap_err();
+        assert!(err.contains("does not match"), "{}", err);
+        // Its own does, within the lifetime.
+        assert_eq!(a.redeem(&a_nonce, now).unwrap().len(), CHALLENGE_NONCE_LEN);
+
+        // Expired.
+        let c = IssuedChallenge::new().unwrap();
+        let c_nonce = dybervpn_protocol::b64::encode(c.nonce);
+        let later = c.issued_at + CHALLENGE_LIFETIME + Duration::from_millis(1);
+        assert!(c.redeem(&c_nonce, later).unwrap_err().contains("expired"));
+
+        // No challenge outstanding (never issued, or already used).
+        let err = check_challenge(None, Some(&b_nonce), now).unwrap_err();
+        assert!(err.contains("no registration challenge"), "{}", err);
+        // No nonce at all: a version 1 connector.
+        let err = check_challenge(None, None, now).unwrap_err();
+        assert!(err.contains("version mismatch"), "{}", err);
+        assert!(err.contains("version 1"), "{}", err);
     }
 
     /// BRK-5: global and per-IP admission limits, released on drop.

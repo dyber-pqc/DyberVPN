@@ -12,6 +12,8 @@ Welcome to the DyberVPN documentation. This guide covers installation, configura
 6. [Deployment](deployment.md)
 7. [Troubleshooting](troubleshooting.md)
 8. [Architecture](architecture.md)
+9. [Verifying the Cryptography](verifying-cryptography.md)
+10. [Releasing](releasing.md) (maintainers)
 
 ## What is DyberVPN?
 
@@ -35,9 +37,9 @@ DyberVPN protects your data today against future quantum threats.
 
 | Mode | Key Exchange | Authentication | Use Case |
 |------|--------------|----------------|----------|
-| `hybrid` | ML-KEM-768 + X25519 | Ed25519 | Default - defense-in-depth |
-| `pqonly` | ML-KEM-768 + X25519 | ML-DSA-65 | Maximum quantum resistance |
-| `classic` | X25519 | Ed25519 | WireGuard compatibility |
+| `pqonly` | ML-KEM-768 + X25519 | ML-DSA-65 | Default since v0.4: post-quantum key exchange and authentication |
+| `hybrid` | ML-KEM-768 + X25519 | X25519 static keys | Peers without ML-DSA keys; no post-quantum authentication |
+| `classic` | X25519 | X25519 static keys | WireGuard compatibility |
 
 ## Quick Links
 

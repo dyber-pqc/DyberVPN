@@ -147,8 +147,9 @@ pub struct Daemon {
     connector_mode: bool,
     /// Connector agent for control plane (when in connector mode)
     connector_agent: Option<ConnectorAgent>,
-    /// Kernel routes installed for the peers' allowed IPs
-    installed_routes: HashSet<(IpAddr, u8)>,
+    /// Kernel routes installed for the peers' allowed IPs, and the endpoint
+    /// bypass routes of a full tunnel; removed when the daemon is dropped
+    installed_routes: crate::routes::RouteTable,
 
     // ── Enterprise subsystems ────────────────────────────────────────
     /// Access control policy engine
@@ -235,7 +236,7 @@ impl Daemon {
             is_server,
             connector_mode,
             connector_agent: None,
-            installed_routes: HashSet::new(),
+            installed_routes: crate::routes::RouteTable::new(),
             policy: PolicyEngine::disabled(),
             revocation: RevocationEngine::disabled(),
             audit: AuditLogger::disabled(),
@@ -365,9 +366,7 @@ impl Daemon {
             ),
         );
 
-        if self.is_server {
-            self.check_ip_forwarding();
-        }
+        self.log_forwarding_state();
 
         if self.connector_mode {
             // ── Connector mode: no TUN device, ephemeral UDP port ──
@@ -381,7 +380,6 @@ impl Daemon {
                 // Connector allows all IPs through the Broker (0.0.0.0/0)
                 broker_peer.allowed_ips = vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)];
                 broker_peer.persistent_keepalive = Some(25);
-                broker_peer.pq_public_key = connector_cfg.broker_pq_public_key.clone();
                 broker_peer.mldsa_public_key = connector_cfg.broker_mldsa_public_key.clone();
                 self.config.peers.push(broker_peer);
             }
@@ -463,6 +461,47 @@ impl Daemon {
         Ok(())
     }
 
+    /// Whether decrypted packets not addressed to this node are dropped:
+    /// a server (or any listening node) with `forwarding = false` (TUN-17).
+    fn routing_disabled(&self) -> bool {
+        !self.config.forwarding
+            && !self.connector_mode
+            && (self.is_server || self.config.listen_addr.port() != 0)
+    }
+
+    /// Log the routing state at startup; touch the IP-forwarding sysctl only
+    /// when the config asks for forwarding (TUN-17).
+    fn log_forwarding_state(&self) {
+        if self.config.forwarding {
+            if self.is_server {
+                self.check_ip_forwarding();
+            }
+            if !self.policy.is_enabled() {
+                tracing::warn!(
+                    "forwarding = true and no access policy: every client can reach every \
+                     other client and every network this host routes to. Restrict it with \
+                     an [access_control] policy."
+                );
+            }
+        } else if self.routing_disabled() {
+            tracing::info!(
+                "Routing is off (forwarding = false): client-to-client and client-to-LAN \
+                 traffic is dropped; clients reach only {}. Set forwarding = true in \
+                 [interface] to route.",
+                self.config.address
+            );
+            #[cfg(target_os = "linux")]
+            if let Ok(val) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward") {
+                if val.trim() == "1" {
+                    tracing::info!(
+                        "net.ipv4.ip_forward is enabled on this host (not by DyberVPN); \
+                         tunnel traffic is still not routed because forwarding = false"
+                    );
+                }
+            }
+        }
+    }
+
     fn check_ip_forwarding(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -487,8 +526,9 @@ impl Daemon {
     // ─── Routes ──────────────────────────────────────────────────────────
 
     /// Routes the active peers need: their allowed IPs, minus the tunnel's own
-    /// subnet (which the interface address already covers).
-    fn desired_routes(&self) -> HashSet<(IpAddr, u8)> {
+    /// subnet (which the interface address already covers). The route table
+    /// turns a default route into two halves (`0.0.0.0/1` + `128.0.0.0/1`).
+    fn desired_routes(&self) -> Vec<(IpAddr, u8)> {
         self.peers
             .values()
             .flat_map(|peer| peer.allowed_ips.iter().copied())
@@ -498,76 +538,30 @@ impl Daemon {
 
     /// Bring the kernel routes in line with the active peers: withdraw routes
     /// of removed or blocked peers and add routes of new ones (TUN-4/TUN-14).
+    /// Peer endpoints that the routes would capture (full tunnel) get a host
+    /// route outside the tunnel first. See [`crate::routes`].
     fn sync_routes(&mut self) {
-        let desired = self.desired_routes();
-
-        let stale: Vec<(IpAddr, u8)> = self
-            .installed_routes
-            .difference(&desired)
-            .copied()
-            .collect();
-        for route in stale {
-            self.route_command("del", route);
-            self.installed_routes.remove(&route);
-        }
-
-        let missing: Vec<(IpAddr, u8)> = desired
-            .difference(&self.installed_routes)
-            .copied()
-            .collect();
-        for route in missing {
-            if self.route_command("add", route) {
-                self.installed_routes.insert(route);
-            }
-        }
+        self.route_command(true);
     }
 
-    /// Run `ip route <action> <cidr> dev <tun>`. Returns true if this call
-    /// added the route (`add`), or if the route is gone (`del`). A route that
-    /// already existed is not counted as ours, so it is never withdrawn.
-    fn route_command(&self, action: &str, route: (IpAddr, u8)) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let device_name = match self.tun {
-                Some(ref tun) => tun.name().to_string(),
-                None => return false,
-            };
-            let cidr = format!("{}/{}", route.0, route.1);
-            let output = std::process::Command::new("ip")
-                .args(["route", action, &cidr, "dev", &device_name])
-                .output();
-            match output {
-                Ok(o) if o.status.success() => {
-                    tracing::info!("Route {}: {} via {}", action, cidr, device_name);
-                    true
-                }
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    match action {
-                        "add" if stderr.contains("File exists") => false,
-                        "del" if stderr.contains("No such process") => true,
-                        _ => {
-                            tracing::warn!(
-                                "Failed to {} route {}: {}",
-                                action,
-                                cidr,
-                                stderr.trim()
-                            );
-                            false
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to run ip route: {}", e);
-                    false
-                }
-            }
+    /// Hand the desired routes and the peers' current endpoints to the route
+    /// table. `force` after a peer change; otherwise this is the periodic
+    /// check (at most once a second) that moves the endpoint bypass routes
+    /// after roaming and puts back ones that vanished.
+    fn route_command(&mut self, force: bool) {
+        if !force && !self.installed_routes.due() {
+            return;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (action, route);
-            false
-        }
+        let Some(tun) = self.tun.as_ref().map(|t| t.name().to_string()) else {
+            return;
+        };
+        let desired = self.desired_routes();
+        let endpoints: Vec<IpAddr> = self
+            .peers
+            .values()
+            .filter_map(|peer| peer.endpoint.map(|ep| ep.ip()))
+            .collect();
+        self.installed_routes.sync(&tun, desired, endpoints, force);
     }
 
     #[allow(dead_code)]
@@ -1016,6 +1010,7 @@ impl Daemon {
     fn reload_from_str(&mut self, text: &str, out_buf: &mut [u8]) -> TunnelResult<ReloadSummary> {
         let proto: dybervpn_protocol::Config =
             toml::from_str(text).map_err(|e| TunnelError::Config(format!("parse: {}", e)))?;
+        dybervpn_protocol::config::warn_unused_static_mlkem_keys(text);
         let peers = self.validate_reload_config(&proto)?;
         let summary = self.apply_peer_config(peers, out_buf);
         tracing::info!(
@@ -1061,9 +1056,11 @@ impl Daemon {
         }
         if proto.interface.address != format!("{}/{}", self.config.address, self.config.netmask)
             || proto.interface.mtu != self.config.mtu
+            || proto.interface.forwarding != self.config.forwarding
         {
             tracing::warn!(
-                "Interface address/MTU changes are ignored until the daemon is restarted"
+                "Interface address/MTU/forwarding changes are ignored until the daemon is \
+                 restarted"
             );
         }
 
@@ -1657,6 +1654,25 @@ impl Daemon {
             return;
         }
 
+        // ── Routing off (TUN-17): only traffic addressed to this node ──
+        if dst_ip != self.config.address && self.routing_disabled() {
+            let peer_name = self.peers.get(key).and_then(|p| p.name.as_deref());
+            self.audit.log_policy_decision(
+                key,
+                peer_name,
+                src_ip,
+                dst_ip,
+                dst_port,
+                Some(proto),
+                false,
+                "forwarding-disabled",
+            );
+            if let Some(peer) = self.peers.get_mut(key) {
+                peer.policy_denied_packets += 1;
+            }
+            return;
+        }
+
         // ── Policy check on decrypted incoming traffic ──
         if self.policy.is_enabled() {
             let peer_name = self.peers.get(key).and_then(|p| p.name.as_deref());
@@ -1815,6 +1831,7 @@ impl Daemon {
 
     fn handle_timers(&mut self, out_buf: &mut [u8]) {
         let now = Instant::now();
+        self.route_command(false);
 
         // One rate limiter serves every peer; reset its counter once per
         // second (TUN-3). Peer tunnels do not reset a shared limiter.
@@ -2034,6 +2051,12 @@ impl Daemon {
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown)
     }
+
+    /// OS name of the TUN device once [`Daemon::init`] has created it (on
+    /// macOS the kernel picks the `utunN` name).
+    pub fn interface_name(&self) -> Option<&str> {
+        self.tun.as_ref().map(|t| t.name())
+    }
 }
 
 /// Fuzzing entry points (feature `fuzzing`, used by `fuzz/`; not a stable
@@ -2098,7 +2121,6 @@ impl Drop for Daemon {
 fn needs_rebuild(old: &PeerConfig, new: &PeerConfig) -> bool {
     old.preshared_key != new.preshared_key
         || old.persistent_keepalive != new.persistent_keepalive
-        || old.pq_public_key != new.pq_public_key
         || old.mldsa_public_key != new.mldsa_public_key
 }
 
@@ -2145,14 +2167,6 @@ fn peer_from_proto(peer: &dybervpn_protocol::config::PeerConfig) -> Result<PeerC
         .as_deref()
         .map(|k| decode_key32(k, "preshared_key"))
         .transpose()?;
-    let pq_public_key = peer
-        .pq_public_key
-        .as_deref()
-        .map(|k| {
-            dybervpn_protocol::b64::decode(k)
-                .map_err(|_| "pq_public_key is not valid base64".to_string())
-        })
-        .transpose()?;
     let mldsa_public_key = peer
         .mldsa_public_key
         .as_deref()
@@ -2180,7 +2194,6 @@ fn peer_from_proto(peer: &dybervpn_protocol::config::PeerConfig) -> Result<PeerC
     Ok(PeerConfig {
         name: peer.name.clone(),
         public_key,
-        pq_public_key,
         mldsa_public_key,
         endpoint,
         allowed_ips,
@@ -2575,23 +2588,15 @@ mod tests {
         let client_sk = StaticSecret::random_from_rng(OsRng);
         let client_pk = PublicKey::from(&client_sk);
 
-        // For hybrid mode, TunnelConfig::validate() requires pq_private_key
-        // and peer.pq_public_key. These are not actually consumed by init_peers
-        // (the handshake generates ephemeral ML-KEM keys), but we need them to
-        // pass validation. Use placeholder bytes of the correct length.
-        let dummy_pq_key = vec![0xAB; 2400]; // ML-KEM-768 private key size
-
         // ── Server config ──────────────────────────────────────────────
         let server_config = TunnelConfig::new("test-svr", server_sk.to_bytes())
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(dummy_pq_key.clone())
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
                     .with_name("hybrid-client".to_string())
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 32),
             );
 
         let mut server = Daemon::new(server_config).unwrap();
@@ -2602,13 +2607,11 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(dummy_pq_key)
             .with_peer(
                 PeerConfig::new(server_pk.to_bytes())
                     .with_name("hybrid-server".to_string())
                     .with_endpoint(server_addr)
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 32),
             );
 
         let mut client = Daemon::new(client_config).unwrap();
@@ -2673,19 +2676,16 @@ mod tests {
         let client_pk = PublicKey::from(&client_sk);
         let server_mldsa = MlDsaKeyPair::generate().expect("ML-DSA keygen");
         let client_mldsa = MlDsaKeyPair::generate().expect("ML-DSA keygen");
-        let dummy_pq_key = vec![0xAB; 2400];
 
         let server_config = TunnelConfig::new("test-svr", server_sk.to_bytes())
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(dummy_pq_key.clone())
             .with_mldsa_private_key(server_mldsa.secret_key.as_bytes().to_vec())
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
                     .with_name("pq-client".to_string())
                     .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184])
                     .with_mldsa_public_key(client_mldsa.public_key.as_bytes().to_vec()),
             );
         let mut server = Daemon::new(server_config).unwrap();
@@ -2695,14 +2695,12 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 2)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(dummy_pq_key)
             .with_mldsa_private_key(client_mldsa.secret_key.as_bytes().to_vec())
             .with_peer(
                 PeerConfig::new(server_pk.to_bytes())
                     .with_name("pq-server".to_string())
                     .with_endpoint(server_addr)
                     .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 70, 0, 1)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184])
                     .with_mldsa_public_key(server_mldsa.public_key.as_bytes().to_vec()),
             );
         let mut client = Daemon::new(client_config).unwrap();
@@ -2750,11 +2748,9 @@ mod tests {
             .with_listen_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
             .with_address(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 1)), 24)
             .with_mode(dybervpn_protocol::OperatingMode::Hybrid)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_peer(
                 PeerConfig::new(client_pk.to_bytes())
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 2)), 32)
-                    .with_pq_public_key(vec![0xCD; 1184]),
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 210, 0, 2)), 32),
             );
         let mut server = Daemon::new(server_config).unwrap();
         init_daemon_test_mode(&mut server);
@@ -2786,20 +2782,17 @@ mod tests {
         let own = MlDsaKeyPair::generate().unwrap();
         let config = TunnelConfig::new("t", StaticSecret::random_from_rng(OsRng).to_bytes())
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_mldsa_private_key(own.secret_key.as_bytes().to_vec());
         let mut daemon = Daemon::new(config).unwrap();
-        daemon.config.peers.push(
-            PeerConfig::new(PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes())
-                .with_pq_public_key(vec![0xCD; 1184]),
-        );
+        daemon.config.peers.push(PeerConfig::new(
+            PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes(),
+        ));
         assert!(daemon.init_peers().is_err());
         assert!(daemon.peers.is_empty());
 
         // And an unusable own key is rejected when the daemon is created.
         let bad = TunnelConfig::new("t", StaticSecret::random_from_rng(OsRng).to_bytes())
             .with_mode(dybervpn_protocol::OperatingMode::PqOnly)
-            .with_pq_private_key(vec![0xAB; 2400])
             .with_mldsa_private_key(vec![0u8; 12]);
         assert!(Daemon::new(bad).is_err());
     }
@@ -3046,16 +3039,19 @@ mod tests {
         let a_key = PublicKey::from(&a_sk).to_bytes();
         let b_key = PublicKey::from(&b_sk).to_bytes();
 
-        let mut server = Daemon::new(classic_server_config(
-            &server_sk,
-            140,
-            vec![
-                PeerConfig::new(a_key)
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 140, 0, 2)), 32),
-                PeerConfig::new(b_key)
-                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 140, 0, 3)), 32),
-            ],
-        ))
+        let mut server = Daemon::new(
+            classic_server_config(
+                &server_sk,
+                140,
+                vec![
+                    PeerConfig::new(a_key)
+                        .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 140, 0, 2)), 32),
+                    PeerConfig::new(b_key)
+                        .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 140, 0, 3)), 32),
+                ],
+            )
+            .with_forwarding(true),
+        )
         .unwrap();
         server.set_revocation(rev_config.clone());
         server.is_server = true;
@@ -3192,6 +3188,54 @@ mod tests {
             allowed,
             extra
         )
+    }
+
+    /// CICD-5: a reload that adds a peer whose key was published in the git
+    /// history is refused as a whole; startup refuses the same config.
+    #[test]
+    fn reload_refuses_published_peer_key() {
+        let leaked: [u8; 32] = include_str!("../testdata/cicd5-leaked-keys.txt")
+            .lines()
+            .find_map(|l| l.strip_prefix("x25519-public "))
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .map(|b64| {
+                dybervpn_protocol::b64::decode(b64)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            })
+            .unwrap();
+        let server_sk = StaticSecret::random_from_rng(OsRng);
+        let a_key = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
+        let mut server = Daemon::new(classic_server_config(
+            &server_sk,
+            92,
+            vec![PeerConfig::new(a_key)
+                .with_name("a".to_string())
+                .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 92, 0, 2)), 32)],
+        ))
+        .unwrap();
+        init_daemon_test_mode(&mut server);
+
+        let text = format!(
+            "[interface]\nprivate_key = \"{}\"\naddress = \"10.92.0.1/24\"\nmode = \"classic\"\n\n{}{}",
+            dybervpn_protocol::b64::encode(server_sk.to_bytes()),
+            toml_peer(&a_key, "a", "10.92.0.2/32", ""),
+            toml_peer(&leaked, "leaked", "10.92.0.3/32", ""),
+        );
+        let mut out_buf = vec![0u8; 8192];
+        let err = server.reload_from_str(&text, &mut out_buf).unwrap_err();
+        assert!(err.to_string().contains("git history"), "{}", err);
+        assert_eq!(server.peers.len(), 1, "nothing applied");
+
+        let err = Daemon::new(classic_server_config(
+            &server_sk,
+            92,
+            vec![PeerConfig::new(leaked)],
+        ))
+        .err()
+        .expect("startup must refuse a published peer key");
+        assert!(err.to_string().contains("CICD-5"), "{}", err);
     }
 
     /// TUN-14: reload validates first, updates changed peers (rebuilding them
@@ -3506,5 +3550,110 @@ mod tests {
             client_peer.tx_bytes > 0,
             "Client should show transmitted bytes after burst"
         );
+    }
+
+    /// TUN-17: with `forwarding = false` (the default) a server drops
+    /// client-to-client and client-to-LAN packets and delivers only those
+    /// addressed to itself.
+    #[test]
+    fn routing_is_off_without_forwarding() {
+        let server_sk = StaticSecret::random_from_rng(OsRng);
+        let server_pk = PublicKey::from(&server_sk);
+        let a_sk = StaticSecret::random_from_rng(OsRng);
+        let b_sk = StaticSecret::random_from_rng(OsRng);
+        let a_key = PublicKey::from(&a_sk).to_bytes();
+        let b_key = PublicKey::from(&b_sk).to_bytes();
+
+        let server_config = classic_server_config(
+            &server_sk,
+            141,
+            vec![
+                PeerConfig::new(a_key)
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 141, 0, 2)), 32),
+                PeerConfig::new(b_key)
+                    .with_allowed_ip(IpAddr::V4(Ipv4Addr::new(10, 141, 0, 3)), 32),
+            ],
+        );
+        assert!(!server_config.forwarding, "forwarding is off by default");
+        let mut server = Daemon::new(server_config).unwrap();
+        server.is_server = true;
+        assert!(server.routing_disabled());
+        let server_addr = init_daemon_test_mode(&mut server);
+
+        let mut a = Daemon::new(classic_client_config(
+            &a_sk,
+            141,
+            2,
+            &server_pk,
+            server_addr,
+        ))
+        .unwrap();
+        init_daemon_test_mode(&mut a);
+        let mut b = Daemon::new(classic_client_config(
+            &b_sk,
+            141,
+            3,
+            &server_pk,
+            server_addr,
+        ))
+        .unwrap();
+        init_daemon_test_mode(&mut b);
+        drive_handshake(&mut a, &mut server);
+        drive_handshake(&mut b, &mut server);
+
+        let mut out_buf = vec![0u8; 8192];
+
+        // Client to client: dropped, not forwarded.
+        a.handle_tun_packet(
+            &build_ipv4_icmp([10, 141, 0, 2], [10, 141, 0, 3]),
+            &mut out_buf,
+        );
+        pump_one(&mut server);
+        assert_silent(
+            b.socket.as_ref().unwrap(),
+            "client-to-client without forwarding",
+        );
+        assert_eq!(server.peers[&b_key].forwarded_packets, 0);
+        assert_eq!(server.peers[&a_key].policy_denied_packets, 1);
+
+        // Client to the server itself: delivered (to the TUN), not counted
+        // as denied.
+        a.handle_tun_packet(
+            &build_ipv4_icmp([10, 141, 0, 2], [10, 141, 0, 1]),
+            &mut out_buf,
+        );
+        pump_one(&mut server);
+        assert_eq!(server.peers[&a_key].policy_denied_packets, 1);
+
+        // Client to a network behind the server: dropped too. (Route the
+        // LAN through the tunnel on the client side first.)
+        a.peers
+            .values_mut()
+            .next()
+            .unwrap()
+            .allowed_ips
+            .push((IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24));
+        a.handle_tun_packet(
+            &build_ipv4_icmp([10, 141, 0, 2], [192, 168, 1, 10]),
+            &mut out_buf,
+        );
+        pump_one(&mut server);
+        assert_eq!(server.peers[&a_key].policy_denied_packets, 2);
+
+        // With forwarding = true the same server routes A -> B.
+        server.config.forwarding = true;
+        assert!(!server.routing_disabled());
+        a.handle_tun_packet(
+            &build_ipv4_icmp([10, 141, 0, 2], [10, 141, 0, 3]),
+            &mut out_buf,
+        );
+        pump_one(&mut server);
+        let mut recv_buf = vec![0u8; 8192];
+        b.socket
+            .as_ref()
+            .unwrap()
+            .recv_from(&mut recv_buf)
+            .expect("B receives the forwarded packet");
+        assert_eq!(server.peers[&b_key].forwarded_packets, 1);
     }
 }
