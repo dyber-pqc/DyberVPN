@@ -1039,8 +1039,22 @@ mod tests {
         SoftwareBackend::new()
     }
 
+    /// Serialises the tests that run the power-on self-tests.
+    ///
+    /// `run_power_on_self_tests` moves the process-wide module state through
+    /// `SelfTesting`, so a test that checks the state afterwards would race
+    /// with another test starting a run. The one-time run behind
+    /// `ensure_power_on_self_tests` (which other tests reach through the
+    /// default backend) is finished first, so it cannot overlap either.
+    fn post_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ensure_power_on_self_tests();
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn test_power_on_self_tests_pass() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
 
@@ -1061,6 +1075,7 @@ mod tests {
 
     #[test]
     fn test_all_self_tests_run() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
 
@@ -1137,6 +1152,7 @@ mod tests {
 
     #[test]
     fn test_self_test_report_display() {
+        let _guard = post_lock();
         let b = backend();
         let report = run_power_on_self_tests(&b);
         let display = format!("{}", report);
