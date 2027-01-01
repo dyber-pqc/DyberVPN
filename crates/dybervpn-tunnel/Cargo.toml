@@ -57,7 +57,7 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5"
 # Windows Filtering Platform (kill switch / DNS leak protection / lockdown)
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
