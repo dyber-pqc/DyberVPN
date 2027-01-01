@@ -83,6 +83,11 @@ defaults, so read "Upgrading from 0.3" first.
   tunnel is shown as connected only once the CLI confirms every requested
   protection. A tunnel that crashes keeps blocking (fail closed) until it
   reconnects or is disconnected. See docs/network-protection.md.
+- Desktop app on Linux: update zbus 5.19.2 to 5.19.3 for
+  [RUSTSEC-2026-0752](https://rustsec.org/advisories/RUSTSEC-2026-0752), a
+  deadlock that can stop a D-Bus service from answering calls. As in 0.3.1,
+  only the Linux build includes zbus, to keep a single instance of the app
+  running.
 
 ### Added
 
